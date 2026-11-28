@@ -222,8 +222,12 @@ pub struct Qwen4Exp<'g> {
     /// tokens but the last; the PLE convolution's.
     snaps: Vec<LayerSnap>,
     ple_snap: Buffer,
-    /// The tokens at every position run so far.
+    /// The tokens at every position run so far, and per position the token last run there
+    /// (the position-indexed caches' contents).
     history: Vec<u32>,
+    written: Vec<u32>,
+    /// Saved points: recurrent states at the end of recent prompts (device memory).
+    points: Vec<Point>,
     /// The draft block (speculation), when its file was given.
     mtp: Option<Mtp>,
     /// The next MTP cell, and the row of the last forward's streams holding R(mtp_pos).
@@ -244,6 +248,17 @@ struct LayerSnap {
 
 /// Tokens a verification takes at most (the token and three drafts).
 pub const MAX_VERIFY: usize = 4;
+
+/// Saved points kept (the ends of recent prompts).
+pub const POINTS: usize = 2;
+
+struct Point {
+    states: Vec<Buffer>,
+    ple: Buffer,
+    /// The main model's streams at the point's last position (the draft block's next cell).
+    r: Buffer,
+    len: Option<usize>,
+}
 
 fn floats(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
     upload(gpu, bytes_of(v))
@@ -412,6 +427,15 @@ impl<'g> Qwen4Exp<'g> {
         };
         let timeline = gpu.timeline()?;
         let usage = (0..blocks).map(|_| gpu.mapped((EXPERTS * 4) as u64)).collect::<Result<Vec<_>>>()?;
+        // A point's buffers: per GDN block its state and convolution history.
+        let snaps_layout: Vec<usize> = layers
+            .iter()
+            .flat_map(|l| match l.mixer {
+                Mixer::Gdn { .. } => vec![GV * GD * GD, (2 * GK * GD + GV * GD) * (CONV - 1)],
+                Mixer::Qsa { .. } => vec![],
+            })
+            .collect();
+        let gpu_points = gpu.clone();
         let ple_snap = zeros(&gpu, HC * D * (CONV - 1) * PLE_DILATION * (MAX_VERIFY - 1))?;
         let snaps = layers
             .iter()
@@ -427,6 +451,13 @@ impl<'g> Qwen4Exp<'g> {
             .collect::<Result<Vec<_>>>()?;
         let out_hc = hc("output_hc", false)?;
         let output = mat("output.weight")?;
+        // The few-token kernels of every weight format in the model, made now (not mid-reply).
+        let kinds: std::collections::BTreeSet<u32> = g.file.tensors().values().map(|i| i.dtype().gguf_id()).collect();
+        for &kind in &kinds {
+            for cols in 2..=MAX_VERIFY as u32 {
+                let _ = o.ggml_cols(kind, cols);
+            }
+        }
         // The device's memory left (less a reserve) holds the same number of experts per block.
         let names: Vec<Names> = (0..blocks)
             .map(|l| Names {
@@ -500,6 +531,17 @@ impl<'g> Qwen4Exp<'g> {
             snaps,
             ple_snap,
             history: Vec::new(),
+            written: vec![u32::MAX; max_positions],
+            points: (0..POINTS)
+                .map(|_| -> Result<Point> {
+                    Ok(Point {
+                        states: snaps_layout.iter().map(|&n| zeros(&gpu_points, n)).collect::<Result<Vec<_>>>()?,
+                        ple: zeros(&gpu_points, HC * D * (CONV - 1) * PLE_DILATION)?,
+                        r: zeros(&gpu_points, HC * D)?,
+                        len: None,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
             mtp,
             mtp_pos: 0,
             mtp_row: 0,
@@ -897,6 +939,7 @@ impl<'g> Qwen4Exp<'g> {
         self.ple.history.reset();
         self.pos = 0;
         self.history.clear();
+        self.written.iter_mut().for_each(|w| *w = u32::MAX);
         self.mtp_pos = 0;
         self.mtp_row = 0;
         Ok(())
@@ -974,6 +1017,11 @@ impl<'g> Qwen4Exp<'g> {
             return Err("native_batch_too_large");
         }
         self.history.extend_from_slice(tokens);
+        for (i, &tok) in tokens.iter().enumerate() {
+            if let Some(w) = self.written.get_mut(self.pos + i) {
+                *w = tok;
+            }
+        }
         let t = tokens.len();
         if t == 0 || t > if self.gpu_experts(t) { MAX_BATCH } else { CPU_BATCH } || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= self.vocab) {
             return Err("native_context_exceeded");
@@ -1630,3 +1678,147 @@ impl<'g> Qwen4Exp<'g> {
 
 /// Strata's multilingual draft vocabulary (data/NOTICE.md).
 const DRAFT_VOCAB: &[u8] = include_bytes!("../../data/qwen4exp-draft-vocab.bin");
+
+impl<'g> Qwen4Exp<'g> {
+    /// The tokens the live state holds (its positions so far).
+    pub fn sequence(&self) -> &[u32] {
+        &self.history
+    }
+
+    /// Positions the engine takes at most.
+    pub fn max_positions(&self) -> usize {
+        self.max_positions
+    }
+
+    /// Whether the position-indexed caches still hold `tokens` from position 0.
+    pub fn holds(&self, tokens: &[u32]) -> bool {
+        tokens.len() <= self.written.len() && self.written[..tokens.len()] == *tokens
+    }
+
+    /// The length of the point in slot `k`, if one is saved.
+    pub fn point(&self, k: usize) -> Option<usize> {
+        self.points.get(k).and_then(|p| p.len)
+    }
+
+    pub fn forget_points(&mut self) {
+        self.points.iter_mut().for_each(|p| p.len = None);
+    }
+
+    /// Saves the live state (right after a prompt) as point `k`.
+    pub fn save_point(&mut self, k: usize) -> Result<()> {
+        self.copy_point(k, true)?;
+        self.points[k].len = Some(self.pos);
+        Ok(())
+    }
+
+    /// Returns to point `k` (false if it is not saved).
+    pub fn rewind(&mut self, k: usize) -> Result<bool> {
+        let Some(len) = self.point(k) else { return Ok(false) };
+        if len == 0 || len > self.history.len() || !self.holds(&self.history[..len].to_vec()) {
+            return Ok(false);
+        }
+        self.copy_point(k, false)?;
+        self.pos = len;
+        self.history.truncate(len);
+        self.ple.history.reset();
+        let n = self.ple.hash.history_len();
+        for &tok in &self.history[len.saturating_sub(n)..] {
+            self.ple.hash.rows_and_advance(tok as i32, &mut self.ple.history).map_err(|_| "ple_failed")?;
+        }
+        self.mtp_pos = len - 1;
+        self.mtp_row = 0;
+        Ok(true)
+    }
+
+    fn copy_point(&mut self, k: usize, save: bool) -> Result<()> {
+        let pt = self.points.get(k).ok_or("native_point_invalid")?;
+        let mut p = Pass::new(&self.o);
+        let mut i = 0;
+        fn pair<'a>(p: &mut Pass<'a>, a: &'a Buffer, b: &'a Buffer, save: bool) {
+            let n = (a.bytes().min(b.bytes()) / 4) as usize;
+            if save { p.copyw(n, a, 0, b, 0) } else { p.copyw(n, b, 0, a, 0) }
+            p.indep();
+        }
+        for layer in &self.layers {
+            if let Mixer::Gdn { hist, state, .. } = &layer.mixer {
+                pair(&mut p, state, &pt.states[i], save);
+                pair(&mut p, hist, &pt.states[i + 1], save);
+                i += 2;
+            }
+        }
+        pair(&mut p, &self.ple.hist, &pt.ple, save);
+        // The streams of the last position: the last forward's row (saved), row 0 (restored).
+        if save {
+            p.copyw(HC * D, &self.s.res, self.mtp_row * HC * D, &pt.r, 0);
+        } else {
+            p.copyw(HC * D, &pt.r, 0, &self.s.res, 0);
+        }
+        p.run(&self.gpu)
+    }
+
+    /// The last forward's first logits row in full (for constrained first tokens).
+    pub fn full_logits(&self) -> Result<Vec<f32>> {
+        let rb = self.gpu.readback((self.vocab * 4) as u64)?;
+        let mut out = vec![0f32; self.vocab];
+        self.gpu.read_floats(&self.s.logits, 0, &rb, &mut out)?;
+        Ok(out)
+    }
+
+    /// Serves one request after the caller chose where it starts: `feed` (the prompt past the
+    /// live state) is read (point `save` saved at its end), then up to `count` tokens are
+    /// decided (speculating with `drafts` drafts when the draft block is loaded), each handed
+    /// to `emit` until it returns false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode(
+        &mut self,
+        feed: &[u32],
+        count: usize,
+        drafts: usize,
+        sampler: &mut crate::sample::Sampler,
+        save: Option<usize>,
+        first: crate::sample::First,
+        emit: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<()> {
+        use crate::sample::First;
+        self.prompt(feed)?;
+        if let Some(k) = save {
+            self.save_point(k)?;
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let candidates = match first {
+            First::Any => self.candidates()?,
+            First::Not(stops) => self.candidates()?.into_iter().filter(|c| !stops.contains(&c.0)).collect(),
+            First::Only(allowed) => {
+                let logits = self.full_logits()?;
+                let mut c: Vec<(u32, f32)> = allowed.iter().map(|&t| (t, logits[t as usize])).collect();
+                c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                c.truncate(TOP_CANDIDATES);
+                c
+            }
+        };
+        let mut x = sampler.choose(&candidates);
+        let mut outputs = 1;
+        if !emit(x) {
+            return Ok(());
+        }
+        while outputs < count {
+            let room = count - outputs;
+            let ys = if self.mtp.is_some() && drafts > 0 {
+                self.speculate(x, drafts.min(room - 1).min(DRAFTS), &mut |c| sampler.choose(c))?
+            } else {
+                self.step(x)?;
+                vec![sampler.choose(&self.candidates()?)]
+            };
+            for &y in &ys {
+                outputs += 1;
+                if !emit(y) || outputs >= count {
+                    return Ok(());
+                }
+            }
+            x = *ys.last().ok_or("native_worker_failed")?;
+        }
+        Ok(())
+    }
+}

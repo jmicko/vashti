@@ -4,7 +4,7 @@ use kuno_image::engine::gpu::{Buffer, Gpu, Mapped, bytes_of};
 use kuno_text::TensorType;
 
 use crate::quant::{self, upload};
-use crate::{Gguf, Matrix, Result};
+use crate::{Gguf, Result};
 
 /// Memory left to the rest of the system when host experts are allocated.
 pub const HOST_FLOOR: u64 = 12 << 30;

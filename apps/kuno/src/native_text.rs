@@ -45,7 +45,23 @@ impl Config {
             "digest":"4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3","modified_at":"2026-10-19T00:00:00Z",
             "details":{"format":"gguf","family":"qwen4exp","families":["qwen4exp"],"quantization_level":"IQ3_S"},"kuno_backend":"rust-intel"})
     }
+    /// Whether the worker is Kuno's own engine (the executable is the `kuno` binary): it
+    /// then takes `llm-worker <settings> <pci>` and continues replies (KNT3).
+    pub fn own_engine(&self) -> bool {
+        self.executable.file_name().is_some_and(|n| n == "kuno")
+    }
     pub fn launch(&self) -> Launch {
+        if self.own_engine() {
+            return Launch {
+                executable: self.executable.clone(),
+                args: vec![
+                    "llm-worker".into(),
+                    self.settings.clone().into(),
+                    self.pci_address.clone().into(),
+                    crate::llm::CONTEXT.to_string().into(),
+                ],
+            };
+        }
         Launch {
             executable: self.executable.clone(),
             args: vec!["--native-worker".into(), self.settings.clone().into()],

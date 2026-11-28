@@ -1595,9 +1595,10 @@ async fn native_inference(
         Ok(p) => p,
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    // The Qwen worker reads plain frames only: its continuations are rendered open but
-    // not flagged (it may end the reply at once).
+    // The lab Qwen worker reads plain frames only: its continuations are rendered open but
+    // not flagged (it may end the reply at once). Kuno's own engine takes them.
     if native == Native::Qwen
+        && !gateway.config.native_text.as_ref().is_some_and(|c| c.own_engine())
         && let Some(request) = prepared.request.as_mut()
     {
         request.continuation = false;

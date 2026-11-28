@@ -12,6 +12,7 @@ pub mod cpu;
 pub mod experts;
 pub mod ops;
 pub mod quant;
+pub mod sample;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
