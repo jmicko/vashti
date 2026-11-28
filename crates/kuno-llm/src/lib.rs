@@ -5,6 +5,10 @@ use std::path::Path;
 
 use kuno_text::{GgufFile, GgufLimits, MetadataValue, TensorType};
 
+pub mod arch {
+    pub mod qwen4exp;
+}
+pub mod ops;
 pub mod quant;
 
 pub type Result<T> = std::result::Result<T, &'static str>;

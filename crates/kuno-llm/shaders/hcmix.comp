@@ -1,0 +1,18 @@
+// The low-rank hyper-connections' read (qwen4exp): x[d] = mean over the streams c of
+// norm[c*width + d] * sigmoid(up[c*width + d]).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer N { float norm[]; };
+layout(set = 0, binding = 1) readonly buffer U { float up[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform Constants { uint width; uint streams; uint y_off; } p;
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= p.width) return;
+    float s = 0.0;
+    for (uint c = 0u; c < p.streams; c++) {
+        uint i = c * p.width + d;
+        s += norm[i] / (1.0 + exp(-up[i]));
+    }
+    y[p.y_off + d] = s / float(p.streams);
+}

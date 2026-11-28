@@ -1,0 +1,53 @@
+// The router's choice: softmax of n logits, the k most probable (ties: lower id first), their
+// probabilities divided by their sum (at least 2^-14) when flags 1. out: ids [k] then weights
+// [k] (as float bits), at out_off.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer L { float logits[]; };
+layout(set = 0, binding = 1) buffer Out { uint out_[]; };
+layout(push_constant) uniform Constants { uint n; uint k; uint flags; uint l_off; uint out_off; } p;
+shared float val[1024];
+shared float rv[256];
+shared uint ri[256];
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    float m = -1e30;
+    for (uint i = t; i < p.n; i += 256u) { val[i] = logits[p.l_off + i]; m = max(m, val[i]); }
+    rv[t] = m;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) rv[t] = max(rv[t], rv[t + s]); barrier(); }
+    m = rv[0];
+    barrier();
+    float sum = 0.0;
+    for (uint i = t; i < p.n; i += 256u) { val[i] = exp(val[i] - m); sum += val[i]; }
+    rv[t] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) rv[t] += rv[t + s]; barrier(); }
+    float total = rv[0];
+    barrier();
+    float chosen = 0.0;
+    for (uint r = 0u; r < p.k; r++) {
+        float best = -1.0; uint bi = 0xffffffffu;
+        for (uint i = t; i < p.n; i += 256u) if (val[i] > best) { best = val[i]; bi = i; }
+        rv[t] = best; ri[t] = bi;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (t < s && (rv[t + s] > rv[t] || (rv[t + s] == rv[t] && ri[t + s] < ri[t]))) {
+                rv[t] = rv[t + s]; ri[t] = ri[t + s];
+            }
+            barrier();
+        }
+        if (t == 0u) {
+            out_[p.out_off + r] = ri[0];
+            out_[p.out_off + p.k + r] = floatBitsToUint(rv[0] / total);
+            val[ri[0]] = -2.0;
+        }
+        chosen += rv[0] / total;
+        barrier();
+    }
+    if (t == 0u && (p.flags & 1u) != 0u) {
+        float d = max(chosen, 1.0 / 16384.0);
+        for (uint r = 0u; r < p.k; r++)
+            out_[p.out_off + p.k + r] = floatBitsToUint(uintBitsToFloat(out_[p.out_off + p.k + r]) / d);
+    }
+}

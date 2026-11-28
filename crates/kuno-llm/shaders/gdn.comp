@@ -1,0 +1,55 @@
+// Gated delta rule, one token (qwen4exp's GDN): workgroup h is value head h, thread j its
+// column j. u: the convolved inputs, q [key_heads][dk], k [key_heads][dk], v [heads][dv];
+// value head h reads key head h % key_heads. q and k are L2-normalized (q also by 1/sqrt(dk)).
+// decay = exp(softplus(alpha[h] + dt[h]) * a[h]), beta = sigmoid(beta_raw[h]).
+// state [heads][dk][dv]: S = decay*S; S += k (v - S^T k) beta; o = S^T q. Then
+// out = rmsnorm(o per head) * norm * sigmoid(z).
+// params: a [heads], dt [heads], norm [dv]. ab: alpha [heads] then beta_raw [heads].
+#version 460
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer U { float u[]; };
+layout(set = 0, binding = 1) readonly buffer AB { float ab[]; };
+layout(set = 0, binding = 2) readonly buffer P { float prm[]; };
+layout(set = 0, binding = 3) readonly buffer Z { float z[]; };
+layout(set = 0, binding = 4) buffer S { float state[]; };
+layout(set = 0, binding = 5) buffer O { float o[]; };
+layout(push_constant) uniform Constants { uint heads; uint key_heads; float eps; uint ab_off; } p;
+const uint D = 128u;
+shared float q[D], k[D], red[D];
+float total(float v) {
+    uint j = gl_LocalInvocationIndex;
+    red[j] = v;
+    barrier();
+    for (uint h = D / 2u; h > 0u; h >>= 1) {
+        if (j < h) red[j] += red[j + h];
+        barrier();
+    }
+    float t = red[0];
+    barrier();
+    return t;
+}
+void main() {
+    uint h = gl_WorkGroupID.x, j = gl_LocalInvocationIndex, kh = h % p.key_heads;
+    float qv = u[kh * D + j], kv = u[p.key_heads * D + kh * D + j];
+    float qn = inversesqrt(total(qv * qv) + p.eps), kn = inversesqrt(total(kv * kv) + p.eps);
+    q[j] = qv * qn * inversesqrt(float(D));
+    k[j] = kv * kn;
+    barrier();
+    float al = ab[p.ab_off + h] + prm[p.heads + h];
+    float sp = max(al, 0.0) + log(1.0 + exp(-abs(al)));
+    float decay = exp(sp * prm[h]);
+    float beta = 1.0 / (1.0 + exp(-ab[p.ab_off + p.heads + h]));
+    float v = u[2u * p.key_heads * D + h * D + j];
+    uint base = h * D * D + j;
+    float pred = 0.0;
+    for (uint i = 0u; i < D; i++) pred += state[base + i * D] * k[i];
+    float delta = (v - pred * decay) * beta;
+    float out_ = 0.0;
+    for (uint i = 0u; i < D; i++) {
+        float s = state[base + i * D] * decay + k[i] * delta;
+        state[base + i * D] = s;
+        out_ += s * q[i];
+    }
+    float inv = inversesqrt(total(out_ * out_) / float(D) + p.eps);
+    o[h * D + j] = out_ * inv * prm[2u * p.heads + j] / (1.0 + exp(-z[h * D + j]));
+}

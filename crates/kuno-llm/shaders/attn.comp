@@ -1,0 +1,59 @@
+// Decoding attention (grouped queries), three phases by `phase`:
+// 0: logits[h][t] = q[h] . k[t][h / group] * scale for t < n (thread per (t, h));
+// 1: softmax of each head's logits (workgroup per head);
+// 2: out[h][d] = sum_t p[h][t] v[t][h / group][d], times sigmoid(gate[h*gstride + d]) when
+//    gstride > 0 (workgroup per head, thread per d).
+// Caches are [t][kv_heads][dim]. With sel > 0, position t is sel_ids[t] (n of them).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float kc[]; };
+layout(set = 0, binding = 2) readonly buffer V { float vc[]; };
+layout(set = 0, binding = 3) buffer L { float logits[]; };
+layout(set = 0, binding = 4) buffer O { float o[]; };
+layout(set = 0, binding = 5) readonly buffer G { float gate[]; };
+layout(set = 0, binding = 6) readonly buffer Sel { uint sel_ids[]; };
+layout(push_constant) uniform Constants {
+    uint phase; uint heads; uint kv_heads; uint dim; uint n; float scale; uint stride;
+    uint gstride; uint g_off; uint sel;
+} p;
+shared float red[256];
+uint position(uint t) { return p.sel > 0u ? sel_ids[t] : t; }
+void main() {
+    uint group = p.heads / p.kv_heads;
+    if (p.phase == 0u) {
+        uint t = gl_GlobalInvocationID.x, h = gl_WorkGroupID.y;
+        if (t >= p.n) return;
+        uint kb = (position(t) * p.kv_heads + h / group) * p.dim, qb = h * p.dim;
+        float s = 0.0;
+        for (uint d = 0u; d < p.dim; d += 4u)
+            s += dot(vec4(q[qb + d], q[qb + d + 1u], q[qb + d + 2u], q[qb + d + 3u]),
+                     vec4(kc[kb + d], kc[kb + d + 1u], kc[kb + d + 2u], kc[kb + d + 3u]));
+        logits[h * p.stride + t] = s * p.scale;
+        return;
+    }
+    uint h = gl_WorkGroupID.x, j = gl_LocalInvocationIndex, lb = h * p.stride;
+    if (p.phase == 1u) {
+        float m = -1e30;
+        for (uint t = j; t < p.n; t += 256u) m = max(m, logits[lb + t]);
+        red[j] = m;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) { if (j < s) red[j] = max(red[j], red[j + s]); barrier(); }
+        m = red[0];
+        barrier();
+        float sum = 0.0;
+        for (uint t = j; t < p.n; t += 256u) { float e = exp(logits[lb + t] - m); logits[lb + t] = e; sum += e; }
+        red[j] = sum;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) { if (j < s) red[j] += red[j + s]; barrier(); }
+        float inv = 1.0 / red[0];
+        for (uint t = j; t < p.n; t += 256u) logits[lb + t] *= inv;
+        return;
+    }
+    for (uint d = j; d < p.dim; d += 256u) {
+        float s = 0.0;
+        for (uint t = 0u; t < p.n; t++) s += logits[lb + t] * vc[(position(t) * p.kv_heads + h / group) * p.dim + d];
+        if (p.gstride > 0u) s /= 1.0 + exp(-gate[p.g_off + h * p.gstride + d]);
+        o[h * p.dim + d] = s;
+    }
+}
