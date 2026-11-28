@@ -17,15 +17,20 @@ fn main() {
     let ids = tok.encode(&text, true).expect("encode");
     let gpu = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
     let t0 = std::time::Instant::now();
-    let mut m = Qwen4Exp::new(&g, gpu, 2048).expect("engine");
+    let mtp_file = std::env::var("MTP").ok().map(|p| Gguf::open(&[p]).expect("mtp"));
+    let mut m = Qwen4Exp::with_mtp(&g, gpu, 2048, mtp_file.as_ref(), None).expect("engine");
     if std::env::var("PROFILE_PROMPT").is_ok() {
         *kuno_llm::ops::PROFILE.lock().unwrap() = Some(Default::default());
     }
     eprintln!("loaded in {:.1}s; prompt {} tokens", t0.elapsed().as_secs_f64(), ids.len());
     let t1 = std::time::Instant::now();
     let batch: usize = std::env::var("BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
-    for chunk in ids.chunks(batch) {
-        m.forward(chunk, false).expect("forward");
+    if mtp_file.is_some() {
+        m.prompt(&ids).expect("prompt");
+    } else {
+        for chunk in ids.chunks(batch) {
+            m.forward(chunk, false).expect("forward");
+        }
     }
     eprintln!("prompt {:.1}s; route waits {:.2}s, host experts {:.2}s, trades {:.2}s, input {:.2}s", t1.elapsed().as_secs_f64(), m.split[0], m.split[1], m.split[2], m.prep[0]);
     if let Some(map) = kuno_llm::ops::PROFILE.lock().unwrap().as_ref() {
@@ -45,7 +50,27 @@ fn main() {
         *kuno_llm::ops::PROFILE.lock().unwrap() = Some(Default::default());
     }
     let t2 = std::time::Instant::now();
-    for _ in 0..n {
+    if mtp_file.is_some() {
+        let drafts: usize = std::env::var("DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let mut x = m.candidates().expect("candidates")[0].0;
+        out.push(x);
+        let mut greedy = |c: &[(u32, f32)]| c[0].0;
+        'outer: while out.len() < n {
+            if x == tok.eos_token_id() || tok.is_special(x) {
+                break;
+            }
+            let ys = m.speculate(x, drafts, &mut greedy).expect("speculate");
+            for &y in &ys {
+                out.push(y);
+                if y == tok.eos_token_id() || tok.is_special(y) || out.len() >= n {
+                    break 'outer;
+                }
+            }
+            x = *ys.last().unwrap();
+        }
+        eprintln!("verifications {}, drafts accepted {} (by count {:?}); drafting {:.2}s, verifying {:.2}s, rollback {:.2}s", m.spec_stats[0], m.spec_stats[1], m.spec_hist, m.spec_time[0], m.spec_time[1], m.spec_time[2]);
+    }
+    for _ in 0..if mtp_file.is_some() { 0 } else { n } {
         let best = m.candidates().expect("candidates")[0].0 as usize;
         out.push(best as u32);
         eprint!("{} ", best);

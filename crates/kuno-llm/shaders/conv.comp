@@ -9,6 +9,8 @@ layout(set = 0, binding = 0) readonly buffer X { float x[]; };
 layout(set = 0, binding = 1) buffer Y { float y[]; };
 layout(set = 0, binding = 2) readonly buffer W { float w[]; };
 layout(set = 0, binding = 3) buffer H { float hist[]; };
+// flags 2: the history after each token t < tokens - 1 also goes to snaps[t] (rollback).
+layout(set = 0, binding = 4) buffer Snap { float snaps[]; };
 layout(push_constant) uniform Constants {
     uint channels; uint kernel; uint dilation; uint flags; uint x_off; uint y_off; uint tokens; uint stride;
 } p;
@@ -22,6 +24,8 @@ void main() {
         for (uint k = 0u; k + 1u < p.kernel; k++) s += hist[hb + k * p.dilation] * w[c * p.kernel + k];
         for (uint i = 0u; i + 1u < past; i++) hist[hb + i] = hist[hb + i + 1u];
         if (past > 0u) hist[hb + past - 1u] = in_;
+        if ((p.flags & 2u) != 0u && t + 1u < p.tokens)
+            for (uint i = 0u; i < past; i++) snaps[t * p.channels * past + hb + i] = hist[hb + i];
         y[p.y_off + t * p.stride + c] = (p.flags & 1u) != 0u ? s / (1.0 + exp(-s)) : s;
     }
 }

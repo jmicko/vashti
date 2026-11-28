@@ -27,9 +27,28 @@ pub struct Ops {
     pub hcup: Kernel,
     pub ffncomb: Kernel,
     pub copyw: Kernel,
+    /// llama.cpp's mat-vec kernel for Q6_K (shaders/ggml), for large matrices.
+    pub ggml_q6k: Kernel,
+    pub dummy: Buffer,
+    /// llama.cpp kernels for few-token batches, by (type, columns), made on first use.
+    ggml: std::sync::Mutex<std::collections::HashMap<(u32, u32), &'static Kernel>>,
+    gpu: Gpu,
 }
 
 impl Ops {
+    /// llama.cpp's kernel for `kind` taking `cols` inputs at once (its batch shape: block 64,
+    /// two rows per workgroup).
+    pub fn ggml_cols(&self, kind: u32, cols: u32) -> Option<&'static Kernel> {
+        let spv = ggml_spv(kind)?;
+        let mut map = self.ggml.lock().ok()?;
+        if let Some(k) = map.get(&(kind, cols)) {
+            return Some(k);
+        }
+        let k = self.gpu.kernel_spec(spv, 5, 15, None, &[64, 2, cols]).ok()?;
+        let k: &'static Kernel = Box::leak(Box::new(k));
+        map.insert((kind, cols), k);
+        Some(k)
+    }
     pub fn new(gpu: &Gpu) -> Result<Self> {
         let k = |spv: &[u8], b, c| gpu.kernel(spv, b, c, None);
         let lanes = Some(gpu.subgroup().unwrap_or(32).clamp(8, 128));
@@ -39,15 +58,15 @@ impl Ops {
             ew: k(include_bytes!("../shaders/ew.spv"), 3, 6)?,
             hcmix: k(include_bytes!("../shaders/hcmix.spv"), 3, 4)?,
             hccomb: k(include_bytes!("../shaders/hccomb.spv"), 3, 7)?,
-            conv: k(include_bytes!("../shaders/conv.spv"), 4, 8)?,
-            gdn: k(include_bytes!("../shaders/gdn.spv"), 6, 8)?,
+            conv: k(include_bytes!("../shaders/conv.spv"), 5, 8)?,
+            gdn: k(include_bytes!("../shaders/gdn.spv"), 7, 9)?,
             rope: k(include_bytes!("../shaders/rope.spv"), 2, 7)?,
             copy: k(include_bytes!("../shaders/copy.spv"), 2, 6)?,
             flash: k(include_bytes!("../shaders/flash.spv"), 5, 10)?,
             router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
-            ple: k(include_bytes!("../shaders/ple.spv"), 6, 6)?,
-            qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 6, 9, lanes)?,
+            ple: k(include_bytes!("../shaders/ple.spv"), 7, 7)?,
+            qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 6, 16, lanes)?,
             qmoeb: gpu.kernel(include_bytes!("../shaders/qmoeb.spv"), 5, 12, lanes)?,
             ksum: k(include_bytes!("../shaders/ksum.spv"), 4, 4)?,
             glu: k(include_bytes!("../shaders/glu.spv"), 2, 2)?,
@@ -55,8 +74,46 @@ impl Ops {
             hcup: gpu.kernel(include_bytes!("../shaders/hcup.spv"), 5, 6, lanes)?,
             ffncomb: k(include_bytes!("../shaders/ffncomb.spv"), 6, 5)?,
             copyw: k(include_bytes!("../shaders/copyw.spv"), 2, 3)?,
+            ggml_q6k: gpu.kernel_spec(include_bytes!("../shaders/ggml-spv/mv_q6_k.spv"), 5, 15, Some(16), &[16, GGML_ROWS, 1])?,
+            dummy: gpu.buffer(16)?,
+            ggml: Default::default(),
+            gpu: gpu.clone(),
         })
     }
+}
+
+/// Rows per workgroup of the llama.cpp kernels (best on the B70 for the Q6_K head).
+const GGML_ROWS: u32 = 4;
+
+/// llama.cpp's mat-vec kernel for a GGUF type id (shaders/ggml-spv), if it has one.
+fn ggml_spv(kind: u32) -> Option<&'static [u8]> {
+    Some(match kind {
+        0 => include_bytes!("../shaders/ggml-spv/mv_f32.spv"),
+        1 => include_bytes!("../shaders/ggml-spv/mv_f16.spv"),
+        2 => include_bytes!("../shaders/ggml-spv/mv_q4_0.spv"),
+        3 => include_bytes!("../shaders/ggml-spv/mv_q4_1.spv"),
+        6 => include_bytes!("../shaders/ggml-spv/mv_q5_0.spv"),
+        7 => include_bytes!("../shaders/ggml-spv/mv_q5_1.spv"),
+        8 => include_bytes!("../shaders/ggml-spv/mv_q8_0.spv"),
+        10 => include_bytes!("../shaders/ggml-spv/mv_q2_k.spv"),
+        11 => include_bytes!("../shaders/ggml-spv/mv_q3_k.spv"),
+        12 => include_bytes!("../shaders/ggml-spv/mv_q4_k.spv"),
+        13 => include_bytes!("../shaders/ggml-spv/mv_q5_k.spv"),
+        14 => include_bytes!("../shaders/ggml-spv/mv_q6_k.spv"),
+        16 => include_bytes!("../shaders/ggml-spv/mv_iq2_xxs.spv"),
+        17 => include_bytes!("../shaders/ggml-spv/mv_iq2_xs.spv"),
+        18 => include_bytes!("../shaders/ggml-spv/mv_iq3_xxs.spv"),
+        19 => include_bytes!("../shaders/ggml-spv/mv_iq1_s.spv"),
+        20 => include_bytes!("../shaders/ggml-spv/mv_iq4_nl.spv"),
+        21 => include_bytes!("../shaders/ggml-spv/mv_iq3_s.spv"),
+        22 => include_bytes!("../shaders/ggml-spv/mv_iq2_s.spv"),
+        23 => include_bytes!("../shaders/ggml-spv/mv_iq4_xs.spv"),
+        29 => include_bytes!("../shaders/ggml-spv/mv_iq1_m.spv"),
+        30 => include_bytes!("../shaders/ggml-spv/mv_bf16.spv"),
+        39 => include_bytes!("../shaders/ggml-spv/mv_mxfp4.spv"),
+        42 => include_bytes!("../shaders/ggml-spv/mv_q2_0.spv"),
+        _ => return None,
+    })
 }
 
 fn f(v: f32) -> u32 {
@@ -159,6 +216,20 @@ impl<'a> Pass<'a> {
         let per = self.o.q.rows_per_group(&c);
         self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
     }
+    /// `mv` through llama.cpp's kernel where one is wired (Q6_K), else `mv`.
+    pub fn mv_large(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize) {
+        if m.kind != 14 {
+            return self.mv(m, 0, x, x_off, y, y_off, false);
+        }
+        let (r, c) = (m.rows as u32, m.cols as u32);
+        let g = r.div_ceil(GGML_ROWS);
+        self.push(
+            &self.o.ggml_q6k,
+            vec![&m.buffer, x, y, &self.o.dummy, &self.o.dummy],
+            vec![c, c, c, r, r * c, c, r, 0, 0, 1, 1, 1, 1, x_off as u32, y_off as u32],
+            [g.min(65535), 1, g.div_ceil(65535)],
+        );
+    }
     /// `mv` with an epilogue: rows below `act_rows` become silu(v * act_scale) (`act_rows`
     /// > 0), and/or the input is the SwiGLU of x (`glu`: gate at x_off, up `cols` after).
     #[allow(clippy::too_many_arguments)]
@@ -203,6 +274,20 @@ impl<'a> Pass<'a> {
     pub fn mvt(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, xs: usize, y: &'a Buffer, y_off: usize, ys: usize, tokens: usize) {
         if tokens == 1 {
             return self.mv(m, 0, x, x_off, y, y_off, false);
+        }
+        if tokens <= 8
+            && std::env::var("KUNO_LLM_NO_GGML").is_err()
+            && let Some(k) = self.o.ggml_cols(m.kind, tokens as u32)
+        {
+            let (r, c) = (m.rows as u32, m.cols as u32);
+            let g = r.div_ceil(2);
+            self.push(
+                k,
+                vec![&m.buffer, x, y, &self.o.dummy, &self.o.dummy],
+                vec![c, c, c, r, r * c, xs as u32, ys as u32, 0, 0, 1, 1, 1, 1, x_off as u32, y_off as u32],
+                [g.min(65535), 1, g.div_ceil(65535)],
+            );
+            return;
         }
         // Cooperative matrices for whole 128-row tiles and batches worth it, when the padded
         // token rows fit the output.
@@ -308,11 +393,11 @@ impl<'a> Pass<'a> {
         );
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn conv(&mut self, x: &'a Buffer, y: &'a Buffer, w: &'a Buffer, hist: &'a Buffer, channels: usize, kernel: usize, dilation: usize, silu: bool, tokens: usize, stride: usize) {
+    pub fn conv(&mut self, x: &'a Buffer, y: &'a Buffer, w: &'a Buffer, hist: &'a Buffer, channels: usize, kernel: usize, dilation: usize, silu: bool, tokens: usize, stride: usize, snap: Option<&'a Buffer>) {
         self.push(
             &self.o.conv,
-            vec![x, y, w, hist],
-            vec![channels as u32, kernel as u32, dilation as u32, silu as u32, 0, 0, tokens as u32, stride as u32],
+            vec![x, y, w, hist, snap.unwrap_or(&self.o.dummy)],
+            vec![channels as u32, kernel as u32, dilation as u32, silu as u32 | if snap.is_some() { 2 } else { 0 }, 0, 0, tokens as u32, stride as u32],
             groups(channels, 256),
         );
     }
@@ -331,11 +416,12 @@ impl<'a> Pass<'a> {
         eps: f32,
         tokens: usize,
         strides: [usize; 3],
+        snap: Option<&'a Buffer>,
     ) {
         self.push(
             &self.o.gdn,
-            vec![u, ab, prm, z, state, o],
-            vec![heads as u32, key_heads as u32, f(eps), 0, tokens as u32, strides[0] as u32, strides[1] as u32, strides[2] as u32],
+            vec![u, ab, prm, z, state, o, snap.unwrap_or(&self.o.dummy)],
+            vec![heads as u32, key_heads as u32, f(eps), 0, tokens as u32, strides[0] as u32, strides[1] as u32, strides[2] as u32, snap.is_some() as u32],
             [heads as u32, 1, 1],
         );
     }
@@ -406,11 +492,11 @@ impl<'a> Pass<'a> {
         self.push(&self.o.word, vec![out], vec![at as u32, value], [1, 1, 1]);
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn ple(&mut self, res: &'a Buffer, key: &'a Buffer, value: &'a Buffer, prm: &'a Buffer, cw: &'a Buffer, hist: &'a Buffer, width: usize, streams: usize, kernel: usize, dilation: usize, eps: f32, tokens: usize) {
+    pub fn ple(&mut self, res: &'a Buffer, key: &'a Buffer, value: &'a Buffer, prm: &'a Buffer, cw: &'a Buffer, hist: &'a Buffer, width: usize, streams: usize, kernel: usize, dilation: usize, eps: f32, tokens: usize, snap: Option<&'a Buffer>) {
         self.push(
             &self.o.ple,
-            vec![res, key, value, prm, cw, hist],
-            vec![width as u32, streams as u32, kernel as u32, dilation as u32, f(eps), tokens as u32],
+            vec![res, key, value, prm, cw, hist, snap.unwrap_or(&self.o.dummy)],
+            vec![width as u32, streams as u32, kernel as u32, dilation as u32, f(eps), tokens as u32, snap.is_some() as u32],
             [streams as u32, 1, 1],
         );
     }
@@ -418,15 +504,31 @@ impl<'a> Pass<'a> {
     /// device): gate|up into `gu`, SwiGLU into `act`, the weighted down sum into `y`.
     #[allow(clippy::too_many_arguments)]
     pub fn moe(&mut self, bank: &'a crate::experts::Bank, x: &'a Buffer, route: &'a Buffer, gu: &'a Buffer, act: &'a Buffer, y: &'a Buffer, used: usize) {
+        self.moe_at(bank, x, 0, route, 0, gu, act, y, 0, used);
+    }
+    /// `moe` for one token whose input is at x[x_off], route at word r_off, output at y[y_off].
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_at(&mut self, bank: &'a crate::experts::Bank, x: &'a Buffer, x_off: usize, route: &'a Buffer, r_off: usize, gu: &'a Buffer, act: &'a Buffer, y: &'a Buffer, y_off: usize, used: usize) {
+        self.moe_tokens(bank, x, x_off, 0, route, r_off, 0, gu, act, y, y_off, 0, used, 1);
+    }
+    /// `moe_at` for `tokens` tokens at once: inputs `xs` apart, routes `rs` words apart,
+    /// outputs `ys` apart (gu and act per (token, choice)).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_tokens(&mut self, bank: &'a crate::experts::Bank, x: &'a Buffer, x_off: usize, xs: usize, route: &'a Buffer, r_off: usize, rs: usize, gu: &'a Buffer, act: &'a Buffer, y: &'a Buffer, y_off: usize, ys: usize, used: usize, tokens: usize) {
         let Some(w) = &bank.w else {
-            return self.ew(9, bank.d, act, 0, act, 0, y, 0, 0.0);
+            return self.ew(9, bank.d * tokens, act, 0, act, 0, y, y_off, 0.0);
         };
         let per = 128 / self.o.q.lanes as usize;
+        let c = |mode: u32, xo: usize, yo: usize| {
+            let mut v = bank.constants(mode, used).to_vec();
+            v.extend([xo as u32, r_off as u32, yo as u32, tokens as u32, xs as u32, rs as u32, ys as u32]);
+            v
+        };
         let b = vec![w, x, gu, &self.o.q.tables, route, &bank.slots];
-        self.push(&self.o.qmoe, b, bank.constants(0, used).to_vec(), [(2 * bank.ff).div_ceil(per) as u32, used as u32, 1]);
-        self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, used as u32], groups(bank.ff * used, 256));
+        self.push(&self.o.qmoe, b, c(0, x_off, 0), [(2 * bank.ff).div_ceil(per) as u32, (used * tokens) as u32, 1]);
+        self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32], groups(bank.ff * used * tokens, 256));
         let b = vec![w, act, y, &self.o.q.tables, route, &bank.slots];
-        self.push(&self.o.qmoe, b, bank.constants(1, used).to_vec(), [bank.d.div_ceil(per) as u32, 1, 1]);
+        self.push(&self.o.qmoe, b, c(1, 0, y_off), [bank.d.div_ceil(per) as u32, tokens as u32, 1]);
     }
     /// The device's experts of a bank for a batch (qmoeb.comp): `ent` holds up to
     /// `groups_max` groups (slot, count, first), then entries from offsets[0] and weights

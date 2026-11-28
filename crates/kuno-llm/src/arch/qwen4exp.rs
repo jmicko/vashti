@@ -9,7 +9,7 @@ use kuno_text::ops::{PleHashConfig, PleTokenHistory};
 use crate::ops::{Ops, Pass};
 use crate::quant::{QMat, upload};
 use crate::experts::{Bank, Names, record_bytes};
-use crate::{Gguf, Result};
+use crate::{Gguf, Matrix, Result};
 
 const HC: usize = 4;
 const D: usize = 2560;
@@ -39,7 +39,7 @@ const RESERVE: u64 = 1536 << 20;
 /// Strata's public routing-frequency profile of this model's experts (data/NOTICE.md).
 const PROFILE: &[u8] = include_bytes!("../../data/qwen4exp-expert-profile.bin");
 /// Trades staged per token at most.
-const MAX_TRADES: usize = 8;
+const MAX_TRADES: usize = 24;
 /// Logits the host receives (the most probable; the sampler's top_k is at most this).
 pub const TOP_CANDIDATES: usize = 64;
 /// Tokens a pass takes at most.
@@ -196,7 +196,32 @@ pub struct Qwen4Exp<'g> {
     pub force_batch: bool,
     /// When set (profiling only), the streams after each pass of the last forward.
     pub trace: Option<Vec<Vec<f32>>>,
+    /// Per block the recurrent state and convolution history after each of a verification's
+    /// tokens but the last; the PLE convolution's.
+    snaps: Vec<LayerSnap>,
+    ple_snap: Buffer,
+    /// The tokens at every position run so far.
+    history: Vec<u32>,
+    /// The draft block (speculation), when its file was given.
+    mtp: Option<Mtp>,
+    /// The next MTP cell, and the row of the last forward's streams holding R(mtp_pos).
+    mtp_pos: usize,
+    mtp_row: usize,
+    /// Speculation statistics: verification passes and drafts accepted.
+    pub spec_stats: [usize; 2],
+    /// Verifications that accepted 0, 1, 2, 3 drafts.
+    pub spec_hist: [usize; MAX_VERIFY],
+    /// Seconds per speculation phase: drafting, verifying, rollback.
+    pub spec_time: [f64; 3],
 }
+
+struct LayerSnap {
+    state: Buffer,
+    conv: Buffer,
+}
+
+/// Tokens a verification takes at most (the token and three drafts).
+pub const MAX_VERIFY: usize = 4;
 
 fn floats(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
     upload(gpu, bytes_of(v))
@@ -208,6 +233,12 @@ fn zeros(gpu: &Gpu, n: usize) -> Result<Buffer> {
 
 impl<'g> Qwen4Exp<'g> {
     pub fn new(g: &'g Gguf, gpu: Gpu, max_positions: usize) -> Result<Self> {
+        Self::with_mtp(g, gpu, max_positions, None, None)
+    }
+
+    /// `new` with the draft block (Strata's `mtp-q2_0.gguf`) and a draft vocabulary (token
+    /// ids its head scores; None: Strata's multilingual default), loaded before the banks.
+    pub fn with_mtp(g: &'g Gguf, gpu: Gpu, max_positions: usize, mtp_file: Option<&Gguf>, draft_vocab: Option<Vec<u32>>) -> Result<Self> {
         if g.arch != "qwen4exp" {
             return Err("model_architecture_unsupported");
         }
@@ -348,6 +379,19 @@ impl<'g> Qwen4Exp<'g> {
             ent: gpu.mapped(((WEIGHT_OFF + GROUPS) * 4) as u64)?,
         };
         let timeline = gpu.timeline()?;
+        let ple_snap = zeros(&gpu, HC * D * (CONV - 1) * PLE_DILATION * (MAX_VERIFY - 1))?;
+        let snaps = layers
+            .iter()
+            .map(|l| -> Result<LayerSnap> {
+                Ok(match l.mixer {
+                    Mixer::Gdn { .. } => LayerSnap {
+                        state: zeros(&gpu, GV * GD * GD * (MAX_VERIFY - 1))?,
+                        conv: zeros(&gpu, (2 * GK * GD + GV * GD) * (CONV - 1) * (MAX_VERIFY - 1))?,
+                    },
+                    Mixer::Qsa { .. } => LayerSnap { state: zeros(&gpu, 4)?, conv: zeros(&gpu, 4)? },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let out_hc = hc("output_hc", false)?;
         let output = mat("output.weight")?;
         // The device's memory left (less a reserve) holds the same number of experts per block.
@@ -358,6 +402,18 @@ impl<'g> Qwen4Exp<'g> {
                 down: format!("blk.{l}.ffn_down_exps.weight"),
             })
             .collect();
+        let mtp = match mtp_file {
+            Some(m) => {
+                let dv = draft_vocab.unwrap_or_else(|| {
+                    DRAFT_VOCAB.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+                });
+                if dv.iter().any(|&v| v as usize >= vocab) {
+                    return Err("mtp_vocab_invalid");
+                }
+                Some(Mtp::load(&gpu, m, g, dv, max_positions)?)
+            }
+            None => None,
+        };
         let records: Vec<usize> = names.iter().map(|n| record_bytes(g, n)).collect::<Result<_>>()?;
         let free = gpu.free_memory().unwrap_or(0).saturating_sub(RESERVE) as usize;
         let budget = std::env::var("KUNO_LLM_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20).unwrap_or(free);
@@ -409,6 +465,15 @@ impl<'g> Qwen4Exp<'g> {
             capacity,
             force_batch: std::env::var("KUNO_LLM_FORCE_BATCH").is_ok(),
             trace: None,
+            snaps,
+            ple_snap,
+            history: Vec::new(),
+            mtp,
+            mtp_pos: 0,
+            mtp_row: 0,
+            spec_stats: [0; 2],
+            spec_hist: [0; MAX_VERIFY],
+            spec_time: [0.0; 3],
         })
     }
 
@@ -573,8 +638,9 @@ impl<'g> Qwen4Exp<'g> {
     /// starting with the previous block's FFN sum and ending with the router's choice (the
     /// word `seq` published after it) and the shared expert. With one token the device's
     /// experts follow (reading the route themselves).
-    fn record(&self, l: usize, pos: usize, t: usize, seq: u32, logits_rows: &[usize]) -> Result<Pass<'_>> {
+    fn record(&self, l: usize, pos: usize, t: usize, seq: u32, logits_rows: &[usize], snap: bool) -> Result<Pass<'_>> {
         let s = &self.s;
+        let snaps = if snap { Some(&self.snaps) } else { None };
         let blocks = self.layers.len();
         let mut p = Pass::new(&self.o);
         p.label("misc");
@@ -591,7 +657,7 @@ impl<'g> Qwen4Exp<'g> {
                 if i > 0 {
                     p.indep();
                 }
-                p.mv(&self.output, 0, &s.x, row * D, &s.logits, i * self.vocab, false);
+                p.mv_large(&self.output, &s.x, row * D, &s.logits, i * self.vocab);
             }
             for i in 0..logits_rows.len() {
                 p.topk(&s.logits, i * self.vocab, self.vocab, TOP_CANDIDATES, &s.top_a, &s.top_b, self.h.logits.buffer(), i * 2 * TOP_CANDIDATES);
@@ -605,7 +671,7 @@ impl<'g> Qwen4Exp<'g> {
             p.mvt(&pl.key, self.h.ple.buffer(), 0, D, &s.pk, 0, HC * D, t);
             p.indep();
             p.mvt(&pl.value, self.h.ple.buffer(), 0, D, &s.pv, 0, D, t);
-            p.ple(&s.res, &s.pk, &s.pv, &pl.prm, &pl.conv, &pl.hist, D, HC, CONV, PLE_DILATION, EPS, t);
+            p.ple(&s.res, &s.pk, &s.pv, &pl.prm, &pl.conv, &pl.hist, D, HC, CONV, PLE_DILATION, EPS, t, if snap { Some(&self.ple_snap) } else { None });
         }
         self.hc_read(&mut p, &layer.attn, t);
         match &layer.mixer {
@@ -618,9 +684,9 @@ impl<'g> Qwen4Exp<'g> {
                 p.indep();
                 p.mvt(ab, &s.x, 0, D, &s.ab, 0, 2 * GV, t);
                 p.label("gdn conv");
-                p.conv(&s.a, &s.b, conv, hist, w, CONV, 1, true, t, w);
+                p.conv(&s.a, &s.b, conv, hist, w, CONV, 1, true, t, w, snaps.map(|v| &v[l].conv));
                 p.label("gdn rule");
-                p.gdn(&s.b, &s.ab, prm, &s.c, state, &s.d, GV, GK, EPS, t, [w, 2 * GV, GV * GD]);
+                p.gdn(&s.b, &s.ab, prm, &s.c, state, &s.d, GV, GK, EPS, t, [w, 2 * GV, GV * GD], snaps.map(|v| &v[l].state));
                 p.label("gdn mv");
                 p.mvt(out, &s.d, 0, GV * GD, &s.blk, 0, D, t);
             }
@@ -682,10 +748,10 @@ impl<'g> Qwen4Exp<'g> {
             p.ew(1, FF * t, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
             p.mvt(&layer.sh_down, &s.sa, 0, FF, &s.shared, 0, D, t);
         }
-        if t == 1 && !self.force_batch {
-            // (A barrier first: the experts read the router's choice.)
+        if t <= MAX_VERIFY && !self.force_batch {
+            // The device's experts read the router's choice themselves (a barrier first).
             p.label("experts");
-            p.moe(&self.banks[l], &s.x, self.h.route.buffer(), &s.gu, &s.act, &s.eg, TOP_K);
+            p.moe_tokens(&self.banks[l], &s.x, 0, D, self.h.route.buffer(), 0, RS, &s.gu, &s.act, &s.eg, 0, D, TOP_K, t);
         }
         Ok(p)
     }
@@ -734,6 +800,44 @@ impl<'g> Qwen4Exp<'g> {
         drop(p);
         self.ple.history.reset();
         self.pos = 0;
+        self.history.clear();
+        self.mtp_pos = 0;
+        self.mtp_row = 0;
+        Ok(())
+    }
+
+    /// After a `forward_snap` of `t` tokens, keeps only its first `keep` (1..=t): the recurrent
+    /// states return to those after token `keep - 1`; the attention caches need nothing (later
+    /// positions are overwritten).
+    pub fn rollback(&mut self, t: usize, keep: usize) -> Result<()> {
+        if keep == 0 || keep > t || t > MAX_VERIFY || t > self.pos {
+            return Err("native_rollback_invalid");
+        }
+        if keep < t {
+            let k = keep - 1;
+            let mut p = Pass::new(&self.o);
+            for (layer, sn) in self.layers.iter().zip(&self.snaps) {
+                if let Mixer::Gdn { hist, state, .. } = &layer.mixer {
+                    let n = GV * GD * GD;
+                    p.copyw(n, &sn.state, k * n, state, 0);
+                    p.indep();
+                    let h = (2 * GK * GD + GV * GD) * (CONV - 1);
+                    p.copyw(h, &sn.conv, k * h, hist, 0);
+                    p.indep();
+                }
+            }
+            let h = HC * D * (CONV - 1) * PLE_DILATION;
+            p.copyw(h, &self.ple_snap, k * h, &self.ple.hist, 0);
+            p.run(&self.gpu)?;
+        }
+        self.pos -= t - keep;
+        self.history.truncate(self.pos);
+        // The PLE token history: replayed from the kept tokens.
+        self.ple.history.reset();
+        let n = self.ple.hash.history_len();
+        for &tok in &self.history[self.history.len().saturating_sub(n)..] {
+            self.ple.hash.rows_and_advance(tok as i32, &mut self.ple.history).map_err(|_| "ple_failed")?;
+        }
         Ok(())
     }
 
@@ -755,10 +859,20 @@ impl<'g> Qwen4Exp<'g> {
         self.forward(&[token], false)
     }
 
+    /// `forward` keeping, with `snap`, the recurrent states after each token but the last
+    /// (`rollback` returns to one of them).
+    pub fn forward(&mut self, tokens: &[u32], all: bool) -> Result<()> {
+        self.forward_snap(tokens, all, false)
+    }
+
     /// Runs `tokens` (at most MAX_BATCH) at the next positions; then `candidates()` holds the
     /// last token's (`all`: every token's, `candidates_at`).
-    pub fn forward(&mut self, tokens: &[u32], all: bool) -> Result<()> {
+    pub fn forward_snap(&mut self, tokens: &[u32], all: bool, snap: bool) -> Result<()> {
         let t0 = std::time::Instant::now();
+        if snap && tokens.len() > MAX_VERIFY {
+            return Err("native_batch_too_large");
+        }
+        self.history.extend_from_slice(tokens);
         let t = tokens.len();
         if t == 0 || t > MAX_BATCH || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= self.vocab) {
             return Err("native_context_exceeded");
@@ -803,10 +917,25 @@ impl<'g> Qwen4Exp<'g> {
         if Pass::profiling() {
             for l in 0..=blocks {
                 let c = std::time::Instant::now();
-                self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), &logits_rows)?.run(&self.gpu)?;
+                self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), &logits_rows, snap)?.run(&self.gpu)?;
                 let c2 = std::time::Instant::now();
                 if l < blocks {
-                    if t == 1 && !self.force_batch {
+                    if t <= MAX_VERIFY && !self.force_batch && t > 1 {
+                        let routes = self.routes(t)?;
+                        let bank = &self.banks[l];
+                        let mut all = Vec::new();
+                        let mut host = Vec::new();
+                        for (i, r) in routes.iter().enumerate() {
+                            for &(e, w) in r {
+                                all.push(e);
+                                if bank.slot[e] == u32::MAX {
+                                    host.push((i, e, w));
+                                }
+                            }
+                        }
+                        self.host_batch(l, &host, t)?;
+                        chosen.push(all);
+                    } else if t == 1 && !self.force_batch {
                         chosen.push(self.host_experts(l)?);
                     } else {
                         let routes = self.routes(t)?;
@@ -837,7 +966,7 @@ impl<'g> Qwen4Exp<'g> {
         // Every pass is queued at once. With one token, pass l waits for the host's release
         // l (its experts of block l - 1); with more, block l's head waits for release 2l (the
         // host's experts of block l - 1) and its device experts for 2l + 1 (the lists).
-        let single = t == 1 && !self.force_batch;
+        let single = t <= MAX_VERIFY && !self.force_batch;
         let per = if single { 1 } else { 2 };
         let base = self.released;
         let t1 = std::time::Instant::now();
@@ -849,10 +978,24 @@ impl<'g> Qwen4Exp<'g> {
             passes.push((p, base));
         }
         for l in 0..=blocks {
-            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), &logits_rows)?, base + (per * l) as u64));
+            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), &logits_rows, snap)?, base + (per * l) as u64));
             if !single && l < blocks {
                 passes.push((self.record_experts(l, t), base + (per * l + 1) as u64));
             }
+        }
+        if std::env::var("KUNO_LLM_ONE_SUBMIT").is_ok() {
+            // (Timing experiment: the whole token as one submission, host experts skipped.)
+            let mut all = Pass::new(&self.o);
+            for (p, _) in passes.drain(..) {
+                all.ops.extend(p.ops);
+            }
+            let c = std::time::Instant::now();
+            // SAFETY: waited for right away.
+            unsafe { all.submit(&self.gpu, &[]) }?.wait()?;
+            drop(all);
+            self.split[0] += c.elapsed().as_secs_f64();
+            self.pos += t;
+            return Ok(());
         }
         let t2 = std::time::Instant::now();
         let mut pending = Vec::with_capacity(passes.len());
@@ -908,10 +1051,28 @@ impl<'g> Qwen4Exp<'g> {
             };
             waits += w.elapsed().as_secs_f64();
             let r = ready.and_then(|()| {
-                if single {
+                if single && t == 1 {
                     let c = self.host_experts(l)?;
                     self.timeline.signal(base + (l + 1) as u64)?;
                     Ok(c)
+                } else if single {
+                    // A few tokens: the host's experts for all of them at once.
+                    let routes = self.routes(t)?;
+                    let bank = &self.banks[l];
+                    let mut all = Vec::with_capacity(t * TOP_K);
+                    let mut host = Vec::new();
+                    for (i, r) in routes.iter().enumerate() {
+                        for &(e, w) in r {
+                            all.push(e);
+                            if bank.slot[e] == u32::MAX {
+                                host.push((i, e, w));
+                            }
+                        }
+                    }
+                    self.host_count.fetch_add(host.len(), std::sync::atomic::Ordering::Relaxed);
+                    self.host_batch(l, &host, t)?;
+                    self.timeline.signal(base + (l + 1) as u64)?;
+                    Ok(all)
                 } else {
                     let routes = self.routes(t)?;
                     let (all, host) = self.batch_lists(l, &routes)?;
@@ -935,10 +1096,12 @@ impl<'g> Qwen4Exp<'g> {
             }
         }
         if no_host {
+            let submitted = t3.elapsed().as_secs_f64();
             for x in pending.drain(..) {
                 x.wait()?;
             }
             waits = t3.elapsed().as_secs_f64();
+            eprint!("[submit {:.1} ms of {:.1}] ", submitted * 1e3, waits * 1e3);
         }
         let host_time = t3.elapsed().as_secs_f64();
         let end = base + (per * blocks) as u64;
@@ -988,3 +1151,321 @@ impl<'g> Qwen4Exp<'g> {
         Ok(raw.chunks_exact(2).map(|p| (p[1].to_bits(), p[0])).collect())
     }
 }
+
+/// The draft block (qwen4exp's MTP layer, Strata's Q2_0 sidecar): one attention block and MoE
+/// over the main model's streams. Cell c reads the main model's final streams R(c) and token
+/// T(c+1) at rotary position c, and proposes T(c+2); a chained draft reads the block's own
+/// output streams. Its 1-D norms are stored as Gemma's (1 + w).
+struct Mtp {
+    fc_e: QMat,
+    fc_h: QMat,
+    enorm: Buffer,
+    hnorm: Buffer,
+    attn: Hc,
+    ffn: Hc,
+    head_hc: Hc,
+    q: QMat,
+    k: QMat,
+    v: QMat,
+    qn: Buffer,
+    kn: Buffer,
+    o: QMat,
+    router: QMat,
+    sh_gate: QMat,
+    sh_up: QMat,
+    sh_down: QMat,
+    sh_inp: QMat,
+    bank: Bank,
+    /// The draft vocabulary's rows of the main head, and their token ids.
+    head: QMat,
+    vocab: Vec<u32>,
+    kc: Buffer,
+    vc: Buffer,
+    /// Scratch: the conditioning inputs (hidden rows, normed embedding and its projection),
+    /// the block's own streams and the head's logits/candidates.
+    hid: Buffer,
+    hn: Buffer,
+    emb: Mapped,
+    e: Buffer,
+    ev: Buffer,
+    res: Buffer,
+    route: Buffer,
+    zero: Buffer,
+    logits: Buffer,
+    top: Mapped,
+}
+
+/// Drafts per verification.
+pub const DRAFTS: usize = MAX_VERIFY - 1;
+/// Candidates the draft head hands the host.
+const DRAFT_TOP: usize = 8;
+
+fn plus_one(mut v: Vec<f32>) -> Vec<f32> {
+    v.iter_mut().for_each(|x| *x += 1.0);
+    v
+}
+
+impl Mtp {
+    fn load(gpu: &Gpu, m: &Gguf, main: &Gguf, vocab: Vec<u32>, max_positions: usize) -> Result<Self> {
+        if m.arch != "qwen4exp-mtp" {
+            return Err("mtp_file_invalid");
+        }
+        let mat = |name: &str| -> Result<QMat> { QMat::upload(gpu, &m.matrix(name)?, 1) };
+        let norm = |name: &str| -> Result<Buffer> { floats(gpu, &plus_one(m.vector(name)?)) };
+        let hc = |base: &str, inject: bool| -> Result<Hc> {
+            let down = format!("{base}.input_mix_weight_down.weight");
+            let inj = format!("{base}.block_inject_weight.weight");
+            let names: Vec<&str> = if inject { vec![&down, &inj] } else { vec![&down] };
+            Ok(Hc {
+                norm: norm(&format!("{base}.hc_norm.weight"))?,
+                down: QMat::upload(gpu, &m.concat(&names)?, 1)?,
+                up: mat(&format!("{base}.input_mix_weight_up.weight"))?,
+            })
+        };
+        // The draft vocabulary's rows of the main head (Q6_K rows gathered).
+        let out = main.matrix("output.weight")?;
+        let mut rows = Vec::with_capacity(vocab.len() * out.row_bytes);
+        for &id in &vocab {
+            rows.extend_from_slice(&out.bytes[id as usize * out.row_bytes..][..out.row_bytes]);
+        }
+        let head = QMat::upload(gpu, &Matrix { dtype: out.dtype, rows: vocab.len(), cols: out.cols, row_bytes: out.row_bytes, bytes: rows }, 1)?;
+        let l = "mtp.layers.0";
+        let bank = Bank::load_fused(gpu, m, &format!("{l}.mlp.experts.gate_up_proj"), &format!("{l}.mlp.experts.down_proj"))?;
+        let t = MAX_BATCH;
+        Ok(Self {
+            fc_e: mat("mtp.fc_embedding.weight")?,
+            fc_h: mat("mtp.fc_hidden.weight")?,
+            enorm: norm("mtp.pre_fc_norm_embedding.weight")?,
+            hnorm: norm("mtp.pre_fc_norm_hidden.weight")?,
+            attn: hc(&format!("{l}.attn_hyper_connection"), true)?,
+            ffn: hc(&format!("{l}.mlp_hyper_connection"), true)?,
+            head_hc: hc("mtp.hyper_connection_mixer", false)?,
+            q: mat(&format!("{l}.self_attn.q_proj.weight"))?,
+            k: mat(&format!("{l}.self_attn.k_proj.weight"))?,
+            v: mat(&format!("{l}.self_attn.v_proj.weight"))?,
+            qn: norm(&format!("{l}.self_attn.q_norm.weight"))?,
+            kn: norm(&format!("{l}.self_attn.k_norm.weight"))?,
+            o: mat(&format!("{l}.self_attn.o_proj.weight"))?,
+            router: mat(&format!("{l}.mlp.gate.weight"))?,
+            sh_gate: mat(&format!("{l}.mlp.shared_expert.gate_proj.weight"))?,
+            sh_up: mat(&format!("{l}.mlp.shared_expert.up_proj.weight"))?,
+            sh_down: mat(&format!("{l}.mlp.shared_expert.down_proj.weight"))?,
+            sh_inp: mat(&format!("{l}.mlp.shared_expert_gate.weight"))?,
+            bank,
+            head,
+            vocab,
+            kc: zeros(gpu, max_positions * KVH * HD)?,
+            vc: zeros(gpu, max_positions * KVH * HD)?,
+            hid: zeros(gpu, MAX_VERIFY * HC * D)?,
+            hn: zeros(gpu, t.min(MAX_BATCH) * HC * D)?,
+            emb: gpu.mapped((t * D * 4) as u64)?,
+            e: zeros(gpu, t * D)?,
+            ev: zeros(gpu, t * D)?,
+            res: zeros(gpu, t * HC * D)?,
+            route: zeros(gpu, t * RS + 4)?,
+            zero: zeros(gpu, t * D)?,
+            logits: zeros(gpu, vocab_len_padded(t))?,
+            top: gpu.mapped((2 * DRAFT_TOP * 4) as u64)?,
+        })
+    }
+}
+
+fn vocab_len_padded(_t: usize) -> usize {
+    // One row of draft logits (the vocabulary subset is at most the full vocabulary).
+    248_320
+}
+
+impl<'g> Qwen4Exp<'g> {
+    /// Records the draft block over `t` cells from `pos`: hidden rows in `mtp.hid` (or the
+    /// main streams' rows from `row`, `from_main`), tokens' embeddings in `mtp.emb`. With
+    /// `kv_only` only its attention cache is written; else the last cell's candidates go to
+    /// `mtp.top` and its output streams to `mtp.hid` row 0.
+    fn record_mtp(&self, t: usize, pos: usize, from_main: Option<usize>, kv_only: bool) -> Result<Pass<'_>> {
+        let m = self.mtp.as_ref().ok_or("mtp_missing")?;
+        let s = &self.s;
+        let mut p = Pass::new(&self.o);
+        p.label("mtp");
+        let (hid, hid_off) = match from_main {
+            Some(row) => (&s.res, row * HC * D),
+            None => (&m.hid, 0),
+        };
+        // Conditioning: one RMS over all four streams of the hidden, one over the embedding.
+        p.rmsnorm(hid, hid_off, HC * D, &m.hn, 0, HC * D, &m.hnorm, HC * D, t, 0, EPS, 1);
+        p.indep();
+        p.rmsnorm(m.emb.buffer(), 0, D, &m.e, 0, D, &m.enorm, D, t, 0, EPS, 1);
+        p.mvt(&m.fc_h, &m.hn, 0, D, &m.res, 0, D, HC * t);
+        p.indep();
+        p.mvt(&m.fc_e, &m.e, 0, D, &m.ev, 0, D, t);
+        p.ew(10, HC * D * t, &m.ev, 0, &m.ev, 0, &m.res, 0, f32::from_bits(D as u32));
+        // Attention (dense over every cell so far).
+        self.mtp_hc_read(&mut p, m, &m.attn, t);
+        let kv = KVH * HD;
+        p.mvt(&m.q, &s.x, 0, D, &s.a, 0, 2 * QH * HD, t);
+        p.indep();
+        p.mvt(&m.k, &s.x, 0, D, &s.c, 0, kv, t);
+        p.indep();
+        p.mvt(&m.v, &s.x, 0, D, &m.vc, pos * kv, kv, t);
+        p.rmsnorm(&s.a, 0, 2 * HD, &s.b, 0, HD, &m.qn, HD, QH * t, 0, EPS, 1);
+        p.indep();
+        p.rmsnorm(&s.c, 0, HD, &m.kc, pos * kv, HD, &m.kn, HD, KVH * t, 0, EPS, 1);
+        p.rope(&s.b, 0, QH * HD, &self.rope, QH, HD, ROT, pos, t);
+        p.indep();
+        p.rope(&m.kc, pos * kv, kv, &self.rope, KVH, HD, ROT, pos, t);
+        if kv_only {
+            return Ok(p);
+        }
+        p.flash(&s.b, QH * HD, &m.kc, &m.vc, &s.d, QH * HD, &s.a, [HD, 2 * HD, 2 * QH * HD], QH, KVH, HD, pos, t);
+        p.mvt(&m.o, &s.d, 0, QH * HD, &s.blk, 0, D, t);
+        p.hccomb(&m.res, &s.blk, D, &s.low, LR, LOW, D, HC, t);
+        // MoE: every expert is on the device; the shared expert gated.
+        self.mtp_hc_read(&mut p, m, &m.ffn, t);
+        p.mvt(&m.router, &s.x, 0, D, &s.rl, 0, EXPERTS, t);
+        p.indep();
+        p.mvt(&m.sh_gate, &s.x, 0, D, &s.sg, 0, FF, t);
+        p.indep();
+        p.mvt(&m.sh_up, &s.x, 0, D, &s.su, 0, FF, t);
+        p.indep();
+        p.mvt(&m.sh_inp, &s.x, 0, D, &s.scal, 0, 1, t);
+        p.router(&s.rl, &m.route, EXPERTS, TOP_K, true, t, RS, 0);
+        p.indep();
+        p.ew(1, FF * t, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
+        p.mvt(&m.sh_down, &s.sa, 0, FF, &s.shared, 0, D, t);
+        p.moe_tokens(&m.bank, &s.x, 0, D, &m.route, 0, RS, &s.gu, &s.act, &s.eg, 0, D, TOP_K, t);
+        p.ffncomb(&m.res, &m.zero, &s.eg, &s.shared, &s.scal, &s.low, LR, LOW, D, HC, t);
+        // The last cell's streams (for a chained draft) and its proposal.
+        p.copy(HC * D, 1, &m.res, (t - 1) * HC * D, 0, &m.hid, 0, 0);
+        p.indep();
+        self.mtp_hc_read_rows(&mut p, m, &m.head_hc, t);
+        p.mv_large(&m.head, &s.x, (t - 1) * D, &m.logits, 0);
+        p.topk(&m.logits, 0, m.vocab.len(), DRAFT_TOP, &s.top_a, &s.top_b, m.top.buffer(), 0);
+        Ok(p)
+    }
+
+    /// The hyper-connection read of the draft block's own streams (`m.res`) into `s.x`.
+    fn mtp_hc_read<'a>(&'a self, p: &mut Pass<'a>, m: &'a Mtp, hc: &'a Hc, t: usize) {
+        let s = &self.s;
+        p.rmsnorm(&m.res, 0, D, &s.norm, 0, D, &hc.norm, D, HC * t, 1, EPS, HC);
+        if t == 1 {
+            p.mv_ex(&hc.down, &s.norm, 0, &s.low, 0, LR, 1.0 / HC as f32, false);
+            p.hcup(&hc.up, &s.low, LOW, &s.norm, &s.x, D, HC, 1);
+        } else {
+            p.mvt(&hc.down, &s.norm, 0, HC * D, &s.low, 0, LOW, t);
+            p.ew(0, LOW * t, &s.low, 0, &s.low, 0, &s.low2, 0, 1.0 / HC as f32);
+            p.hcup(&hc.up, &s.low2, LOW, &s.norm, &s.x, D, HC, t);
+        }
+    }
+    fn mtp_hc_read_rows<'a>(&'a self, p: &mut Pass<'a>, m: &'a Mtp, hc: &'a Hc, t: usize) {
+        self.mtp_hc_read(p, m, hc, t);
+    }
+
+    fn mtp_embed(&self, tokens: &[u32]) -> Result<()> {
+        let m = self.mtp.as_ref().ok_or("mtp_missing")?;
+        let mut emb = vec![0f32; tokens.len() * D];
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.g.rows("token_embd.weight", tok as usize, 1)?.decode_row(0, &mut emb[i * D..][..D])?;
+        }
+        self.gpu.write_mapped(&m.emb, 0, &emb)
+    }
+
+    fn mtp_candidates(&self) -> Result<Vec<(u32, f32)>> {
+        let m = self.mtp.as_ref().ok_or("mtp_missing")?;
+        let mut raw = vec![0f32; 2 * DRAFT_TOP];
+        self.gpu.read_mapped(&m.top, 0, &mut raw)?;
+        raw.chunks_exact(2)
+            .map(|p| m.vocab.get(p[1].to_bits() as usize).map(|&id| (id, p[0])).ok_or("mtp_failed"))
+            .collect()
+    }
+
+    /// Prompt processing with the draft block: `forward` in batches, the draft block's cache
+    /// written for every cell whose next token is known (all but the last position's, which
+    /// the first draft runs). Afterwards `candidates()` holds the next token's.
+    pub fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        if tokens.is_empty() {
+            return Err("native_prompt_empty");
+        }
+        let base = self.pos;
+        let total = base + tokens.len();
+        if self.mtp.is_some() && self.mtp_pos < base {
+            // Cells left from the last forward (their streams still in its rows).
+            let mut next: Vec<u32> = self.history[self.mtp_pos + 1..base].to_vec();
+            next.push(tokens[0]);
+            let cells = base - self.mtp_pos;
+            self.mtp_embed(&next)?;
+            self.record_mtp(cells, self.mtp_pos, Some(self.mtp_row), true)?.run(&self.gpu)?;
+            self.mtp_pos = base;
+        }
+        for chunk in tokens.chunks(MAX_BATCH) {
+            let start = self.pos;
+            self.forward(chunk, false)?;
+            if self.mtp.is_some() {
+                let end = (start + chunk.len()).min(total - 1);
+                if end > start {
+                    let next = tokens[start + 1 - base..end + 1 - base].to_vec();
+                    self.mtp_embed(&next)?;
+                    self.record_mtp(end - start, start, Some(0), true)?.run(&self.gpu)?;
+                }
+                self.mtp_pos = end;
+                self.mtp_row = end - start;
+            }
+        }
+        Ok(())
+    }
+
+    /// One speculative step after the last forward: `x` is the token sampled for the next
+    /// position (not yet run). The draft block proposes up to DRAFTS tokens; one forward
+    /// checks them with `x`; `sample` picks each position's token from its candidates.
+    /// Returns the tokens decided (the last one, not yet run, is the next `x`).
+    pub fn speculate(&mut self, x: u32, drafts: usize, sample: &mut dyn FnMut(&[(u32, f32)]) -> u32) -> Result<Vec<u32>> {
+        if self.mtp.is_none() || drafts == 0 {
+            self.step(x)?;
+            return Ok(vec![sample(&self.candidates()?)]);
+        }
+        let drafts = drafts.min(DRAFTS).min(self.max_positions.saturating_sub(self.pos + 1));
+        let q = self.pos - 1;
+        // Cells mtp_pos..=q from the last forward's streams (rows mtp_row..), the last with x.
+        let cells = q + 1 - self.mtp_pos;
+        if cells == 0 || cells > MAX_VERIFY {
+            return Err("mtp_state_invalid");
+        }
+        let c0 = std::time::Instant::now();
+        let mut next: Vec<u32> = self.history[self.mtp_pos + 1..].to_vec();
+        next.push(x);
+        self.mtp_embed(&next)?;
+        self.record_mtp(cells, self.mtp_pos, Some(self.mtp_row), false)?.run(&self.gpu)?;
+        let mut d = vec![self.mtp_candidates()?[0].0];
+        for i in 1..drafts {
+            self.mtp_embed(&d[i - 1..i])?;
+            self.record_mtp(1, q + i, None, false)?.run(&self.gpu)?;
+            d.push(self.mtp_candidates()?[0].0);
+        }
+        self.mtp_pos = q + 1;
+        // Verify x and the drafts.
+        let mut batch = vec![x];
+        batch.extend_from_slice(&d);
+        let t = batch.len();
+        let c1 = std::time::Instant::now();
+        self.forward_snap(&batch, true, true)?;
+        let c2 = std::time::Instant::now();
+        let mut out = Vec::with_capacity(t);
+        let mut y = sample(&self.candidates_at(0)?);
+        out.push(y);
+        let mut k = 0;
+        while k < d.len() && y == d[k] {
+            k += 1;
+            y = sample(&self.candidates_at(k)?);
+            out.push(y);
+        }
+        self.spec_stats[0] += 1;
+        self.spec_stats[1] += k;
+        self.spec_hist[k] += 1;
+        self.rollback(t, k + 1)?;
+        self.mtp_row = 0;
+        self.spec_time[0] += (c1 - c0).as_secs_f64();
+        self.spec_time[1] += (c2 - c1).as_secs_f64();
+        self.spec_time[2] += c2.elapsed().as_secs_f64();
+        Ok(out)
+    }
+}
+
+/// Strata's multilingual draft vocabulary (data/NOTICE.md).
+const DRAFT_VOCAB: &[u8] = include_bytes!("../../data/qwen4exp-draft-vocab.bin");

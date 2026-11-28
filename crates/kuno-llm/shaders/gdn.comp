@@ -14,8 +14,11 @@ layout(set = 0, binding = 2) readonly buffer P { float prm[]; };
 layout(set = 0, binding = 3) readonly buffer Z { float z[]; };
 layout(set = 0, binding = 4) buffer S { float state[]; };
 layout(set = 0, binding = 5) buffer O { float o[]; };
+// With snap > 0: the state after each token t < tokens - 1 also goes to snaps[t] (rollback).
+layout(set = 0, binding = 6) buffer Snap { float snaps[]; };
 layout(push_constant) uniform Constants {
     uint heads; uint key_heads; float eps; uint ab_off; uint tokens; uint u_stride; uint ab_stride; uint z_stride;
+    uint snap;
 } p;
 const uint D = 128u;
 shared float q[D], k[D], red[D];
@@ -50,9 +53,12 @@ void main() {
         for (uint i = 0u; i < D; i++) pred += state[base + i * D] * k[i];
         float delta = (v - pred * decay) * beta;
         float out_ = 0.0;
+        bool keep = p.snap > 0u && t + 1u < p.tokens;
+        uint sb = t * p.heads * D * D + base;
         for (uint i = 0u; i < D; i++) {
             float s = state[base + i * D] * decay + k[i] * delta;
             state[base + i * D] = s;
+            if (keep) snaps[sb + i * D] = s;
             out_ += s * q[i];
         }
         float inv = inversesqrt(total(out_ * out_) / float(D) + p.eps);

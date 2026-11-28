@@ -13,7 +13,9 @@ layout(set = 0, binding = 2) readonly buffer V { float value[]; };
 layout(set = 0, binding = 3) readonly buffer P { float prm[]; };
 layout(set = 0, binding = 4) readonly buffer W { float cw[]; };
 layout(set = 0, binding = 5) buffer H { float hist[]; };
-layout(push_constant) uniform Constants { uint width; uint streams; uint kernel; uint dilation; float eps; uint tokens; } p;
+// snap > 0: the history after each token t < tokens - 1 also goes to snaps[t] (rollback).
+layout(set = 0, binding = 6) buffer Snap { float snaps[]; };
+layout(push_constant) uniform Constants { uint width; uint streams; uint kernel; uint dilation; float eps; uint tokens; uint snap; } p;
 shared float red[256];
 float total(float v) {
     uint t = gl_LocalInvocationIndex;
@@ -49,6 +51,8 @@ void main() {
             for (uint k = 0u; k + 1u < p.kernel; k++) s += hist[hb + k * p.dilation] * cw[ch * p.kernel + k];
             for (uint i = 0u; i + 1u < past; i++) hist[hb + i] = hist[hb + i + 1u];
             hist[hb + past - 1u] = nrm;
+            if (p.snap > 0u && tok + 1u < p.tokens)
+                for (uint i = 0u; i < past; i++) snaps[tok * n * past + hb + i] = hist[hb + i];
             res[b + d] += g + s / (1.0 + exp(-s));
         }
         barrier();

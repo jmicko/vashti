@@ -57,12 +57,17 @@ pub const HALF_LIFE: f32 = 64.0;
 
 /// One expert's device record: gate, up and down bytes, each part on 16 bytes.
 fn record(gate: &Matrix, up: &Matrix, down: &Matrix, bytes: usize) -> Vec<u8> {
-    let g = gate.bytes.len().next_multiple_of(16);
     let mut out = vec![0u8; bytes];
+    record_into(gate, up, down, &mut out);
+    out
+}
+
+/// `record` into `out` (its exact size; padding left as it is).
+fn record_into(gate: &Matrix, up: &Matrix, down: &Matrix, out: &mut [u8]) {
+    let g = gate.bytes.len().next_multiple_of(16);
     out[..gate.bytes.len()].copy_from_slice(&gate.bytes);
     out[g..g + up.bytes.len()].copy_from_slice(&up.bytes);
     out[2 * g..2 * g + down.bytes.len()].copy_from_slice(&down.bytes);
-    out
 }
 
 /// A ranking of (block, expert) pairs by routing frequency (Strata's `STRP` profile).
@@ -197,8 +202,7 @@ impl Bank {
             return None;
         }
         let h = self.host[hot].as_ref()?;
-        let r = record(&h.gate, &h.up, &h.down, self.rec_words * 4);
-        stage[..r.len()].copy_from_slice(&r);
+        record_into(&h.gate, &h.up, &h.down, &mut stage[..self.rec_words * 4]);
         self.slot[hot] = s as u32;
         self.slot[cold] = u32::MAX;
         self.resident[s] = hot;
@@ -377,5 +381,46 @@ impl Bank {
             eprintln!("host batch: {} picks, {} experts, {:.1} ms (gate/up {:.1}), total {:.1} ms", n, groups.len(), t_down * 1e3, t_gu * 1e3, clock.elapsed().as_secs_f64() * 1e3);
         }
         out
+    }
+
+    /// A block whose gate and up are one stacked tensor ([2ff][d] per expert: gate rows,
+    /// then up), every expert on the device.
+    pub fn load_fused(gpu: &Gpu, g: &Gguf, gate_up: &str, down: &str) -> Result<Self> {
+        let gu = g.matrix(gate_up)?;
+        let dn = g.matrix(down)?;
+        let experts = g.file.tensors()[gate_up].dimensions()[2] as usize;
+        let (d, ff) = (gu.cols, dn.cols);
+        if gu.rows != 2 * ff * experts || dn.rows != d * experts {
+            return Err("model_file_invalid");
+        }
+        let gseg = (ff * gu.row_bytes).next_multiple_of(16);
+        let dseg = (d * dn.row_bytes).next_multiple_of(16);
+        let rec_words = (2 * gseg + dseg) / 4;
+        let mut bytes = vec![0u8; experts * rec_words * 4];
+        for e in 0..experts {
+            let r = &mut bytes[e * rec_words * 4..][..rec_words * 4];
+            let half = ff * gu.row_bytes;
+            let src = &gu.bytes[e * 2 * half..][..2 * half];
+            r[..half].copy_from_slice(&src[..half]);
+            r[gseg..gseg + half].copy_from_slice(&src[half..]);
+            r[2 * gseg..2 * gseg + d * dn.row_bytes].copy_from_slice(&dn.bytes[e * d * dn.row_bytes..][..d * dn.row_bytes]);
+        }
+        let slot: Vec<u32> = (0..experts as u32).collect();
+        Ok(Self {
+            gkind: gu.dtype,
+            dkind: dn.dtype,
+            ff,
+            d,
+            rec_words,
+            up_off: gseg / 4,
+            down_off: 2 * gseg / 4,
+            capacity: experts,
+            w: Some(upload(gpu, &bytes)?),
+            slots: upload(gpu, bytes_of(&slot))?,
+            slot,
+            host: (0..experts).map(|_| None).collect(),
+            resident: (0..experts).collect(),
+            uses: vec![0.0; experts],
+        })
     }
 }

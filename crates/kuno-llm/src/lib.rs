@@ -28,7 +28,11 @@ impl Gguf {
             max_tensor_read_bytes: 1 << 36,
             ..GgufLimits::default()
         };
-        let file = GgufFile::open_shards(shards, limits).map_err(|_| "model_file_invalid")?;
+        let opened = if shards.len() == 1 { GgufFile::open(&shards[0], limits) } else { GgufFile::open_shards(shards, limits) };
+        let file = opened.map_err(|e| {
+            eprintln!("gguf: {e:?}");
+            "model_file_invalid"
+        })?;
         let arch = file
             .metadata()
             .get("general.architecture")
