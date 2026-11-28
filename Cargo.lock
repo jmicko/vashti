@@ -2774,6 +2774,7 @@ dependencies = [
  "kuno-audio",
  "kuno-glm",
  "kuno-image",
+ "kuno-llm",
  "kuno-protocol",
  "kuno-text",
  "libc",
