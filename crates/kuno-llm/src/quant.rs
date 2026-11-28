@@ -40,6 +40,24 @@ pub fn padded(m: &Matrix) -> Vec<u8> {
     out
 }
 
+/// The inverse of `padded`: padded rows of `dtype` back to GGUF bytes.
+pub fn unpadded(dtype: TensorType, bytes: &[u8]) -> Vec<u8> {
+    let (_, words) = block(dtype);
+    let src = match dtype {
+        TensorType::F32 => 128,
+        TensorType::F16 | TensorType::Bf16 => 64,
+        other => other.block_bytes() as usize,
+    };
+    if src == words * 4 {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len() / (words * 4) * src);
+    for b in bytes.chunks_exact(words * 4) {
+        out.extend_from_slice(&b[..src]);
+    }
+    out
+}
+
 /// The magnitude grids of IQ2_S, IQ3_S and IQ3_XXS, as quant.glsl's tables.
 pub fn tables(gpu: &Gpu) -> Result<Buffer> {
     let mut t: Vec<u32> = Vec::with_capacity(2048 + 512 + 256);
@@ -118,10 +136,18 @@ impl Kernels {
             tables: tables(gpu)?,
         })
     }
+    /// Rows a qmv workgroup takes (qmv.comp's lanes per row).
+    pub fn rows_per_group(&self, constants: &[u32; 7]) -> usize {
+        if constants[6] & 2 != 0 {
+            return 1;
+        }
+        let tasks = (constants[1] / 32).max(1);
+        let lpr = tasks.next_power_of_two().min(self.lanes);
+        (128 / lpr) as usize
+    }
     /// A qmv step over `constants` (from `QMat::constants`).
     pub fn qmv<'a>(&'a self, buffers: &'a [&'a Buffer; 4], constants: &'a [u32; 7]) -> Step<'a> {
-        let rows_per_group = if constants[6] & 2 != 0 { 1 } else { 128 / self.lanes };
-        let groups = constants[0].div_ceil(rows_per_group);
+        let groups = constants[0].div_ceil(self.rows_per_group(constants) as u32);
         Step {
             kernel: &self.qmv,
             buffers,

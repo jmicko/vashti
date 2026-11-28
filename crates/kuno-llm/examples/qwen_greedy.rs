@@ -23,6 +23,8 @@ fn main() {
     eprintln!("prompt {:.1}s", t1.elapsed().as_secs_f64());
     let mut out = Vec::new();
     m.timing = [0.0; 2];
+    m.split = [0.0; 3];
+    m.prep = [0.0; 3];
     m.host_count.store(0, std::sync::atomic::Ordering::Relaxed);
     eprintln!("slots per block {}", m.capacity);
     if std::env::var("PROFILE").is_ok() {
@@ -30,13 +32,7 @@ fn main() {
     }
     let t2 = std::time::Instant::now();
     for _ in 0..n {
-        let logits = m.logits().expect("logits");
-        let mut best = 0;
-        for (i, v) in logits.iter().enumerate() {
-            if *v > logits[best] {
-                best = i;
-            }
-        }
+        let best = m.candidates().expect("candidates")[0].0 as usize;
         out.push(best as u32);
         eprint!("{} ", best);
         if best as u32 == tok.eos_token_id() || tok.is_special(best as u32) {
@@ -45,6 +41,8 @@ fn main() {
         m.step(best as u32).expect("step");
     }
     eprintln!("\n{} tokens in {:.1}s; device {:.2}s, host experts {:.2}s ({} runs)", out.len(), t2.elapsed().as_secs_f64(), m.timing[0], m.timing[1], m.host_count.load(std::sync::atomic::Ordering::Relaxed));
+    eprintln!("input {:.2}s, record {:.2}s, submit {:.2}s", m.prep[0], m.prep[1], m.prep[2]);
+    eprintln!("route waits {:.2}s, host experts {:.2}s, trades {:.2}s", m.split[0], m.split[1], m.split[2]);
     if let Some(map) = kuno_llm::ops::PROFILE.lock().unwrap().as_ref() {
         let total: f64 = map.values().map(|v| v.0).sum();
         for (k, (t, c)) in map {

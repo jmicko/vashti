@@ -1,0 +1,49 @@
+// The k largest of n values (k <= 64; ties: the lower id first), in stages: workgroup g sorts
+// the 1024 candidates from 1024*g (values, and their ids when flags 1, else the index) and
+// writes its first k as (value, id) pairs at out[2*(g*k + i)].
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer In { float v_in[]; };
+layout(set = 0, binding = 1) buffer Out { uint out_[]; };
+layout(push_constant) uniform Constants { uint n; uint k; uint flags; uint in_off; } p;
+shared float sv[1024];
+shared uint si[1024];
+bool before(uint a, uint b) { // a sorts before b
+    return sv[a] > sv[b] || (sv[a] == sv[b] && si[a] < si[b]);
+}
+void main() {
+    uint g = gl_WorkGroupID.x, t = gl_LocalInvocationIndex;
+    for (uint j = t; j < 1024u; j += 256u) {
+        uint i = g * 1024u + j;
+        if (i < p.n) {
+            if ((p.flags & 1u) != 0u) {
+                sv[j] = uintBitsToFloat(floatBitsToUint(v_in[p.in_off + 2u * i]));
+                si[j] = floatBitsToUint(v_in[p.in_off + 2u * i + 1u]);
+            } else {
+                sv[j] = v_in[p.in_off + i];
+                si[j] = i;
+            }
+        } else {
+            sv[j] = -3.4e38;
+            si[j] = 0xffffffffu;
+        }
+    }
+    barrier();
+    for (uint size = 2u; size <= 1024u; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            for (uint j = t; j < 512u; j += 256u) {
+                uint a = 2u * stride * (j / stride) + j % stride, b = a + stride;
+                bool up = (a & size) == 0u;
+                if (before(b, a) == up) {
+                    float tv = sv[a]; sv[a] = sv[b]; sv[b] = tv;
+                    uint ti = si[a]; si[a] = si[b]; si[b] = ti;
+                }
+            }
+            barrier();
+        }
+    }
+    if (t < p.k) {
+        out_[2u * (g * p.k + t)] = floatBitsToUint(sv[t]);
+        out_[2u * (g * p.k + t) + 1u] = si[t];
+    }
+}

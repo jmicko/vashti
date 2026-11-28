@@ -2,7 +2,8 @@
 //
 // Weights are uploaded as GGUF stores them, each block padded at its end to whole 32-bit
 // words (`quant.rs`'s `block_words`), so a block's byte offsets are the GGML struct's. The
-// including shader declares `uint w[]` (weights), `vec4 x[]` (inputs) and the tables buffer
+// including shader declares `uint w[]` and, aliased on the same binding, `uvec4 w4[]`
+// (weights), `vec4 x[]` (inputs) and the tables buffer
 // (`uint grid2[2048]; uint grid3s[512]; uint grid3x[256];`: IQ2_S's, IQ3_S's and IQ3_XXS's
 // magnitude grids, little-endian bytes).
 //
@@ -91,21 +92,24 @@ uvec2 scale_min(uint wb, uint j) {
 float dot32(uint kind, uint wb, uint ib, uint xv) {
     float sum = 0.0;
     switch (kind) {
+    // f32, f16 and bf16 blocks start on 16 bytes: read whole uvec4s.
     case K_F32:
-        for (uint k = 0u; k < 8u; k++)
-            sum += dot(vec4(uintBitsToFloat(w[wb + 4u * k]), uintBitsToFloat(w[wb + 4u * k + 1u]),
-                            uintBitsToFloat(w[wb + 4u * k + 2u]), uintBitsToFloat(w[wb + 4u * k + 3u])),
-                       x[xv + k]);
+        for (uint k = 0u; k < 8u; k++) sum += dot(uintBitsToFloat(w4[(wb >> 2) + k]), x[xv + k]);
         return sum;
     case K_F16:
-        for (uint k = 0u; k < 8u; k++)
-            sum += dot(vec4(unpackHalf2x16(w[wb + 2u * k]), unpackHalf2x16(w[wb + 2u * k + 1u])), x[xv + k]);
+        for (uint k = 0u; k < 4u; k++) {
+            uvec4 v = w4[(wb >> 2) + k];
+            sum += dot(vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)), x[xv + 2u * k])
+                + dot(vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w)), x[xv + 2u * k + 1u]);
+        }
         return sum;
     case K_BF16:
-        for (uint k = 0u; k < 8u; k++) {
-            uint a = w[wb + 2u * k], b = w[wb + 2u * k + 1u];
-            sum += dot(vec4(uintBitsToFloat(a << 16), uintBitsToFloat(a & 0xffff0000u),
-                            uintBitsToFloat(b << 16), uintBitsToFloat(b & 0xffff0000u)), x[xv + k]);
+        for (uint k = 0u; k < 4u; k++) {
+            uvec4 v = w4[(wb >> 2) + k];
+            sum += dot(vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xffff0000u),
+                            uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xffff0000u)), x[xv + 2u * k])
+                + dot(vec4(uintBitsToFloat(v.z << 16), uintBitsToFloat(v.z & 0xffff0000u),
+                           uintBitsToFloat(v.w << 16), uintBitsToFloat(v.w & 0xffff0000u)), x[xv + 2u * k + 1u]);
         }
         return sum;
     case K_Q8_0:

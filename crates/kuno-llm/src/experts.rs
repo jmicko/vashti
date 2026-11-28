@@ -45,7 +45,15 @@ pub struct Bank {
     pub slots: Buffer,
     pub slot: Vec<u32>,
     pub host: Vec<Option<HostExpert>>,
+    /// Per slot the expert in it.
+    pub resident: Vec<usize>,
+    /// Recent use per expert (a count decaying by half every HALF_LIFE tokens; in memory
+    /// only: nothing about requests is kept).
+    pub uses: Vec<f32>,
 }
+
+/// Tokens for a use's weight to halve.
+pub const HALF_LIFE: f32 = 64.0;
 
 /// Bytes of one expert's record on the device.
 pub fn record_bytes(g: &Gguf, n: &Names) -> Result<usize> {
@@ -127,9 +135,70 @@ impl Bank {
             capacity,
             w,
             slots: upload(gpu, bytes_of(&slot))?,
+            resident: (0..capacity).collect(),
+            uses: vec![0.0; experts],
             slot,
             host,
         })
+    }
+
+    /// One token's choice: every expert's use decays, the chosen ones' grows.
+    pub fn note(&mut self, chosen: &[usize]) {
+        let decay = 0.5f32.powf(1.0 / HALF_LIFE);
+        self.uses.iter_mut().for_each(|u| *u *= decay);
+        for &e in chosen {
+            self.uses[e] += 1.0;
+        }
+    }
+
+    /// Moves the most used host expert onto the device in place of the least used resident
+    /// one (which goes to host memory), when it is used clearly more. No pass may be
+    /// running. Returns whether it traded.
+    pub fn trade(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some(w) = &self.w else { return Ok(false) };
+        let Some(hot) = (0..self.uses.len())
+            .filter(|e| self.slot[*e] == u32::MAX)
+            .max_by(|a, b| self.uses[*a].total_cmp(&self.uses[*b]))
+        else {
+            return Ok(false);
+        };
+        let (s, cold) = self
+            .resident
+            .iter()
+            .enumerate()
+            .min_by(|a, b| self.uses[*a.1].total_cmp(&self.uses[*b.1]))
+            .map(|(s, e)| (s, *e))
+            .ok_or("expert_bank_empty")?;
+        if self.uses[hot] < 1.25 * self.uses[cold] + 0.5 {
+            return Ok(false);
+        }
+        let rec = self.rec_words * 4;
+        let back = gpu.download(w, (s * rec) as u64, rec)?;
+        let h = self.host[hot].take().ok_or("expert_bank_invalid")?;
+        let mut bytes = Vec::with_capacity(rec);
+        bytes.extend_from_slice(&quant::padded(&h.gate));
+        bytes.extend_from_slice(&quant::padded(&h.up));
+        bytes.extend_from_slice(&quant::padded(&h.down));
+        gpu.upload(w, (s * rec) as u64, &bytes)?;
+        let m = |dtype: TensorType, rows: usize, like: &Matrix, b: &[u8]| Matrix {
+            dtype,
+            rows,
+            cols: like.cols,
+            row_bytes: like.row_bytes,
+            bytes: quant::unpadded(dtype, b),
+        };
+        let (g, d) = (self.up_off * 4, self.down_off * 4);
+        self.host[cold] = Some(HostExpert {
+            gate: m(self.gkind, self.ff, &h.gate, &back[..g]),
+            up: m(self.gkind, self.ff, &h.up, &back[g..d]),
+            down: m(self.dkind, self.d, &h.down, &back[d..]),
+        });
+        self.slot[hot] = s as u32;
+        self.slot[cold] = u32::MAX;
+        self.resident[s] = hot;
+        gpu.upload(&self.slots, (hot * 4) as u64, bytes_of(&[s as u32]))?;
+        gpu.upload(&self.slots, (cold * 4) as u64, bytes_of(&[u32::MAX]))?;
+        Ok(true)
     }
 
     /// qmoe's constants for `mode`.

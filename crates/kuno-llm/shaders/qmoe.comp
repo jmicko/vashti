@@ -11,6 +11,7 @@
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 0) readonly buffer Weights4 { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
 layout(set = 0, binding = 2) buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };

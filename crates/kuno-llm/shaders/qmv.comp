@@ -5,8 +5,10 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 0) readonly buffer Weights4 { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
 layout(set = 0, binding = 2) buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };
@@ -17,31 +19,44 @@ layout(push_constant) uniform Constants {
 
 shared float wide_part[32];
 
+// Lanes per row (a power of two, at most the subgroup) for rows of `tasks` parts.
+uint lanes_for(uint tasks) {
+    uint l = 1u;
+    while (l < gl_SubgroupSize && l < tasks) l <<= 1;
+    return l;
+}
+
 void main() {
     uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     bool wide = (p.flags & 2u) != 0u;
-    uint r = wide ? group : group * gl_NumSubgroups + gl_SubgroupID;
-    if (r >= p.rows) return;
+    uint tasks = p.cols / 32u, xv = p.x_off / 4u;
+    uint lpr = wide ? gl_SubgroupSize : lanes_for(tasks);
+    uint per_sub = gl_SubgroupSize / lpr;
+    uint r = wide ? group : (group * gl_NumSubgroups + gl_SubgroupID) * per_sub + gl_SubgroupInvocationID / lpr;
+    bool live = r < p.rows;
     uint bv = block_values(p.kind), bw = block_words(p.kind), parts = bv / 32u;
     uint row = p.w_word0 + r * (p.cols / bv) * bw;
-    uint tasks = p.cols / 32u, xv = p.x_off / 4u;
     float acc = 0.0, acc2 = 0.0;
-    uint t = wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID;
-    uint width = wide ? gl_WorkGroupSize.x : gl_SubgroupSize;
+    uint t = wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID % lpr;
+    uint width = wide ? gl_WorkGroupSize.x : lpr;
+    if (!live) t = tasks;
     for (; t + width < tasks; t += 2u * width) {
         acc += dot32(p.kind, row + (t / parts) * bw, t % parts, xv + t * 8u);
         uint u = t + width;
         acc2 += dot32(p.kind, row + (u / parts) * bw, u % parts, xv + u * 8u);
     }
     if (t < tasks) acc += dot32(p.kind, row + (t / parts) * bw, t % parts, xv + t * 8u);
-    float v = subgroupAdd(acc + acc2);
+    float v = acc + acc2;
     if (wide) {
+        v = subgroupAdd(v);
         if (gl_SubgroupInvocationID == 0u) wide_part[gl_SubgroupID] = v;
         barrier();
         v = 0.0;
         for (uint g = 0u; g < gl_NumSubgroups; g++) v += wide_part[g];
+    } else {
+        for (uint m = lpr >> 1; m > 0u; m >>= 1) v += subgroupShuffleXor(v, m);
     }
-    if ((wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID) == 0u) {
+    if (live && (wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID % lpr) == 0u) {
         uint ya = p.y_off + r;
         y[ya] = (p.flags & 1u) != 0u ? y[ya] + v : v;
     }

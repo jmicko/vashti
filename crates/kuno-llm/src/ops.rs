@@ -19,6 +19,7 @@ pub struct Ops {
     pub ple: Kernel,
     pub qmoe: Kernel,
     pub glu: Kernel,
+    pub topk: Kernel,
 }
 
 impl Ops {
@@ -39,6 +40,7 @@ impl Ops {
             ple: k(include_bytes!("../shaders/ple.spv"), 6, 5)?,
             qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 6, 9, Some(gpu.subgroup().unwrap_or(32).clamp(8, 128)))?,
             glu: k(include_bytes!("../shaders/glu.spv"), 2, 2)?,
+            topk: k(include_bytes!("../shaders/topk.spv"), 2, 4)?,
         })
     }
 }
@@ -138,7 +140,7 @@ impl<'a> Pass<'a> {
     /// y[y_off..] (+)= m (expert `e`) . x[x_off..]
     pub fn mv(&mut self, m: &'a QMat, e: usize, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize, add: bool) {
         let c = m.constants(e, x_off, y_off, add);
-        let per = if c[6] & 2 != 0 { 1 } else { (128 / self.o.q.lanes) as usize };
+        let per = self.o.q.rows_per_group(&c);
         self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
     }
     /// RMS norm of `count` groups (see rmsnorm.comp).
@@ -280,5 +282,25 @@ impl<'a> Pass<'a> {
         self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, used as u32], groups(bank.ff * used, 256));
         let b = vec![w, act, y, &self.o.q.tables, route, &bank.slots];
         self.push(&self.o.qmoe, b, bank.constants(1, used).to_vec(), [bank.d.div_ceil(per) as u32, 1, 1]);
+    }
+    /// The `k` largest of `n` logits as (value, id) pairs into `out` (through `a` and `b`,
+    /// each at least (n/1024 + 1) * k pairs).
+    pub fn topk(&mut self, logits: &'a Buffer, n: usize, k: usize, a: &'a Buffer, b: &'a Buffer, out: &'a Buffer) {
+        let mut count = n;
+        let mut src = logits;
+        let mut flags = 0;
+        let mut turn = 0;
+        loop {
+            let groups = count.div_ceil(1024);
+            let dst = if groups == 1 { out } else if turn % 2 == 0 { a } else { b };
+            self.push(&self.o.topk, vec![src, dst], vec![count as u32, k as u32, flags, 0], [groups as u32, 1, 1]);
+            if groups == 1 {
+                return;
+            }
+            count = groups * k;
+            src = dst;
+            flags = 1;
+            turn += 1;
+        }
     }
 }

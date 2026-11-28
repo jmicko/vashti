@@ -36,6 +36,8 @@ const PLE_DIM: usize = 160;
 const PLE_DILATION: usize = 3;
 /// Device memory kept free after the expert banks.
 const RESERVE: u64 = 1536 << 20;
+/// Logits the host receives (the most probable; the sampler's top_k is at most this).
+pub const TOP_CANDIDATES: usize = 64;
 
 struct Hc {
     norm: Buffer,
@@ -118,6 +120,9 @@ struct Scratch {
     act: Buffer,
     eg: Buffer,
     pk: Buffer,
+    logits: Buffer,
+    top_a: Buffer,
+    top_b: Buffer,
     pv: Buffer,
     logits_attn: Buffer,
 }
@@ -151,12 +156,19 @@ pub struct Qwen4Exp<'g> {
     banks: Vec<Bank>,
     /// Seconds in device passes and in the host's experts, and host experts run.
     pub timing: [f64; 2],
+    /// Seconds waiting for routers, in host experts, in trades.
+    pub split: [f64; 3],
+    /// Seconds before the host loop: preparing the input, recording, submitting.
+    pub prep: [f64; 3],
     pub host_count: std::sync::atomic::AtomicUsize,
     /// The passes' timeline (the host releases each block's pass) and its value; the
     /// router's last sequence word.
     timeline: kuno_image::engine::gpu::Timeline,
     released: u64,
     seq: u32,
+    /// Trades per token, and the block the next round starts from.
+    pub trades: usize,
+    turn: usize,
     pub capacity: usize,
 }
 
@@ -293,6 +305,9 @@ impl<'g> Qwen4Exp<'g> {
             act: zeros(&gpu, TOP_K * FF)?,
             eg: zeros(&gpu, D)?,
             pk: zeros(&gpu, HC * D)?,
+            logits: zeros(&gpu, vocab)?,
+            top_a: zeros(&gpu, 2 * (vocab / 1024 + 1) * TOP_CANDIDATES)?,
+            top_b: zeros(&gpu, 2 * (vocab / 1024 + 1) * TOP_CANDIDATES)?,
             pv: zeros(&gpu, D)?,
             logits_attn: zeros(&gpu, QH * max_positions)?,
         };
@@ -302,7 +317,7 @@ impl<'g> Qwen4Exp<'g> {
             xh: gpu.mapped((D * 4) as u64)?,
             route: gpu.mapped(((2 * TOP_K + 1) * 4) as u64)?,
             eh: gpu.mapped((D * 4) as u64)?,
-            logits: gpu.mapped((vocab * 4) as u64)?,
+            logits: gpu.mapped((2 * TOP_CANDIDATES * 4) as u64)?,
         };
         let timeline = gpu.timeline()?;
         let out_hc = hc("output_hc", false)?;
@@ -342,10 +357,14 @@ impl<'g> Qwen4Exp<'g> {
             pos: 0,
             banks,
             timing: [0.0; 2],
+            split: [0.0; 3],
+            prep: [0.0; 3],
             host_count: Default::default(),
             timeline,
             released: 0,
             seq: 0,
+            trades: std::env::var("KUNO_LLM_TRADES").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+            turn: 0,
             capacity,
         })
     }
@@ -356,7 +375,7 @@ impl<'g> Qwen4Exp<'g> {
 
     /// The host's routed experts of block `l` (those not on the device) for the FFN input
     /// in `xh`, into `eh`.
-    fn host_experts(&self, l: usize) -> Result<()> {
+    fn host_experts(&self, l: usize) -> Result<Vec<usize>> {
         let mut route = vec![0f32; 2 * TOP_K];
         self.gpu.read_mapped(&self.h.route, 0, &mut route)?;
         let bank = &self.banks[l];
@@ -367,13 +386,42 @@ impl<'g> Qwen4Exp<'g> {
         if route[..TOP_K].iter().any(|e| e.to_bits() as usize >= EXPERTS) {
             return Err("router_failed");
         }
+        let all = route[..TOP_K].iter().map(|e| e.to_bits() as usize).collect();
         self.host_count.fetch_add(chosen.len(), std::sync::atomic::Ordering::Relaxed);
         if chosen.is_empty() {
-            return self.gpu.write_mapped(&self.h.eh, 0, &[0f32; D]);
+            self.gpu.write_mapped(&self.h.eh, 0, &[0f32; D])?;
+            return Ok(all);
         }
         let mut x = vec![0f32; D];
         self.gpu.read_mapped(&self.h.xh, 0, &mut x)?;
-        self.gpu.write_mapped(&self.h.eh, 0, &bank.host_sum(&chosen, &x))
+        self.gpu.write_mapped(&self.h.eh, 0, &bank.host_sum(&chosen, &x))?;
+        Ok(all)
+    }
+
+    /// Records the token's choices and trades up to TRADES experts between host and device.
+    fn adapt(&mut self, chosen: Vec<Vec<usize>>) -> Result<()> {
+        let t = std::time::Instant::now();
+        let r = self.adapt_(chosen);
+        self.split[2] += t.elapsed().as_secs_f64();
+        r
+    }
+    fn adapt_(&mut self, chosen: Vec<Vec<usize>>) -> Result<()> {
+        for (bank, c) in self.banks.iter_mut().zip(&chosen) {
+            bank.note(c);
+        }
+        let blocks = self.banks.len();
+        let mut done = 0;
+        for i in 0..blocks {
+            if done >= self.trades {
+                break;
+            }
+            let l = (self.turn + i) % blocks;
+            if self.banks[l].trade(&self.gpu)? {
+                done += 1;
+            }
+        }
+        self.turn = (self.turn + 1) % blocks;
+        Ok(())
     }
 
     /// Records hyper-connection `hc`'s read of the streams into `s.x`; its injection
@@ -410,7 +458,8 @@ impl<'g> Qwen4Exp<'g> {
         if l == blocks {
             self.hc_read(&mut p, &self.out_hc, 0);
             p.label("output");
-            p.mv(&self.output, 0, &s.x, 0, self.h.logits.buffer(), 0, false);
+            p.mv(&self.output, 0, &s.x, 0, &s.logits, 0, false);
+            p.topk(&s.logits, self.vocab, TOP_CANDIDATES, &s.top_a, &s.top_b, self.h.logits.buffer());
             return Ok(p);
         }
         let layer = &self.layers[l];
@@ -488,22 +537,6 @@ impl<'g> Qwen4Exp<'g> {
         Ok(p)
     }
 
-    /// Waits for the router's word `seq`.
-    fn await_route(&self, seq: u32) -> Result<()> {
-        let started = std::time::Instant::now();
-        let mut word = [0f32; 1];
-        loop {
-            self.gpu.read_mapped(&self.h.route, (2 * TOP_K * 4) as u64, &mut word)?;
-            if word[0].to_bits() == seq {
-                return Ok(());
-            }
-            if started.elapsed().as_secs() >= 10 {
-                return Err("gpu_failed");
-            }
-            std::hint::spin_loop();
-        }
-    }
-
     fn next_seq(&mut self) -> u32 {
         self.seq = self.seq.wrapping_add(1).max(1);
         self.seq
@@ -511,6 +544,7 @@ impl<'g> Qwen4Exp<'g> {
 
     /// Runs `token` at the next position; the logits are then in `logits()`.
     pub fn step(&mut self, token: u32) -> Result<()> {
+        let t0 = std::time::Instant::now();
         if self.pos >= self.max_positions || token as usize >= self.vocab {
             return Err("native_context_exceeded");
         }
@@ -534,68 +568,121 @@ impl<'g> Qwen4Exp<'g> {
         let pos = self.pos;
         let blocks = self.layers.len();
         let seqs: Vec<u32> = (0..blocks).map(|_| self.next_seq()).collect();
+        let mut chosen = Vec::with_capacity(blocks);
         if Pass::profiling() {
             for l in 0..=blocks {
                 let t = std::time::Instant::now();
                 self.record(l, pos, seqs.get(l).copied().unwrap_or(0))?.run(&self.gpu)?;
                 let t2 = std::time::Instant::now();
                 if l < blocks {
-                    self.host_experts(l)?;
+                    chosen.push(self.host_experts(l)?);
                 }
                 self.timing[0] += (t2 - t).as_secs_f64();
                 self.timing[1] += t2.elapsed().as_secs_f64();
             }
             self.pos += 1;
-            return Ok(());
+            return self.adapt(chosen);
         }
         // Every pass is queued at once, pass l waiting for the host's release of l; the host
         // takes each router's choice as it is published, runs its experts and releases the
         // next pass.
         let base = self.released;
+        let t1 = std::time::Instant::now();
         let passes = (0..=blocks)
             .map(|l| self.record(l, pos, seqs.get(l).copied().unwrap_or(0)))
             .collect::<Result<Vec<_>>>()?;
+        let t2 = std::time::Instant::now();
         let mut pending = Vec::with_capacity(passes.len());
         let mut result = Ok(());
-        for (l, p) in passes.iter().enumerate() {
+        // Pass l waits for the host's release of l. Passes are submitted while the host
+        // waits for routers (submitting costs about as much as a block's head on the device).
+        let mut next = 0;
+        let submit = |next: &mut usize, pending: &mut Vec<_>| -> Result<()> {
+            let l = *next;
             let waits = [(&self.timeline, base + l as u64)];
             // SAFETY: the buffers are the engine's; every pass is waited for below, after
             // the timeline is released to its end (also on failure).
-            match unsafe { p.submit(&self.gpu, if l == 0 { &[] } else { &waits }) } {
-                Ok(x) => pending.push(x),
+            let x = unsafe { passes[l].submit(&self.gpu, if l == 0 { &[] } else { &waits }) }?;
+            pending.push(x);
+            *next += 1;
+            Ok(())
+        };
+        let t = std::time::Instant::now();
+        let prep = [(t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), 0.0];
+        let mut waits = 0.0;
+        for (l, seq) in seqs.iter().enumerate() {
+            let w = std::time::Instant::now();
+            let started = std::time::Instant::now();
+            let mut word = [0f32; 1];
+            let ready = loop {
+                if next <= l {
+                    if let Err(e) = submit(&mut next, &mut pending) {
+                        break Err(e);
+                    }
+                    continue;
+                }
+                if let Err(e) = self.gpu.read_mapped(&self.h.route, (2 * TOP_K * 4) as u64, &mut word) {
+                    break Err(e);
+                }
+                if word[0].to_bits() == *seq {
+                    break Ok(());
+                }
+                if next < passes.len() {
+                    if let Err(e) = submit(&mut next, &mut pending) {
+                        break Err(e);
+                    }
+                    continue;
+                }
+                if started.elapsed().as_secs() >= 10 {
+                    break Err("gpu_failed");
+                }
+                std::hint::spin_loop();
+            };
+            waits += w.elapsed().as_secs_f64();
+            match ready.and_then(|()| self.host_experts(l)) {
+                Ok(c) => chosen.push(c),
                 Err(e) => {
                     result = Err(e);
                     break;
                 }
             }
-        }
-        let t = std::time::Instant::now();
-        if result.is_ok() {
-            for (l, seq) in seqs.iter().enumerate() {
-                let r = self.await_route(*seq).and_then(|()| self.host_experts(l));
-                if let Err(e) = r {
-                    result = Err(e);
-                    break;
-                }
-                self.timeline.signal(base + l as u64 + 1)?;
+            if let Err(e) = self.timeline.signal(base + l as u64 + 1) {
+                result = Err(e);
+                break;
             }
         }
-        self.timing[1] += t.elapsed().as_secs_f64();
-        self.released = base + blocks as u64;
-        let release = self.timeline.signal(self.released);
-        for x in pending {
-            x.wait()?;
+        while result.is_ok() && next < passes.len() {
+            if let Err(e) = submit(&mut next, &mut pending) {
+                result = Err(e);
+            }
         }
+        let host_time = t.elapsed().as_secs_f64();
+        let release = self.timeline.signal(base + blocks as u64);
+        let mut waited = Ok(());
+        for x in pending {
+            if let Err(e) = x.wait() {
+                waited = Err(e);
+            }
+        }
+        drop(passes);
+        self.released = base + blocks as u64;
+        self.timing[1] += host_time;
+        self.split[0] += waits;
+        for (a, b) in self.prep.iter_mut().zip(prep) {
+            *a += b;
+        }
+        self.split[1] += host_time - waits;
         release?;
+        waited?;
         result?;
         self.pos += 1;
-        Ok(())
+        self.adapt(chosen)
     }
 
-    /// The last step's logits.
-    pub fn logits(&self) -> Result<Vec<f32>> {
-        let mut out = vec![0f32; self.vocab];
-        self.gpu.read_mapped(&self.h.logits, 0, &mut out)?;
-        Ok(out)
+    /// The last step's most probable tokens and their logits, the largest first.
+    pub fn candidates(&self) -> Result<Vec<(u32, f32)>> {
+        let mut raw = vec![0f32; 2 * TOP_CANDIDATES];
+        self.gpu.read_mapped(&self.h.logits, 0, &mut raw)?;
+        Ok(raw.chunks_exact(2).map(|p| (p[1].to_bits(), p[0])).collect())
     }
 }
