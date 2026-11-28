@@ -3,6 +3,11 @@
 use std::io::{self, Read, Write};
 use zeroize::{Zeroize, Zeroizing};
 pub const REQUEST_MAGIC: &[u8; 4] = b"KNT2";
+/// KNT2 with a flags word after the controls (`FLAG_CONTINUATION`). Sent only when a flag
+/// is set, so a worker that reads only KNT2 serves every other request.
+pub const REQUEST_MAGIC_FLAGS: &[u8; 4] = b"KNT3";
+/// The prompt ends inside the model's reply: the first token may not end it.
+pub const FLAG_CONTINUATION: u32 = 1;
 pub const RESPONSE_MAGIC: &[u8; 4] = b"KNR2";
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
@@ -26,6 +31,8 @@ pub struct Generate {
     pub top_p: f32,
     pub min_p: f32,
     pub top_k: i32,
+    /// Continues the reply the prompt ends in (`FLAG_CONTINUATION`).
+    pub continuation: bool,
 }
 impl Drop for Generate {
     fn drop(&mut self) {
@@ -74,6 +81,20 @@ impl Generate {
         }
         Ok(())
     }
+    /// The frame before the prompt: the magic, the controls, and (KNT3) the flags.
+    pub fn header(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        let raw = self.controls()?;
+        let mut out = Zeroizing::new(Vec::with_capacity(4 + CONTROL_BYTES + 4));
+        if self.continuation {
+            out.extend_from_slice(REQUEST_MAGIC_FLAGS);
+            out.extend_from_slice(&*raw);
+            out.extend_from_slice(&FLAG_CONTINUATION.to_le_bytes());
+        } else {
+            out.extend_from_slice(REQUEST_MAGIC);
+            out.extend_from_slice(&*raw);
+        }
+        Ok(out)
+    }
     pub fn controls(&self) -> io::Result<Zeroizing<[u8; CONTROL_BYTES]>> {
         self.validate()?;
         let mut raw = Zeroizing::new([0u8; CONTROL_BYTES]);
@@ -100,9 +121,11 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
         }
     }
     reader.read_exact(&mut magic[1..])?;
-    if &magic != REQUEST_MAGIC {
-        return Err(bad());
-    }
+    let flags = match &magic {
+        m if m == REQUEST_MAGIC => false,
+        m if m == REQUEST_MAGIC_FLAGS => true,
+        _ => return Err(bad()),
+    };
     let mut raw = Zeroizing::new([0u8; CONTROL_BYTES]);
     reader.read_exact(&mut *raw)?;
     let word = |at| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
@@ -119,15 +142,23 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
         top_p: f32::from_bits(word(20)),
         min_p: f32::from_bits(word(24)),
         top_k: i32::from_le_bytes(raw[28..32].try_into().unwrap()),
+        continuation: false,
     };
+    if flags {
+        let mut word = [0u8; 4];
+        reader.read_exact(&mut word)?;
+        let bits = u32::from_le_bytes(word);
+        if bits & !FLAG_CONTINUATION != 0 {
+            return Err(bad());
+        }
+        request.continuation = bits & FLAG_CONTINUATION != 0;
+    }
     reader.read_exact(&mut request.prompt)?;
     request.validate()?;
     Ok(Some(request))
 }
 pub fn write_request(writer: &mut impl Write, request: &Generate) -> io::Result<()> {
-    let raw = request.controls()?;
-    writer.write_all(REQUEST_MAGIC)?;
-    writer.write_all(&*raw)?;
+    writer.write_all(&request.header()?)?;
     writer.write_all(&request.prompt)?;
     writer.flush()
 }
@@ -156,7 +187,35 @@ mod tests {
             top_p: 0.95,
             min_p: 0.,
             top_k: 20,
+            continuation: false,
         }
+    }
+    #[test]
+    fn continuation_is_a_flagged_frame_and_plain_frames_stay_knt2() {
+        let mut r = request();
+        let mut plain = Vec::new();
+        write_request(&mut plain, &r).unwrap();
+        assert_eq!(&plain[..4], REQUEST_MAGIC);
+        r.continuation = true;
+        let mut flagged = Vec::new();
+        write_request(&mut flagged, &r).unwrap();
+        assert_eq!(&flagged[..4], REQUEST_MAGIC_FLAGS);
+        assert_eq!(flagged.len(), plain.len() + 4);
+        assert!(
+            read_request(&mut flagged.as_slice())
+                .unwrap()
+                .unwrap()
+                .continuation
+        );
+        assert!(
+            !read_request(&mut plain.as_slice())
+                .unwrap()
+                .unwrap()
+                .continuation
+        );
+        // Unknown flags are refused.
+        flagged[4 + CONTROL_BYTES] = 2;
+        assert!(read_request(&mut flagged.as_slice()).is_err());
     }
     #[test]
     fn framed_requests_preserve_bytes_and_boundary_eof() {

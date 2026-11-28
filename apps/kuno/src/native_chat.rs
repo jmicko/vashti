@@ -101,10 +101,73 @@ fn text(v: &Value) -> Result<&str> {
         _ => Err("native_messages_invalid"),
     }
 }
+#[cfg(test)]
 pub fn render(
     messages: &[Value],
     tools: &[Value],
     thinking: Thinking,
+) -> Result<Zeroizing<Vec<u8>>> {
+    render_open(messages, tools, thinking, None)
+}
+
+/// A continuation: the last message is the assistant's reply so far, to be continued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Continue {
+    /// The reply stops inside its reasoning (it has reasoning and no content yet).
+    pub in_thinking: bool,
+}
+
+/// Whether `messages` ask to continue their last message (an assistant's, without tool
+/// calls), and where it stops.
+pub fn continuation(messages: &[Value], thinking: Thinking) -> Result<Option<Continue>> {
+    let Some(last) = messages.last() else {
+        return Ok(None);
+    };
+    if last.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Ok(None);
+    }
+    if last.get("tool_calls").is_some_and(|v| !v.is_null()) {
+        return Err("native_continuation_unsupported");
+    }
+    let content = match last.get("content") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.as_str(),
+        _ => return Err("native_messages_invalid"),
+    };
+    let reasoning = match last
+        .get("thinking")
+        .or_else(|| last.get("reasoning_content"))
+    {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.as_str(),
+        _ => return Err("native_messages_invalid"),
+    };
+    Ok(Some(Continue {
+        in_thinking: thinking.enabled() && content.is_empty() && !reasoning.is_empty(),
+    }))
+}
+
+/// The last message's reasoning and content as given (not trimmed: the reply continues
+/// exactly where it stops).
+fn open_parts(m: &Value) -> Result<(&str, &str)> {
+    let s = |k: &str| match m.get(k) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        _ => Err("native_messages_invalid"),
+    };
+    let reasoning = match s("thinking")? {
+        "" => s("reasoning_content")?,
+        r => r,
+    };
+    Ok((reasoning, s("content")?))
+}
+
+/// As `render`; with `open`, the last message (an assistant's) is left open to continue.
+pub fn render_open(
+    messages: &[Value],
+    tools: &[Value],
+    thinking: Thinking,
+    open: Option<Continue>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     for m in messages {
         let object = m.as_object().ok_or("native_messages_invalid")?;
@@ -141,6 +204,13 @@ pub fn render(
         }
         text(m)?;
     }
+    let (messages, tail) = match open {
+        Some(_) => messages
+            .split_last()
+            .map(|(last, rest)| (rest, Some(last)))
+            .ok_or("native_messages_invalid")?,
+        None => (messages, None),
+    };
     let mut out = Zeroizing::new(String::with_capacity(LIMIT));
     let mut system = Zeroizing::new(String::with_capacity(LIMIT));
     let mut n = 0;
@@ -282,8 +352,20 @@ pub fn render(
         }
     }
     push(&mut out, "<|im_start|>assistant\n<think>\n")?;
-    if !thinking.enabled() {
-        push(&mut out, "\n</think>\n\n")?;
+    match (tail, open) {
+        (Some(m), Some(c)) => {
+            let (reasoning, content) = open_parts(m)?;
+            push(&mut out, reasoning)?;
+            if !c.in_thinking {
+                push(&mut out, "\n</think>\n\n")?;
+                push(&mut out, content)?;
+            }
+        }
+        _ => {
+            if !thinking.enabled() {
+                push(&mut out, "\n</think>\n\n")?;
+            }
+        }
     }
     Ok(Zeroizing::new(out.as_bytes().to_vec()))
 }
@@ -577,11 +659,29 @@ const GLM_TOOL_SUFFIX: &str = "</tools>\n\nFor each function call, output the fu
 /// effort, the tools, then each message (`<|system|>`, `<|user|>`, `<|assistant|>` with its
 /// reasoning in `<think>`, a run of tool results after one `<|observation|>`), and
 /// `<|assistant|><think>` (closed at once when thinking is off).
+#[cfg(test)]
 pub fn render_glm(
     messages: &[Value],
     tools: &[Value],
     thinking: Thinking,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    render_glm_open(messages, tools, thinking, None)
+}
+
+/// As `render_glm`; with `open`, the last message (an assistant's) is left open.
+pub fn render_glm_open(
+    messages: &[Value],
+    tools: &[Value],
+    thinking: Thinking,
+    open: Option<Continue>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let (messages, tail) = match open {
+        Some(_) => messages
+            .split_last()
+            .map(|(last, rest)| (rest, Some(last)))
+            .ok_or("native_messages_invalid")?,
+        None => (messages, None),
+    };
     let mut out = Zeroizing::new(String::with_capacity(LIMIT));
     push(&mut out, "[gMASK]<sop><|system|>Reasoning Effort: ")?;
     push(
@@ -708,8 +808,20 @@ pub fn render_glm(
         }
     }
     push(&mut out, "<|assistant|><think>")?;
-    if !thinking.enabled() {
-        push(&mut out, "</think>")?;
+    match (tail, open) {
+        (Some(m), Some(c)) => {
+            let (reasoning, content) = open_parts(m)?;
+            push(&mut out, reasoning)?;
+            if !c.in_thinking {
+                push(&mut out, "</think>")?;
+                push(&mut out, content)?;
+            }
+        }
+        _ => {
+            if !thinking.enabled() {
+                push(&mut out, "</think>")?;
+            }
+        }
     }
     Ok(Zeroizing::new(out.as_bytes().to_vec()))
 }
@@ -913,5 +1025,44 @@ mod tests {
         );
         let mut p = Output::with_format(Format::Glm, false, ts(), false);
         assert!(p.feed("<tool_call>nope</tool_call>", true).is_err());
+    }
+    #[test]
+    fn continuations_leave_the_reply_open_exactly_as_given() {
+        let user = json!({"role":"user","content":"Tell me a story."});
+        let reply = json!({"role":"assistant","content":"Once upon a ","thinking":"A short tale."});
+        let messages = [user.clone(), reply];
+        let open = continuation(&messages, Thinking::High).unwrap().unwrap();
+        assert!(!open.in_thinking);
+        let glm = render_glm_open(&messages, &[], Thinking::High, Some(open)).unwrap();
+        assert!(
+            glm.ends_with(
+                "<|user|>Tell me a story.<|assistant|><think>A short tale.</think>Once upon a "
+                    .as_bytes()
+            )
+        );
+        let qwen = render_open(&messages, &[], Thinking::High, Some(open)).unwrap();
+        assert!(qwen.ends_with(
+            "<|im_start|>assistant\n<think>\nA short tale.\n</think>\n\nOnce upon a ".as_bytes()
+        ));
+        // Stopped inside the reasoning: it stays open there.
+        let partial = [
+            user.clone(),
+            json!({"role":"assistant","content":"","thinking":"First, the"}),
+        ];
+        let open = continuation(&partial, Thinking::High).unwrap().unwrap();
+        assert!(open.in_thinking);
+        let glm = render_glm_open(&partial, &[], Thinking::High, Some(open)).unwrap();
+        assert!(glm.ends_with("<|assistant|><think>First, the".as_bytes()));
+        // Not a continuation, and one that cannot be continued.
+        assert!(
+            continuation(std::slice::from_ref(&user), Thinking::Off)
+                .unwrap()
+                .is_none()
+        );
+        let call = [
+            user,
+            json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"weather","arguments":{}}}]}),
+        ];
+        assert!(continuation(&call, Thinking::Off).is_err());
     }
 }

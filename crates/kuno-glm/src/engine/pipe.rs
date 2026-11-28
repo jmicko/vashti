@@ -65,6 +65,7 @@ impl<'m> Engine<'m> {
                 super::spec::note_uses(il, e, &counts[il * e..][..e], ex);
             }
         }
+        self.record(tokens);
         self.pos += t;
         Ok(out)
     }

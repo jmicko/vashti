@@ -123,6 +123,43 @@ impl Sampler {
     }
 }
 
+/// What a decode's first token may be.
+#[derive(Clone, Copy, Debug)]
+pub enum First<'a> {
+    Any,
+    /// Not these (a continuation: the stop tokens).
+    Not(&'a [u32]),
+    /// Only these (a continuation healing its cut-off last token: the tokens whose text
+    /// starts with it).
+    Only(&'a [u32]),
+}
+
+impl First<'_> {
+    /// Masks `logits` (others to -inf).
+    pub fn apply(&self, logits: &mut [f32]) {
+        match self {
+            First::Any => {}
+            First::Not(ids) => {
+                for &b in *ids {
+                    if let Some(v) = logits.get_mut(b as usize) {
+                        *v = f32::NEG_INFINITY;
+                    }
+                }
+            }
+            First::Only(ids) => {
+                let kept: Vec<(u32, f32)> = ids
+                    .iter()
+                    .filter_map(|&i| logits.get(i as usize).map(|v| (i, *v)))
+                    .collect();
+                logits.fill(f32::NEG_INFINITY);
+                for (i, v) in kept {
+                    logits[i as usize] = v;
+                }
+            }
+        }
+    }
+}
+
 impl<'m> Engine<'m> {
     /// With `sampling` on, copies the pass's `rows` rows of logits (from `src`) for the host.
     pub(super) fn logits_out<'a>(&'a self, ops: &mut Vec<Op<'a>>, src: &'a Buffer, rows: usize) {
@@ -163,46 +200,67 @@ impl<'m> Engine<'m> {
         self.max_positions
     }
 
-    /// Saves the sequence as it is now (its recurrent states and position) for `rewind`.
-    pub fn save_point(&mut self) -> Result<()> {
-        let hp = &self.model.hp;
-        let d = hp.kda_head * hp.heads;
-        let state = hp.heads * 128 * 128;
-        if self.saved.is_empty() {
-            for blk in &self.blocks {
-                self.saved.push(match blk.attention {
-                    Attention::Kda { .. } => Some(self.gpu.buffer(((state + 9 * d) * 4) as u64)?),
-                    _ => None,
-                });
-            }
-            self.saved_last = Some(self.gpu.buffer((hp.embd * 4) as u64)?);
+    /// The tokens the sequence's state holds, in order: exactly what a request must start
+    /// with to continue from it.
+    pub fn sequence(&self) -> &[u32] {
+        &self.written[..self.pos]
+    }
+
+    /// Whether the position-indexed caches hold `tokens` at positions 0.. (what a saved
+    /// point of them needs besides its recurrent states: running other tokens at a later
+    /// position after a rewind overwrites those positions).
+    pub fn holds(&self, tokens: &[u32]) -> bool {
+        self.written.len() >= tokens.len() && self.written[..tokens.len()] == *tokens
+    }
+
+    /// Records `tokens` as run at the next positions (before `pos` moves past them).
+    pub(super) fn record(&mut self, tokens: &[u32]) {
+        let at = self.pos.min(self.written.len());
+        let keep = self.written.len().saturating_sub(at).min(tokens.len());
+        self.written[at..at + keep].copy_from_slice(&tokens[..keep]);
+        self.written.extend_from_slice(&tokens[keep..]);
+    }
+
+    /// Saved points (`POINTS`), each its own recurrent states: the position of `slot`'s.
+    pub fn point(&self, slot: usize) -> Option<usize> {
+        self.points.get(slot).and_then(|p| p.pos)
+    }
+
+    /// Saves the sequence as it is now (its recurrent states and position) in `slot`.
+    pub fn save_point(&mut self, slot: usize) -> Result<()> {
+        if slot >= self.points.len() {
+            return Err("model_state_invalid");
         }
-        self.copy_point(true)?;
-        self.saved_pos = Some(self.pos);
+        self.copy_point(slot, true)?;
+        self.points[slot].pos = Some(self.pos);
         Ok(())
     }
 
-    /// Back to the saved point (false: none).
-    pub fn rewind(&mut self) -> Result<bool> {
-        let Some(pos) = self.saved_pos else {
+    /// Back to `slot`'s saved point (false: none). Its tokens must still be in the caches
+    /// (`holds`): the caller checks.
+    pub fn rewind(&mut self, slot: usize) -> Result<bool> {
+        let Some(pos) = self.point(slot) else {
             return Ok(false);
         };
-        self.copy_point(false)?;
+        self.copy_point(slot, false)?;
         self.pos = pos;
         Ok(true)
     }
 
-    /// Forgets the saved point (a new sequence starts).
-    pub fn forget_point(&mut self) {
-        self.saved_pos = None;
+    /// Forgets every saved point (a new sequence starts).
+    pub fn forget_points(&mut self) {
+        for p in &mut self.points {
+            p.pos = None;
+        }
     }
 
-    fn copy_point(&self, save: bool) -> Result<()> {
+    fn copy_point(&self, slot: usize, save: bool) -> Result<()> {
         let hp = &self.model.hp;
         let d = hp.kda_head * hp.heads;
         let state = hp.heads * 128 * 128;
+        let point = &self.points[slot];
         let mut ops: Vec<Op> = Vec::new();
-        for (blk, saved) in self.blocks.iter().zip(&self.saved) {
+        for (blk, saved) in self.blocks.iter().zip(&point.kda) {
             let (
                 Attention::Kda {
                     hist, state: st, ..
@@ -227,7 +285,7 @@ impl<'m> Engine<'m> {
                 });
             }
         }
-        if let (Some(mtp), Some(saved)) = (&self.mtp, &self.saved_last) {
+        if let (Some(mtp), Some(saved)) = (&self.mtp, &point.last) {
             let (src, dst) = if save {
                 (&mtp.last, saved)
             } else {
@@ -249,6 +307,43 @@ impl<'m> Engine<'m> {
         }
         submit(self, &mut ops)?.wait()
     }
+}
+
+/// Saved points kept (with speculation): a conversation's prompt and its continuations.
+pub const POINTS: usize = 3;
+
+/// A saved point: per KDA block its state and history, the NextN block's h, the position.
+pub(super) struct Point {
+    kda: Vec<Option<Buffer>>,
+    last: Option<Buffer>,
+    pos: Option<usize>,
+}
+
+/// `count` points' buffers (before the device's expert bank is sized).
+pub(super) fn points(
+    gpu: &Gpu,
+    hp: &crate::Hparams,
+    blocks: &[Block],
+    count: usize,
+) -> Result<Vec<Point>> {
+    let d = hp.kda_head * hp.heads;
+    let state = hp.heads * 128 * 128;
+    (0..count)
+        .map(|_| {
+            let kda = blocks
+                .iter()
+                .map(|b| match b.attention {
+                    Attention::Kda { .. } => gpu.buffer(((state + 9 * d) * 4) as u64).map(Some),
+                    _ => Ok(None),
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(Point {
+                kda,
+                last: Some(gpu.buffer((hp.embd * 4) as u64)?),
+                pos: None,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

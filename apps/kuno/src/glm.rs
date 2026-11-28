@@ -129,6 +129,16 @@ impl Config {
 
 // ---- Worker -----------------------------------------------------------------------------
 
+/// The gateway's code for an engine failure: too little RAM left to load the experts
+/// (retryable once other work frees memory), else `otherwise`.
+fn engine_error(code: &'static str, otherwise: &'static str) -> &'static str {
+    if code == "host_memory_low" {
+        "native_memory_busy"
+    } else {
+        otherwise
+    }
+}
+
 fn respond(output: &mut impl Write, kind: u8, bytes: &[u8]) -> Result<(), &'static str> {
     wire::write_response(output, kind, bytes).map_err(|_| "glm_worker_output_failed")
 }
@@ -193,7 +203,7 @@ pub fn run_worker() -> Result<(), &'static str> {
         }
     }
     respond(&mut output, wire::READY, &[])?;
-    let mut saved: Option<Zeroizing<Vec<u32>>> = None;
+    let mut saved = Saved::default();
     loop {
         let request = match wire::read_request(&mut input) {
             Ok(Some(r)) => r,
@@ -220,7 +230,7 @@ fn serve(
     stops: &[u32],
     context: usize,
     request: wire::Generate,
-    saved: &mut Option<Zeroizing<Vec<u32>>>,
+    saved: &mut Saved,
     output: &mut impl Write,
 ) -> Result<(), &'static str> {
     let started = Instant::now();
@@ -242,8 +252,8 @@ fn serve(
     };
     if request.prompt.is_empty() {
         // A preload: every block's experts into memory now.
-        if engine.load_all().is_err() {
-            return failed(output, "native_load_failed");
+        if let Err(e) = engine.load_all() {
+            return failed(output, engine_error(e, "native_load_failed"));
         }
         let ns = started.elapsed().as_nanos() as u64;
         return done(output, [0, 0, ns, 0, 0, 0]);
@@ -251,39 +261,75 @@ fn serve(
     let Ok(text) = std::str::from_utf8(&request.prompt) else {
         return respond(output, wire::REJECTED, b"native_request_invalid");
     };
-    let tokens = match tokenizer.encode(text, true) {
+    let mut tokens = match tokenizer.encode(text, true) {
         Ok(t) => Zeroizing::new(t),
         Err(_) => return respond(output, wire::REJECTED, b"native_request_invalid"),
     };
+    // A continuation heals its last token (cut off mid-word, "wi" of "without"): it is
+    // dropped and the first token decided among those whose text starts with it; that much
+    // of the first token's text is the client's already and is not sent.
+    let mut heal: Option<Vec<u8>> = None;
+    let mut healing: Vec<u32> = Vec::new();
+    if request.continuation
+        && tokens.len() > 1
+        && let Some(&last) = tokens.last()
+        && !tokenizer.is_special(last)
+        && let Ok(bytes) = tokenizer.token_bytes(last)
+    {
+        let bytes = bytes.to_vec();
+        healing = (0..tokenizer.vocabulary_len() as u32)
+            .filter(|&v| {
+                tokenizer
+                    .token_bytes(v)
+                    .is_ok_and(|b| b.starts_with(&bytes))
+                    && !tokenizer.is_special(v)
+            })
+            .collect();
+        tokens.pop();
+        heal = Some(bytes);
+    }
     let limit = (request.context as usize).min(context);
     if tokens.is_empty() || tokens.len() + request.outputs as usize > limit {
         return respond(output, wire::REJECTED, b"native_context_exceeded");
     }
-    // A conversation's next request repeats the last prompt: read only what follows it.
-    let reuse = saved
-        .as_ref()
-        .is_some_and(|p| p.len() < tokens.len() && tokens.starts_with(p));
-    let from = if reuse {
-        match engine.rewind() {
-            Ok(true) => saved.as_ref().map_or(0, |p| p.len()),
+    // Where the request starts, checked token for token, so state holding more than the
+    // request (a reply edited shorter, an earlier message changed) is never continued:
+    // - the live state, when the request extends exactly the tokens it holds (a
+    //   continuation straight after its reply);
+    // - else the longest saved point (the end of a recent prompt) the request extends and
+    //   whose tokens the caches still hold (a chat's next turn, or a reply edited and
+    //   continued: the reply is read again from there);
+    // - else the start.
+    let live = engine.sequence();
+    let mut used = None;
+    let from = if !live.is_empty() && tokens.len() > live.len() && tokens.starts_with(live) {
+        live.len()
+    } else if let Some(slot) = saved.best(engine, &tokens) {
+        match engine.rewind(slot) {
+            Ok(true) => {
+                used = Some(slot);
+                saved.touch(slot);
+                engine.position()
+            }
             Ok(false) => 0,
             Err(_) => return failed(output, "native_worker_failed"),
         }
     } else {
         0
     };
-    *saved = None;
     if from == 0 {
-        engine.forget_point();
+        saved.clear();
         if engine.reset().is_err() {
             return failed(output, "native_worker_failed");
         }
     }
+    // This prompt's point: in the slot that held it already, else the least recently used
+    // one other than the point just resumed from.
+    let slot = saved.slot_for(&tokens, used);
     let feed = &tokens[from..];
-    // A short prompt runs a token batch at a time, which needs every block loaded first.
-    if feed.len() < 32 && engine.load_all().is_err() {
-        return failed(output, "native_load_failed");
-    }
+    // Reported as prompt_eval_count: the tokens read now (Ollama's count: a cached prefix
+    // is not evaluated again).
+    let read = feed.len() as u64;
     let load_ns = started.elapsed().as_nanos() as u64;
     let mut sampler = kuno_glm::engine::Sampler::new(
         request.seed,
@@ -293,6 +339,11 @@ fn serve(
         request.min_p,
     );
     let mut decoder = tokenizer.stream_decoder();
+    // The healed text is the client's: through the decoder (it may end inside a character)
+    // without being sent.
+    if let Some(h) = &heal {
+        let _ = decoder.push_bytes(h).map(Zeroizing::new);
+    }
     let mut first: Option<Instant> = None;
     let mut outputs = 0u64;
     let mut eos = false;
@@ -303,7 +354,16 @@ fn serve(
         request.outputs as usize,
         DRAFTS,
         Some(&mut sampler),
-        true,
+        Some(slot),
+        // A continuation's first token completes its healed token, or may at least not end
+        // the reply.
+        if heal.is_some() {
+            kuno_glm::engine::First::Only(&healing)
+        } else if request.continuation {
+            kuno_glm::engine::First::Not(stops)
+        } else {
+            kuno_glm::engine::First::Any
+        },
         &mut |token| {
             first.get_or_insert_with(Instant::now);
             if stops.contains(&token) {
@@ -311,8 +371,13 @@ fn serve(
                 return false;
             }
             outputs += 1;
+            let healed = std::mem::take(&mut heal);
             let piece = match tokenizer
                 .token_bytes(token)
+                .map(|b| match &healed {
+                    Some(h) if b.starts_with(h) => &b[h.len()..],
+                    _ => b,
+                })
                 .and_then(|b| decoder.push_bytes(b))
             {
                 Ok(p) => Zeroizing::new(p),
@@ -333,11 +398,11 @@ fn serve(
     if let Some(code) = broken {
         return failed(output, code);
     }
-    if result.is_err() {
-        return failed(output, "native_worker_failed");
+    if let Err(e) = result {
+        return failed(output, engine_error(e, "native_worker_failed"));
     }
-    // The saved point is the end of this prompt.
-    *saved = Some(tokens);
+    // The slot's point is now the end of this prompt.
+    saved.set(slot, tokens);
     let rest = Zeroizing::new(decoder.finish());
     if !rest.is_empty() {
         respond(output, wire::TEXT, rest.as_bytes())?;
@@ -345,9 +410,64 @@ fn serve(
     let first = first.unwrap_or_else(Instant::now);
     let prompt_ns = first.duration_since(prefill).as_nanos() as u64;
     let eval_ns = first.elapsed().as_nanos() as u64;
-    let prompt = saved.as_ref().map_or(0, |t| t.len()) as u64;
     done(
         output,
-        [prompt, outputs, load_ns, prompt_ns, eval_ns, eos as u64],
+        [read, outputs, load_ns, prompt_ns, eval_ns, eos as u64],
     )
+}
+
+/// The prompts of the engine's saved points, per slot, with their last use.
+#[derive(Default)]
+struct Saved {
+    slots: [Option<Zeroizing<Vec<u32>>>; kuno_glm::engine::POINTS],
+    used: [u64; kuno_glm::engine::POINTS],
+    clock: u64,
+}
+
+impl Saved {
+    /// The slot of the longest saved prompt `tokens` extends, whose point the engine still
+    /// has and whose tokens the caches still hold.
+    fn best(&self, engine: &kuno_glm::engine::Engine, tokens: &[u32]) -> Option<usize> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| p.as_ref().map(|p| (k, p)))
+            .filter(|(k, p)| {
+                p.len() < tokens.len()
+                    && tokens.starts_with(p)
+                    && engine.point(*k) == Some(p.len())
+                    && engine.holds(p)
+            })
+            .max_by_key(|(_, p)| p.len())
+            .map(|(k, _)| k)
+    }
+
+    fn slot_for(&self, tokens: &[u32], keep: Option<usize>) -> usize {
+        if let Some(k) = self
+            .slots
+            .iter()
+            .position(|p| p.as_ref().is_some_and(|p| **p == *tokens))
+        {
+            return k;
+        }
+        (0..self.slots.len())
+            .filter(|k| Some(*k) != keep || self.slots.len() == 1)
+            .min_by_key(|k| (self.slots[*k].is_some(), self.used[*k]))
+            .unwrap_or(0)
+    }
+
+    fn touch(&mut self, slot: usize) {
+        self.clock += 1;
+        self.used[slot] = self.clock;
+    }
+
+    fn set(&mut self, slot: usize, tokens: Zeroizing<Vec<u32>>) {
+        self.clock += 1;
+        self.used[slot] = self.clock;
+        self.slots[slot] = Some(tokens);
+    }
+
+    fn clear(&mut self) {
+        self.slots = Default::default();
+    }
 }

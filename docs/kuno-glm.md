@@ -35,6 +35,35 @@ and options as the other native model (`native_text::prepare`):
 - `keep_alive: 0` unloads it. Images, `format` and `suffix` are refused with
   `native_request_feature_unsupported` (or `native_images_unsupported`).
 
+## Continuing a reply
+
+A chat whose last message is the assistant's continues that message instead of starting a
+new turn (Ollama has no such feature). Send the conversation as it should stand, with the
+reply as far as it should be kept, possibly edited or cut short:
+
+```json
+{"model": "kuno-glm-5.3-flash:iq3_xxs", "think": true, "messages": [
+  {"role": "user", "content": "Tell me a story."},
+  {"role": "assistant", "thinking": "A short tale.", "content": "Once upon a ti"}]}
+```
+
+- The response carries only the continuation (append it to the message as sent).
+- The reply is rendered open, exactly as given (not trimmed). If it has reasoning and no
+  content yet, it continues inside the reasoning (`thinking` first, then the content).
+- Its first token may not end the reply (a reply that had stopped continues).
+- A reply cut mid-word ("Once upon a ti") is healed: its last token is decided again
+  among those that complete it ("time"), and only what follows the text sent comes back.
+- A last message with `tool_calls` cannot be continued (`native_continuation_unsupported`).
+- The native Qwen model renders continuations too, but its worker neither heals nor stops
+  the reply from ending at once.
+
+The worker reuses its state only where it matches the request token for token: the live
+state when the request extends exactly what it holds (continuing straight after a reply),
+else the longest of its three saved points (the ends of recent prompts) that the request
+extends and that its caches still hold, else it reads the request from the start. An
+edited, shorter reply is therefore never continued from the longer state. `prompt_eval_count`
+is the number of tokens read for the request (as Ollama counts a cached prefix).
+
 ## Behavior
 
 - **Residency.** The worker needs most of the B70's memory and about 90 GB of RAM (the
@@ -47,16 +76,22 @@ and options as the other native model (`native_text::prepare`):
   NextN block and checked together). A prompt of up to ~160 new tokens is read in small
   batches (~30 ms/token after ~1.3 s); longer prompts in batches of up to 2048 tokens
   (about 100-140 tokens/s, at least ~6-8 s per batch).
-- **Conversations.** The worker keeps the sequence's state and a saved point at the end of
-  the last prompt (in device memory only). A request whose rendered prompt starts with the
-  last one (a chat's next turn, with the earlier turns unchanged) reads only the new part.
+- **Conversations.** The worker keeps the sequence's state and saved points at the ends of
+  its last three prompts (in device memory only). A request whose rendered prompt starts
+  with one of them (a chat's next turn, with the earlier turns unchanged) reads only the
+  new part (see Continuing a reply for the exact rule).
 - **Seeds.** A seed fixes the sampler's random draws, but the experts move between the B70
   and the CPU as their use changes, and the two compute in slightly different precision,
   so the same seed can give slightly different text.
+- **Memory.** Before each block's experts are placed in RAM, the worker checks that at
+  least 12 GB would remain available; otherwise it stops with `native_memory_busy` (503,
+  retryable) instead of pushing the host into a thrash. The unit caps the service at 90%
+  of RAM (`MemoryMax`), so a shortage kills inside Kuno rather than freezing the desktop.
 - **Privacy.** Content never reaches argv, logs or disk; the worker runs with core dumps
   off, no swap, and no writable filesystem (as the other workers). Expert-use counts that
   steer the placement are kept in memory only.
 
 Errors are Ollama's `{"error": code}`: `native_context_exceeded` (prompt plus `num_predict`
 over the context, 400), `native_load_failed`, `native_gpu_memory_busy`,
-`native_worker_failed` (503, retryable; the next request starts a fresh worker).
+`native_memory_busy`, `native_worker_failed` (503, retryable; the next request starts a
+fresh worker).

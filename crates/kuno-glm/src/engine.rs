@@ -11,7 +11,7 @@ mod batch;
 mod pipe;
 mod serve;
 mod spec;
-pub use serve::Sampler;
+pub use serve::{First, POINTS, Sampler};
 pub use spec::SpecStats;
 pub use spec::uses_report;
 
@@ -214,11 +214,11 @@ pub struct Engine<'m> {
     logits_host: Mapped,
     sampling: std::sync::atomic::AtomicBool,
     logits_rows: std::sync::atomic::AtomicUsize,
-    /// A saved point of the sequence (`serve`): per KDA block its state and history, the
-    /// NextN block's h, and the position.
-    saved: Vec<Option<Buffer>>,
-    saved_last: Option<Buffer>,
-    saved_pos: Option<usize>,
+    /// Saved points of the sequence (`serve`).
+    points: Vec<serve::Point>,
+    /// Per position the token last run there (the position-indexed caches' contents; the
+    /// sequence is its first `pos`).
+    written: Vec<u32>,
     vin: Mapped,
     /// The last verification sequence word written into `vin`.
     vseq: std::sync::atomic::AtomicU32,
@@ -611,6 +611,12 @@ impl<'m> Engine<'m> {
                 stage.push(gpu.buffer(piece as u64 * slot_bytes)?);
             }
         }
+        // Saved points (serving, with speculation) before the bank takes the device's memory.
+        let points = if mtp.is_some() {
+            serve::points(&gpu, hp, &blocks, serve::POINTS)?
+        } else {
+            Vec::new()
+        };
         let budget = std::env::var("KUNO_GLM_DEVICE_GB")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
@@ -741,9 +747,8 @@ impl<'m> Engine<'m> {
             logits_host: gpu.mapped((spec::SMALL * hp.vocab * 4) as u64)?,
             sampling: std::sync::atomic::AtomicBool::new(false),
             logits_rows: std::sync::atomic::AtomicUsize::new(0),
-            saved: Vec::new(),
-            saved_last: None,
-            saved_pos: None,
+            points,
+            written: Vec::new(),
             // (+ the verification's sequence word)
             vin: gpu.mapped(((spec::SMALL * (2 * hp.experts_used + n) + 4) * 4) as u64)?,
             vseq: std::sync::atomic::AtomicU32::new(0),
@@ -958,6 +963,7 @@ impl<'m> Engine<'m> {
                 split[1] * 1e3
             );
         }
+        self.record(&[token]);
         self.pos += 1;
         Ok(t[0].to_bits())
     }

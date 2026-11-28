@@ -118,8 +118,11 @@ pub(crate) fn gateway_unit(service: &str) -> String {
     } else {
         ""
     };
+    // MemoryMax: when RAM runs out (GLM's experts are ~95 GB of host-visible memory, which
+    // the kernel cannot reclaim), the kernel kills inside the service instead of the whole
+    // host thrashing to a standstill.
     format!(
-        "[Unit]\nDescription=Kuno inference gateway\nAfter=network.target {service}\nWants={service}\n\n[Service]\nType=simple\nDynamicUser=yes\n{gpu_access}StateDirectory=kuno\nStateDirectoryMode=0700\nLoadCredential=control-token:/etc/kuno/control-token\nEnvironment=KUNO_CONTROL_TOKEN_FILE=%d/control-token\nExecStart=/usr/local/lib/kuno/kuno serve --config /etc/kuno/config.json\nRestart=on-failure\nRestartSec=3\nTimeoutStopSec=40\nNoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nLimitCORE=0\nMemorySwapMax=0\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=Kuno inference gateway\nAfter=network.target {service}\nWants={service}\n\n[Service]\nType=simple\nDynamicUser=yes\n{gpu_access}StateDirectory=kuno\nStateDirectoryMode=0700\nLoadCredential=control-token:/etc/kuno/control-token\nEnvironment=KUNO_CONTROL_TOKEN_FILE=%d/control-token\nExecStart=/usr/local/lib/kuno/kuno serve --config /etc/kuno/config.json\nRestart=on-failure\nRestartSec=3\nTimeoutStopSec=40\nNoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nLimitCORE=0\nMemorySwapMax=0\nMemoryMax=90%\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 

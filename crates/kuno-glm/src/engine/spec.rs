@@ -421,6 +421,7 @@ impl<'m> Engine<'m> {
                 note_uses(il, e, &c, ex);
             }
         }
+        self.record(tokens);
         self.pos += t;
         Ok(out)
     }
@@ -943,24 +944,36 @@ impl<'m> Engine<'m> {
         drafts: usize,
         emit: &mut dyn FnMut(u32),
     ) -> Result<SpecStats> {
-        self.decode(prompt, count, drafts, None, false, &mut |t| {
-            emit(t);
-            true
-        })
+        self.decode(
+            prompt,
+            count,
+            drafts,
+            None,
+            None,
+            super::serve::First::Any,
+            &mut |t| {
+                emit(t);
+                true
+            },
+        )
     }
 
     /// `tokens` at the next positions, then up to `count` tokens after them: greedy, or
     /// drawn by `sampler` (each position's token drawn from the main model's logits there;
     /// a draft is kept when it is the token drawn, so the output is the sequential
-    /// sampler's). `save`: a saved point (`save_point`) after `tokens`. `emit` gets each
-    /// token as it is decided and returns false to stop (that token is not run).
+    /// sampler's). `save`: a saved point (`save_point`) in that slot after `tokens`.
+    /// `first`: what the first token may be (a continuation's: not the end of the reply at
+    /// once, or one of those completing its cut-off last token). `emit` gets each token as
+    /// it is decided and returns false to stop (that token is not run).
+    #[allow(clippy::too_many_arguments)]
     pub fn decode(
         &mut self,
         tokens: &[u32],
         count: usize,
         drafts: usize,
         mut sampler: Option<&mut super::serve::Sampler>,
-        save: bool,
+        save: Option<usize>,
+        first: super::serve::First,
         emit: &mut dyn FnMut(u32) -> bool,
     ) -> Result<SpecStats> {
         let mut stats = SpecStats::default();
@@ -972,17 +985,28 @@ impl<'m> Engine<'m> {
         if sampler.as_ref().is_some_and(|s| s.greedy()) {
             sampler = None;
         }
-        self.sampling
-            .store(sampler.is_some(), std::sync::atomic::Ordering::Relaxed);
+        // The host needs the logits to sample, or to mask the first token.
+        let masked = !matches!(first, super::serve::First::Any);
+        self.sampling.store(
+            sampler.is_some() || masked,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let result = (|| {
             self.load_mtp()?;
             let mut next = self.prefill(tokens)?;
-            if save {
-                self.save_point()?;
+            if let Some(slot) = save {
+                self.save_point(slot)?;
             }
-            if let Some(s) = sampler.as_deref_mut() {
-                next = s.choose(&self.host_logits(None)?);
+            if sampler.is_some() || masked {
+                let mut logits = self.host_logits(None)?;
+                first.apply(&mut logits);
+                next = match sampler.as_deref_mut() {
+                    Some(s) => s.choose(&logits),
+                    None => super::serve::Sampler::new(0, 0.0, 0, 1.0, 0.0).choose(&logits),
+                };
             }
+            self.sampling
+                .store(sampler.is_some(), std::sync::atomic::Ordering::Relaxed);
             // KUNO_GLM_PROFILE: the decode's kernels only.
             if let Ok(mut p) = self.profile.lock() {
                 p.clear();

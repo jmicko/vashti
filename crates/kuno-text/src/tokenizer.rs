@@ -458,6 +458,13 @@ impl Qwen35Tokenizer {
 
     /// Raw token bytes. Combine them before Unicode decoding: an individual
     /// token need not end on a UTF8 boundary. Special IDs return their literals.
+    /// Whether `id` is a special (control or user-defined) token.
+    pub fn is_special(&self, id: u32) -> bool {
+        self.all_special
+            .as_ref()
+            .is_some_and(|m| m.token_ids.contains(&id))
+    }
+
     pub fn token_bytes(&self, id: u32) -> Result<&[u8]> {
         self.pieces
             .get(id as usize)

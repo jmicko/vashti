@@ -289,6 +289,9 @@ impl<'m> Engine<'m> {
                 .upload(&mtp.last, 0, &vec![0u8; mtp.last.bytes() as usize])?;
         }
         self.pos = 0;
+        self.written.fill(0);
+        self.written.clear();
+        self.forget_points();
         Ok(())
     }
 
@@ -728,6 +731,7 @@ impl<'m> Engine<'m> {
                 t as f64 / s
             );
         }
+        self.record(tokens);
         self.pos += t;
         Ok(tok[0].to_bits())
     }

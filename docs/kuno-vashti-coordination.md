@@ -1,5 +1,16 @@
 # Kuno and Vashti Coordination
 
+**Kuno reply continuation (2026-11-28). Not installed yet; Vashti handoff.** Contract:
+[Kuno GLM, Continuing a reply](kuno-glm.md#continuing-a-reply). A `/api/chat` request
+whose last message is the assistant's continues that message: send the reply as far as the
+user keeps it (edited or cut short), and append the response (only the continuation) to it.
+Cut inside its reasoning (thinking present, content empty) it continues the reasoning
+first. A word cut in half is completed. Not with `tool_calls`. On the GLM model it never
+ends at once; the native Qwen model may. Tested on the worker (live state, edited replies,
+repeated edits, mid-word cuts) and through a development gateway (content and reasoning
+continuations), not the installed service. Vashti work: a Continue action on an assistant
+message (and editing before it), proposed to the user before building.
+
 **Kuno GLM 5.3 Flash (2026-11-28). Installed (Kuno v11); Vashti handoff.**
 Contract: [Kuno GLM](kuno-glm.md). A second native text model,
 `kuno-glm-5.3-flash:iq3_xxs`, appears in `/api/tags` and `/v1/models` (`kuno_backend:

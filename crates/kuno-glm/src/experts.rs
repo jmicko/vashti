@@ -202,10 +202,27 @@ pub fn slot_bytes(model: &Model, il: usize) -> Result<usize> {
     Ok(2 * model.hp.ff_expert * gr + model.hp.embd * dr)
 }
 
+/// RAM that must stay available after a block's host chunks are allocated (for the
+/// desktop and other work). Host-visible memory is not reclaimable: past this the host
+/// would thrash rather than fail, so loading stops cleanly instead (`host_memory_low`).
+const HOST_FLOOR: u64 = 12 << 30;
+
+/// The kernel's estimate of memory available without swapping (MemAvailable), in bytes.
+pub fn available_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
 /// Host-visible chunks (about 1 GiB each) for `count` experts of `slot_bytes` and a spare.
 pub fn host_arena(gpu: &Gpu, slot_bytes: usize, count: usize) -> Result<Vec<Mapped>> {
     let per_chunk = ((1usize << 30) / slot_bytes).max(1);
     let total = count + 1;
+    let need = (total * slot_bytes) as u64;
+    if available_memory().is_some_and(|a| a < need + HOST_FLOOR) {
+        return Err("host_memory_low");
+    }
     (0..total.div_ceil(per_chunk))
         .map(|c| {
             let n = per_chunk.min(total - c * per_chunk);

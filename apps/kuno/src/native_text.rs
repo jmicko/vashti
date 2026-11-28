@@ -80,6 +80,7 @@ fn preload() -> wire::Generate {
         top_p: 1.,
         min_p: 0.,
         top_k: 1,
+        continuation: false,
     }
 }
 /// A fresh per-request sampling seed (OS-seeded hasher keys mixed with time).
@@ -116,9 +117,9 @@ pub fn prepare_for(
     format: crate::native_chat::Format,
 ) -> Result<Prepared> {
     use crate::native_chat::Format;
-    let render = |messages: &[Value], tools: &[Value], thinking| match format {
-        Format::Qwen => crate::native_chat::render(messages, tools, thinking),
-        Format::Glm => crate::native_chat::render_glm(messages, tools, thinking),
+    let render = |messages: &[Value], tools: &[Value], thinking, open| match format {
+        Format::Qwen => crate::native_chat::render_open(messages, tools, thinking, open),
+        Format::Glm => crate::native_chat::render_glm_open(messages, tools, thinking, open),
     };
     let object = value.as_object().ok_or("native_request_invalid")?;
     let chat = match path {
@@ -179,9 +180,15 @@ pub fn prepare_for(
     if raw && thinking.enabled() {
         return Err("native_raw_thinking_unsupported");
     }
+    // A chat whose last message is the assistant's continues that reply (from inside its
+    // reasoning when it stops there); the response is the continuation only.
+    let open = match (chat, value.get("messages").and_then(Value::as_array)) {
+        (true, Some(messages)) => crate::native_chat::continuation(messages, thinking)?,
+        _ => None,
+    };
     let output = crate::native_chat::Output::with_format(
         format,
-        thinking.enabled() && !raw,
+        open.map_or(thinking.enabled() && !raw, |c| c.in_thinking),
         crate::native_chat::tools(value.get("tools"))?,
         raw,
     );
@@ -269,7 +276,7 @@ pub fn prepare_for(
                 output,
             });
         }
-        prompt = render(messages, output.definitions(), thinking)?;
+        prompt = render(messages, output.definitions(), thinking, open)?;
     } else {
         let text_field = |key| -> Result<&str> {
             match value.get(key).filter(|v| !v.is_null()) {
@@ -303,7 +310,7 @@ pub fn prepare_for(
                 messages.push(json!({"role":"system","content":system}));
             }
             messages.push(json!({"role":"user","content":input}));
-            let rendered = render(&messages, output.definitions(), thinking);
+            let rendered = render(&messages, output.definitions(), thinking, None);
             messages.iter_mut().for_each(scrub_json);
             prompt = rendered?;
         }
@@ -317,6 +324,7 @@ pub fn prepare_for(
         top_p: float("top_p", default_top_p)?,
         min_p: float("min_p", 0.)?,
         top_k,
+        continuation: open.is_some(),
     };
     request.validate().map_err(|_| "native_options_invalid")?;
     Ok(Prepared {
@@ -424,13 +432,9 @@ impl Runtime {
             }
             let worker = state.as_mut().ok_or("native_worker_unavailable")?;
             let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
-            let controls = request.controls().map_err(|_| "native_request_invalid")?;
+            let header = request.header().map_err(|_| "native_request_invalid")?;
             input
-                .write_all(wire::REQUEST_MAGIC)
-                .await
-                .map_err(|_| "native_worker_pipe_failed")?;
-            input
-                .write_all(&*controls)
+                .write_all(&header)
                 .await
                 .map_err(|_| "native_worker_pipe_failed")?;
             input
@@ -558,6 +562,7 @@ fn worker_error(bytes: &[u8]) -> &'static str {
         b"native_context_exceeded" => "native_context_exceeded",
         b"native_load_failed" => "native_load_failed",
         b"native_gpu_memory_busy" => "native_gpu_memory_busy",
+        b"native_memory_busy" => "native_memory_busy",
         b"native_artifact_changed" => "native_artifact_changed",
         b"native_worker_requires_no_swap" => "native_worker_requires_no_swap",
         _ => "native_worker_failed",
@@ -730,5 +735,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn a_trailing_assistant_message_is_a_flagged_continuation() {
+        let body = json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello, I"}]});
+        let p = prepare_for("/api/chat", &body, crate::native_chat::Format::Glm).unwrap();
+        let r = p.request.unwrap();
+        assert!(r.continuation);
+        assert!(r.prompt.ends_with(b"<|assistant|><think></think>Hello, I"));
+        let plain = prepare_for(
+            "/api/chat",
+            &json!({"messages":[{"role":"user","content":"Hi"}]}),
+            crate::native_chat::Format::Glm,
+        )
+        .unwrap();
+        assert!(!plain.request.unwrap().continuation);
     }
 }
