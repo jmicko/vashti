@@ -1,0 +1,9 @@
+[package]
+name = "kuno-llm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kuno-text = { path = "../kuno-text" }
+kuno-image = { path = "../kuno-image", features = ["rust-image"] }
+rayon = "1"

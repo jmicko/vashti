@@ -2828,6 +2828,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuno-llm"
+version = "0.1.0"
+dependencies = [
+ "kuno-image",
+ "kuno-text",
+ "rayon",
+]
+
+[[package]]
 name = "kuno-protocol"
 version = "0.1.0"
 dependencies = [
