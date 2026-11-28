@@ -31,6 +31,10 @@ const ROT: usize = 64;
 const IH: usize = 4;
 const ID: usize = 128;
 const BUDGET: usize = 2048;
+/// QSA's block of positions (the indexer scores blocks).
+const BS: usize = 4;
+/// Positions a token's QSA choice holds at most (the budget and an incomplete block).
+const SEL: usize = BUDGET + BS;
 // PLE
 const PLE_DIM: usize = 160;
 const PLE_DILATION: usize = 3;
@@ -82,10 +86,15 @@ enum Mixer {
         qn: Buffer,
         kn: Buffer,
         ik: QMat,
+        iq: QMat,
+        iqn: Buffer,
+        ikn: Buffer,
         out: QMat,
         kc: Buffer,
         vc: Buffer,
         ikeys: Buffer,
+        /// Pooled indexer keys per complete block of BS positions.
+        pooled: Buffer,
     },
 }
 
@@ -141,6 +150,9 @@ struct Scratch {
     top_b: Buffer,
     pv: Buffer,
     part: Buffer,
+    iq: Buffer,
+    sel: Buffer,
+    cnt: Buffer,
 }
 
 /// Host-visible: the embedding (four streams), the PLE input, the FFN input for the host's
@@ -268,6 +280,10 @@ impl<'g> Qwen4Exp<'g> {
                     qn: vecb(&format!("{b}attn_q_norm.weight"))?,
                     kn: vecb(&format!("{b}attn_k_norm.weight"))?,
                     ik: mat(&format!("{b}indexer.k_proj.weight"))?,
+                    iq: mat(&format!("{b}indexer.q_proj.weight"))?,
+                    iqn: vecb(&format!("{b}indexer.q_norm.weight"))?,
+                    ikn: vecb(&format!("{b}indexer.k_norm.weight"))?,
+                    pooled: zeros(&gpu, (max_positions / BS + 1) * ID)?,
                     out: mat(&format!("{b}attn_output.weight"))?,
                     kc: zeros(&gpu, max_positions * KVH * HD)?,
                     vc: zeros(&gpu, max_positions * KVH * HD)?,
@@ -368,6 +384,9 @@ impl<'g> Qwen4Exp<'g> {
             top_b: zeros(&gpu, 2 * (vocab / 1024 + 1) * TOP_CANDIDATES)?,
             pv: zeros(&gpu, t * D)?,
             part: zeros(&gpu, t * TOP_K * D)?,
+            iq: zeros(&gpu, t * IH * ID)?,
+            sel: zeros(&gpu, t * SEL)?,
+            cnt: zeros(&gpu, t)?,
         };
         let h = Host {
             emb: gpu.mapped((t * HC * D * 4) as u64)?,
@@ -690,11 +709,9 @@ impl<'g> Qwen4Exp<'g> {
                 p.label("gdn mv");
                 p.mvt(out, &s.d, 0, GV * GD, &s.blk, 0, D, t);
             }
-            Mixer::Qsa { q, k, v, qn, kn, ik, out, kc, vc, ikeys } => {
-                if pos + t > BUDGET {
-                    return Err("native_context_exceeded");
-                }
+            Mixer::Qsa { q, k, v, qn, kn, ik, iq, iqn, ikn, out, kc, vc, ikeys, pooled } => {
                 let kv = KVH * HD;
+                let sparse = pos + t > BUDGET;
                 p.label("qsa");
                 p.mvt(q, &s.x, 0, D, &s.a, 0, 2 * QH * HD, t);
                 p.indep();
@@ -702,14 +719,35 @@ impl<'g> Qwen4Exp<'g> {
                 p.indep();
                 p.mvt(v, &s.x, 0, D, vc, pos * kv, kv, t);
                 p.indep();
+                if sparse {
+                    p.mvt(iq, &s.x, 0, D, &s.iq, 0, IH * ID, t);
+                    p.indep();
+                }
                 p.mvt(ik, &s.x, 0, D, ikeys, pos * ID, ID, t);
                 p.rmsnorm(&s.a, 0, 2 * HD, &s.b, 0, HD, qn, HD, QH * t, 0, EPS, 1);
                 p.indep();
+                if sparse {
+                    p.rmsnorm(&s.iq, 0, ID, &s.iq, 0, ID, iqn, ID, IH * t, 0, EPS, 1);
+                    p.indep();
+                }
                 p.rmsnorm(&s.c, 0, HD, kc, pos * kv, HD, kn, HD, KVH * t, 0, EPS, 1);
+                // The blocks this batch completes get their pooled keys.
+                let (b0, b1) = (pos / BS, (pos + t) / BS);
+                if b1 > b0 {
+                    p.indep();
+                    p.pool(ikeys, pooled, ikn, &self.rope, ID, BS, b0, b1 - b0, ROT, EPS);
+                }
                 p.rope(&s.b, 0, QH * HD, &self.rope, QH, HD, ROT, pos, t);
                 p.indep();
+                if sparse {
+                    p.rope(&s.iq, 0, IH * ID, &self.rope, IH, ID, ROT, pos, t);
+                    p.indep();
+                }
                 p.rope(kc, pos * kv, kv, &self.rope, KVH, HD, ROT, pos, t);
-                p.flash(&s.b, QH * HD, kc, vc, &s.d, QH * HD, &s.a, [HD, 2 * HD, 2 * QH * HD], QH, KVH, HD, pos, t);
+                if sparse {
+                    p.qsel(&s.iq, IH * ID, pooled, &s.sel, &s.cnt, IH, ID, BS, pos, BUDGET / BS, SEL, t);
+                }
+                p.flash_sel(&s.b, QH * HD, kc, vc, &s.d, QH * HD, &s.a, [HD, 2 * HD, 2 * QH * HD], QH, KVH, HD, pos, t, if sparse { Some((&s.sel, &s.cnt, SEL)) } else { None });
                 p.mvt(out, &s.d, 0, QH * HD, &s.blk, 0, D, t);
                 let _ = (IH, ID);
             }
@@ -751,7 +789,7 @@ impl<'g> Qwen4Exp<'g> {
         if t <= MAX_VERIFY && !self.force_batch {
             // The device's experts read the router's choice themselves (a barrier first).
             p.label("experts");
-            p.moe_tokens(&self.banks[l], &s.x, 0, D, self.h.route.buffer(), 0, RS, &s.gu, &s.act, &s.eg, 0, D, TOP_K, t);
+            p.moe_tokens(&self.banks[l], &s.x, 0, D, self.h.route.buffer(), 0, RS, &s.gu, &s.act, &s.eg, 0, D, TOP_K, t, if std::env::var("KUNO_LLM_MOE_SERIAL").is_ok() { None } else { Some(&s.part) });
         }
         Ok(p)
     }
@@ -1330,7 +1368,7 @@ impl<'g> Qwen4Exp<'g> {
         p.indep();
         p.ew(1, FF * t, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
         p.mvt(&m.sh_down, &s.sa, 0, FF, &s.shared, 0, D, t);
-        p.moe_tokens(&m.bank, &s.x, 0, D, &m.route, 0, RS, &s.gu, &s.act, &s.eg, 0, D, TOP_K, t);
+        p.moe_tokens(&m.bank, &s.x, 0, D, &m.route, 0, RS, &s.gu, &s.act, &s.eg, 0, D, TOP_K, t, Some(&s.part));
         p.ffncomb(&m.res, &m.zero, &s.eg, &s.shared, &s.scal, &s.low, LR, LOW, D, HC, t);
         // The last cell's streams (for a chained draft) and its proposal.
         p.copy(HC * D, 1, &m.res, (t - 1) * HC * D, 0, &m.hid, 0, 0);

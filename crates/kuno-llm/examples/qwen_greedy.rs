@@ -18,7 +18,7 @@ fn main() {
     let gpu = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
     let t0 = std::time::Instant::now();
     let mtp_file = std::env::var("MTP").ok().map(|p| Gguf::open(&[p]).expect("mtp"));
-    let mut m = Qwen4Exp::with_mtp(&g, gpu, 2048, mtp_file.as_ref(), None).expect("engine");
+    let mut m = Qwen4Exp::with_mtp(&g, gpu, std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(8192), mtp_file.as_ref(), None).expect("engine");
     if std::env::var("PROFILE_PROMPT").is_ok() {
         *kuno_llm::ops::PROFILE.lock().unwrap() = Some(Default::default());
     }

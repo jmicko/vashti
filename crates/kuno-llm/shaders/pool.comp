@@ -1,0 +1,40 @@
+// QSA's pooled block keys (qwen4exp's indexer): block b (workgroup b - b0 + ...) of `bs`
+// positions: the mean of its raw indexer keys (keys [pos][dim]), RMS-normalized with gamma,
+// rotated (NeoX, the first `rot` dims, table [pos][rot/2][2]) at the block's first position,
+// into pooled [b][dim]. Blocks b0 .. b0 + count.
+#version 460
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer K { float keys[]; };
+layout(set = 0, binding = 1) buffer P { float pooled[]; };
+layout(set = 0, binding = 2) readonly buffer G { float gamma[]; };
+layout(set = 0, binding = 3) readonly buffer T { float table[]; };
+layout(push_constant) uniform Constants { uint dim; uint bs; uint b0; uint rot; float eps; } p;
+shared float v[128];
+shared float red[128];
+void main() {
+    uint b = p.b0 + gl_WorkGroupID.x, j = gl_LocalInvocationIndex;
+    float m = 0.0;
+    if (j < p.dim) {
+        for (uint i = 0u; i < p.bs; i++) m += keys[(b * p.bs + i) * p.dim + j];
+        m /= float(p.bs);
+    }
+    red[j] = j < p.dim ? m * m : 0.0;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) { if (j < s) red[j] += red[j + s]; barrier(); }
+    float inv = inversesqrt(red[0] / float(p.dim) + p.eps);
+    if (j < p.dim) v[j] = m * inv * gamma[j];
+    barrier();
+    uint half_ = p.rot / 2u, pos = b * p.bs;
+    if (j < p.dim) {
+        float o = v[j];
+        if (j < half_) {
+            float c = table[(pos * half_ + j) * 2u], s = table[(pos * half_ + j) * 2u + 1u];
+            o = v[j] * c - v[j + half_] * s;
+        } else if (j < p.rot) {
+            uint i = j - half_;
+            float c = table[(pos * half_ + i) * 2u], s = table[(pos * half_ + i) * 2u + 1u];
+            o = v[i] * s + v[j] * c;
+        }
+        pooled[b * p.dim + j] = o;
+    }
+}

@@ -1,0 +1,105 @@
+// QSA's selection (qwen4exp), workgroup t = query token t at position base + t (n = base + t + 1
+// visible): with at most `keep` complete blocks every position is selected; else the complete
+// blocks b < n/bs are scored, sum over the indexer heads of relu(q_h . pooled[b]) / sqrt(dim),
+// the `keep` best kept (ties: the lower block), and their positions in order plus the
+// incomplete tail's go to sel[t*sel_stride ..], their count to cnt[t].
+// q: the token's indexer query, [heads][dim], rows q_stride apart (normed and rotated).
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer P { float pooled[]; };
+layout(set = 0, binding = 2) buffer S { uint sel[]; };
+layout(set = 0, binding = 3) buffer C { uint cnt[]; };
+layout(push_constant) uniform Constants {
+    uint heads; uint dim; uint bs; uint base; uint keep; uint q_stride; uint sel_stride;
+} p;
+const uint MAXB = 8192u;
+shared uint key[MAXB];
+shared float qs[512];
+shared uint hist[256];
+shared uint scan[256];
+shared uint pick[2];
+void main() {
+    uint t = gl_WorkGroupID.x, j = gl_LocalInvocationIndex;
+    uint n = p.base + t + 1u, nb = n / p.bs;
+    uint so = t * p.sel_stride;
+    if (nb <= p.keep) {
+        for (uint i = j; i < n; i += 256u) sel[so + i] = i;
+        if (j == 0u) cnt[t] = n;
+        return;
+    }
+    for (uint i = j; i < p.heads * p.dim; i += 256u) qs[i] = q[t * p.q_stride + i];
+    barrier();
+    float scale = inversesqrt(float(p.dim));
+    for (uint b = j; b < nb; b += 256u) {
+        float s = 0.0;
+        for (uint h = 0u; h < p.heads; h++) {
+            float d = 0.0;
+            for (uint k = 0u; k < p.dim; k++) d += qs[h * p.dim + k] * pooled[b * p.dim + k];
+            s += max(d, 0.0);
+        }
+        // Scores are >= 0: their bits order as the values (signed zeros alike).
+        key[b] = s == 0.0 ? 0u : floatBitsToUint(s * scale);
+    }
+    barrier();
+    // Radix select: the keep-th largest key, eight bits at a time.
+    uint prefix = 0u, mask = 0u, want = p.keep;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[j] = 0u;
+        barrier();
+        for (uint b = j; b < nb; b += 256u)
+            if ((key[b] & mask) == prefix) atomicAdd(hist[(key[b] >> uint(shift)) & 255u], 1u);
+        barrier();
+        if (j == 0u) {
+            uint acc = 0u;
+            for (int d = 255; d >= 0; d--) {
+                if (acc + hist[d] >= want) { pick[0] = uint(d); pick[1] = want - acc; break; }
+                acc += hist[d];
+            }
+        }
+        barrier();
+        prefix |= pick[0] << uint(shift);
+        mask |= 255u << uint(shift);
+        want = pick[1];
+        barrier();
+    }
+    // Selected: key > threshold, and the first `want` blocks (by index) equal to it.
+    uint thr = prefix, out_ = 0u, eq_seen = 0u;
+    for (uint c0 = 0u; c0 < nb; c0 += 256u) {
+        uint b = c0 + j;
+        bool gt = b < nb && key[b] > thr, eq = b < nb && key[b] == thr;
+        // Prefix counts over this chunk (equal blocks first-come).
+        scan[j] = eq ? 1u : 0u;
+        barrier();
+        for (uint s = 1u; s < 256u; s <<= 1) {
+            uint v = j >= s ? scan[j - s] : 0u;
+            barrier();
+            scan[j] += v;
+            barrier();
+        }
+        uint eq_before = eq_seen + scan[j] - (eq ? 1u : 0u);
+        bool take = gt || (eq && eq_before < want);
+        uint eq_total = scan[255];
+        barrier();
+        scan[j] = take ? 1u : 0u;
+        barrier();
+        for (uint s = 1u; s < 256u; s <<= 1) {
+            uint v = j >= s ? scan[j - s] : 0u;
+            barrier();
+            scan[j] += v;
+            barrier();
+        }
+        if (take) {
+            uint at = out_ + scan[j] - 1u;
+            for (uint i = 0u; i < p.bs; i++) sel[so + at * p.bs + i] = b * p.bs + i;
+        }
+        uint took = scan[255];
+        barrier();
+        out_ += took;
+        eq_seen += eq_total;
+    }
+    uint tail = n - nb * p.bs;
+    if (j < tail) sel[so + out_ * p.bs + j] = nb * p.bs + j;
+    if (j == 0u) cnt[t] = out_ * p.bs + tail;
+}

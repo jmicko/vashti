@@ -16,6 +16,8 @@ pub struct Ops {
     pub rope: Kernel,
     pub copy: Kernel,
     pub flash: Kernel,
+    pub pool: Kernel,
+    pub qsel: Kernel,
     pub router: Kernel,
     pub word: Kernel,
     pub ple: Kernel,
@@ -62,7 +64,9 @@ impl Ops {
             gdn: k(include_bytes!("../shaders/gdn.spv"), 7, 9)?,
             rope: k(include_bytes!("../shaders/rope.spv"), 2, 7)?,
             copy: k(include_bytes!("../shaders/copy.spv"), 2, 6)?,
-            flash: k(include_bytes!("../shaders/flash.spv"), 5, 10)?,
+            flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
+            pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
+            qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 7)?,
             router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
             ple: k(include_bytes!("../shaders/ple.spv"), 7, 7)?,
@@ -454,9 +458,31 @@ impl<'a> Pass<'a> {
         base: usize,
         tokens: usize,
     ) {
+        self.flash_sel(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, None);
+    }
+    /// `flash` over QSA's chosen positions (sel rows `stride` apart, counts) when given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_sel(
+        &mut self,
+        q: &'a Buffer,
+        q_stride: usize,
+        k: &'a Buffer,
+        v: &'a Buffer,
+        out: &'a Buffer,
+        o_stride: usize,
+        gate: &'a Buffer,
+        gate_at: [usize; 3],
+        heads: usize,
+        kv_heads: usize,
+        dim: usize,
+        base: usize,
+        tokens: usize,
+        sel: Option<(&'a Buffer, &'a Buffer, usize)>,
+    ) {
+        let (sb, cb, stride) = sel.unwrap_or((&self.o.dummy, &self.o.dummy, 0));
         self.push(
             &self.o.flash,
-            vec![q, k, v, out, gate],
+            vec![q, k, v, out, gate, sb, cb],
             vec![
                 heads as u32,
                 kv_heads as u32,
@@ -468,8 +494,24 @@ impl<'a> Pass<'a> {
                 gate_at[1] as u32,
                 gate_at[0] as u32,
                 gate_at[2] as u32,
+                stride as u32,
             ],
             [heads as u32, tokens as u32, 1],
+        );
+    }
+    /// QSA's pooled keys of blocks b0 .. b0 + count (pool.comp).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pool(&mut self, keys: &'a Buffer, pooled: &'a Buffer, gamma: &'a Buffer, table: &'a Buffer, dim: usize, bs: usize, b0: usize, count: usize, rot: usize, eps: f32) {
+        self.push(&self.o.pool, vec![keys, pooled, gamma, table], vec![dim as u32, bs as u32, b0 as u32, rot as u32, f(eps)], [count as u32, 1, 1]);
+    }
+    /// QSA's choice for `tokens` queries at positions base.. (qsel.comp).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsel(&mut self, q: &'a Buffer, q_stride: usize, pooled: &'a Buffer, sel: &'a Buffer, cnt: &'a Buffer, heads: usize, dim: usize, bs: usize, base: usize, keep: usize, sel_stride: usize, tokens: usize) {
+        self.push(
+            &self.o.qsel,
+            vec![q, pooled, sel, cnt],
+            vec![heads as u32, dim as u32, bs as u32, base as u32, keep as u32, q_stride as u32, sel_stride as u32],
+            [tokens as u32, 1, 1],
         );
     }
     /// The router's choice for `tokens` (logits rows n apart) into `out`: per token `stride`
@@ -509,12 +551,12 @@ impl<'a> Pass<'a> {
     /// `moe` for one token whose input is at x[x_off], route at word r_off, output at y[y_off].
     #[allow(clippy::too_many_arguments)]
     pub fn moe_at(&mut self, bank: &'a crate::experts::Bank, x: &'a Buffer, x_off: usize, route: &'a Buffer, r_off: usize, gu: &'a Buffer, act: &'a Buffer, y: &'a Buffer, y_off: usize, used: usize) {
-        self.moe_tokens(bank, x, x_off, 0, route, r_off, 0, gu, act, y, y_off, 0, used, 1);
+        self.moe_tokens(bank, x, x_off, 0, route, r_off, 0, gu, act, y, y_off, 0, used, 1, None);
     }
     /// `moe_at` for `tokens` tokens at once: inputs `xs` apart, routes `rs` words apart,
     /// outputs `ys` apart (gu and act per (token, choice)).
     #[allow(clippy::too_many_arguments)]
-    pub fn moe_tokens(&mut self, bank: &'a crate::experts::Bank, x: &'a Buffer, x_off: usize, xs: usize, route: &'a Buffer, r_off: usize, rs: usize, gu: &'a Buffer, act: &'a Buffer, y: &'a Buffer, y_off: usize, ys: usize, used: usize, tokens: usize) {
+    pub fn moe_tokens(&mut self, bank: &'a crate::experts::Bank, x: &'a Buffer, x_off: usize, xs: usize, route: &'a Buffer, r_off: usize, rs: usize, gu: &'a Buffer, act: &'a Buffer, y: &'a Buffer, y_off: usize, ys: usize, used: usize, tokens: usize, part: Option<&'a Buffer>) {
         let Some(w) = &bank.w else {
             return self.ew(9, bank.d * tokens, act, 0, act, 0, y, y_off, 0.0);
         };
@@ -527,8 +569,24 @@ impl<'a> Pass<'a> {
         let b = vec![w, x, gu, &self.o.q.tables, route, &bank.slots];
         self.push(&self.o.qmoe, b, c(0, x_off, 0), [(2 * bank.ff).div_ceil(per) as u32, (used * tokens) as u32, 1]);
         self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32], groups(bank.ff * used * tokens, 256));
-        let b = vec![w, act, y, &self.o.q.tables, route, &bank.slots];
-        self.push(&self.o.qmoe, b, c(1, 0, y_off), [bank.d.div_ceil(per) as u32, tokens as u32, 1]);
+        match part {
+            Some(part) => {
+                let b = vec![w, act, part, &self.o.q.tables, route, &bank.slots];
+                self.push(&self.o.qmoe, b, c(3, 0, 0), [bank.d.div_ceil(per) as u32, (used * tokens) as u32, 1]);
+                // eg = the sum over the device-held choices (route rows rs words apart).
+                self.push(
+                    &self.o.ksum,
+                    vec![part, y, route, &bank.slots],
+                    vec![bank.d as u32, used as u32, tokens as u32, rs as u32],
+                    groups(bank.d * tokens, 256),
+                );
+                let _ = (y_off, ys);
+            }
+            None => {
+                let b = vec![w, act, y, &self.o.q.tables, route, &bank.slots];
+                self.push(&self.o.qmoe, b, c(1, 0, y_off), [bank.d.div_ceil(per) as u32, tokens as u32, 1]);
+            }
+        }
     }
     /// The device's experts of a bank for a batch (qmoeb.comp): `ent` holds up to
     /// `groups_max` groups (slot, count, first), then entries from offsets[0] and weights
