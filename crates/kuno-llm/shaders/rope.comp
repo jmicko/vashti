@@ -1,19 +1,21 @@
 // NeoX rotary embedding in place, the first `rot` dims of each head (pairs i, i + rot/2), from
-// a table of cos/sin per position [pos][rot/2][2] (computed on the host).
+// a table of cos/sin per position [pos][rot/2][2] (computed on the host). Token t (rows
+// x_stride apart) is at position pos + t.
 #version 460
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) buffer X { float x[]; };
 layout(set = 0, binding = 1) readonly buffer T { float table[]; };
 layout(push_constant) uniform Constants {
-    uint heads; uint head_dim; uint rot; uint x_off; uint pos;
+    uint heads; uint head_dim; uint rot; uint x_off; uint pos; uint tokens; uint x_stride;
 } p;
 void main() {
     uint half_ = p.rot / 2u;
     uint id = gl_GlobalInvocationID.x;
-    if (id >= p.heads * half_) return;
-    uint h = id / half_, i = id % half_;
-    uint at = p.x_off + h * p.head_dim + i;
-    float c = table[(p.pos * half_ + i) * 2u], s = table[(p.pos * half_ + i) * 2u + 1u];
+    if (id >= p.tokens * p.heads * half_) return;
+    uint t = id / (p.heads * half_), r = id % (p.heads * half_);
+    uint h = r / half_, i = r % half_, pos = p.pos + t;
+    uint at = p.x_off + t * p.x_stride + h * p.head_dim + i;
+    float c = table[(pos * half_ + i) * 2u], s = table[(pos * half_ + i) * 2u + 1u];
     float a = x[at], b = x[at + half_];
     x[at] = a * c - b * s;
     x[at + half_] = a * s + b * c;

@@ -3,6 +3,8 @@
 // op 2: y = a * sigmoid(b)         op 3: y += a * sigmoid(b[b_off]) (one gate for all)
 // op 4: y = a + b                  op 5: y = sigmoid(a)
 // op 6: y += a * s                 op 7: y = a
+// op 8: y += a * sigmoid(b[b_off + i / div]), div = the bits of s (a gate per row)
+// op 9: y = 0
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
@@ -26,5 +28,7 @@ void main() {
         case 5u: y[yi] = sigm(va); break;
         case 6u: y[yi] += va * p.s; break;
         case 7u: y[yi] = va; break;
+        case 9u: y[yi] = 0.0; break;
+        case 8u: y[yi] += va * sigm(b[p.b_off + i / floatBitsToUint(p.s)]); break;
     }
 }

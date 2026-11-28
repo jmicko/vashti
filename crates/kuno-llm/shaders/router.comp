@@ -1,18 +1,20 @@
 // The router's choice: softmax of n logits, the k most probable (ties: lower id first), their
 // probabilities divided by their sum (at least 2^-14) when flags 1. out: ids [k] then weights
 // [k] (as float bits), at out_off; then the word `seq` (written last: the host polls it).
+// Workgroup t routes token t (logits at l_off + t*n, its choice at out_off + t*l_stride).
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer L { float logits[]; };
 layout(set = 0, binding = 1) buffer Out { uint out_[]; };
-layout(push_constant) uniform Constants { uint n; uint k; uint flags; uint l_off; uint out_off; uint seq; } p;
+layout(push_constant) uniform Constants { uint n; uint k; uint flags; uint l_off; uint out_off; uint seq; uint l_stride; } p;
 shared float val[1024];
 shared float rv[256];
 shared uint ri[256];
 void main() {
     uint t = gl_LocalInvocationIndex;
+    uint lo = p.l_off + gl_WorkGroupID.x * p.n, oo = p.out_off + gl_WorkGroupID.x * p.l_stride;
     float m = -1e30;
-    for (uint i = t; i < p.n; i += 256u) { val[i] = logits[p.l_off + i]; m = max(m, val[i]); }
+    for (uint i = t; i < p.n; i += 256u) { val[i] = logits[lo + i]; m = max(m, val[i]); }
     rv[t] = m;
     barrier();
     for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) rv[t] = max(rv[t], rv[t + s]); barrier(); }
@@ -38,8 +40,8 @@ void main() {
             barrier();
         }
         if (t == 0u) {
-            out_[p.out_off + r] = ri[0];
-            out_[p.out_off + p.k + r] = floatBitsToUint(rv[0] / total);
+            out_[oo + r] = ri[0];
+            out_[oo + p.k + r] = floatBitsToUint(rv[0] / total);
             val[ri[0]] = -2.0;
         }
         chosen += rv[0] / total;
@@ -48,10 +50,10 @@ void main() {
     if (t == 0u && (p.flags & 1u) != 0u) {
         float d = max(chosen, 1.0 / 16384.0);
         for (uint r = 0u; r < p.k; r++)
-            out_[p.out_off + p.k + r] = floatBitsToUint(uintBitsToFloat(out_[p.out_off + p.k + r]) / d);
+            out_[oo + p.k + r] = floatBitsToUint(uintBitsToFloat(out_[oo + p.k + r]) / d);
     }
     if (t == 0u && p.seq != 0u) {
         memoryBarrierBuffer();
-        out_[p.out_off + 2u * p.k] = p.seq;
+        out_[oo + 2u * p.k] = p.seq;
     }
 }

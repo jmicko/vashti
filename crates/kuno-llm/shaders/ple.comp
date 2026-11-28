@@ -3,7 +3,8 @@
 // gate = sigmoid(signed sqrt of (kn . qn) / sqrt(width)), gated = gate * value,
 // nrm = rmsnorm(gated) * gc[c]; conv: dilated causal convolution of nrm (hist, past 9 for
 // kernel 4, dilation 3); res[c] += gated + silu(conv). Gammas per value of all streams,
-// params: gk, gq, gc (each streams*width), conv weights [channel][kernel].
+// params: gk, gq, gc (each streams*width), conv weights [channel][kernel]. Tokens in order
+// (res and key rows streams*width apart, value rows width apart).
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer R { float res[]; };
@@ -12,7 +13,7 @@ layout(set = 0, binding = 2) readonly buffer V { float value[]; };
 layout(set = 0, binding = 3) readonly buffer P { float prm[]; };
 layout(set = 0, binding = 4) readonly buffer W { float cw[]; };
 layout(set = 0, binding = 5) buffer H { float hist[]; };
-layout(push_constant) uniform Constants { uint width; uint streams; uint kernel; uint dilation; float eps; } p;
+layout(push_constant) uniform Constants { uint width; uint streams; uint kernel; uint dilation; float eps; uint tokens; } p;
 shared float red[256];
 float total(float v) {
     uint t = gl_LocalInvocationIndex;
@@ -25,28 +26,31 @@ float total(float v) {
 }
 void main() {
     uint c = gl_WorkGroupID.x, t = gl_LocalInvocationIndex, W_ = p.width, n = p.streams * W_;
-    uint b = c * W_;
-    float sk = 0.0, sq = 0.0;
-    for (uint d = t; d < W_; d += 256u) { sk += key[b + d] * key[b + d]; sq += res[b + d] * res[b + d]; }
-    float ik = inversesqrt(total(sk) / float(W_) + p.eps), iq = inversesqrt(total(sq) / float(W_) + p.eps);
-    float dt = 0.0;
-    for (uint d = t; d < W_; d += 256u)
-        dt += key[b + d] * ik * prm[b + d] * res[b + d] * iq * prm[n + b + d];
-    float dot_ = total(dt) / sqrt(float(W_));
-    float root = dot_ == 0.0 ? 0.0 : sign(dot_) * sqrt(max(abs(dot_), 1e-6));
-    float gate = 1.0 / (1.0 + exp(-root));
-    float sg = 0.0;
-    for (uint d = t; d < W_; d += 256u) { float g = gate * value[d]; sg += g * g; }
-    float ig = inversesqrt(total(sg) / float(W_) + p.eps);
     uint past = (p.kernel - 1u) * p.dilation;
-    for (uint d = t; d < W_; d += 256u) {
-        uint ch = b + d, hb = ch * past;
-        float g = gate * value[d];
-        float nrm = g * ig * prm[2u * n + ch];
-        float s = nrm * cw[ch * p.kernel + p.kernel - 1u];
-        for (uint k = 0u; k + 1u < p.kernel; k++) s += hist[hb + k * p.dilation] * cw[ch * p.kernel + k];
-        for (uint i = 0u; i + 1u < past; i++) hist[hb + i] = hist[hb + i + 1u];
-        hist[hb + past - 1u] = nrm;
-        res[ch] += g + s / (1.0 + exp(-s));
+    for (uint tok = 0u; tok < p.tokens; tok++) {
+        uint b = tok * n + c * W_, vb = tok * W_, pb = c * W_;
+        float sk = 0.0, sq = 0.0;
+        for (uint d = t; d < W_; d += 256u) { sk += key[b + d] * key[b + d]; sq += res[b + d] * res[b + d]; }
+        float ik = inversesqrt(total(sk) / float(W_) + p.eps), iq = inversesqrt(total(sq) / float(W_) + p.eps);
+        float dt = 0.0;
+        for (uint d = t; d < W_; d += 256u)
+            dt += key[b + d] * ik * prm[pb + d] * res[b + d] * iq * prm[n + pb + d];
+        float dot_ = total(dt) / sqrt(float(W_));
+        float root = dot_ == 0.0 ? 0.0 : sign(dot_) * sqrt(max(abs(dot_), 1e-6));
+        float gate = 1.0 / (1.0 + exp(-root));
+        float sg = 0.0;
+        for (uint d = t; d < W_; d += 256u) { float g = gate * value[vb + d]; sg += g * g; }
+        float ig = inversesqrt(total(sg) / float(W_) + p.eps);
+        for (uint d = t; d < W_; d += 256u) {
+            uint ch = pb + d, hb = ch * past;
+            float g = gate * value[vb + d];
+            float nrm = g * ig * prm[2u * n + ch];
+            float s = nrm * cw[ch * p.kernel + p.kernel - 1u];
+            for (uint k = 0u; k + 1u < p.kernel; k++) s += hist[hb + k * p.dilation] * cw[ch * p.kernel + k];
+            for (uint i = 0u; i + 1u < past; i++) hist[hb + i] = hist[hb + i + 1u];
+            hist[hb + past - 1u] = nrm;
+            res[b + d] += g + s / (1.0 + exp(-s));
+        }
+        barrier();
     }
 }

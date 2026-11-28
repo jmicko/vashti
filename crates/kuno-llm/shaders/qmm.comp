@@ -1,0 +1,50 @@
+// Y[t][y_off + r] (+)= W[r] . X[t][x_off..] for tokens t < tokens (x rows x_stride floats
+// apart, y rows y_stride apart): each part of a row decoded once for up to TILE tokens.
+// Workgroup z covers tokens TILE*z..TILE*z + TILE-1. Rows as qmv (one subgroup per row, lanes over parts).
+// w_word0, flags (1: add) as qmv.
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 0) readonly buffer Weights4 { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };
+layout(push_constant) uniform Constants {
+    uint rows; uint cols; uint kind; uint x_off; uint y_off; uint w_word0; uint flags;
+    uint tokens; uint x_stride; uint y_stride;
+} p;
+#include "quant.glsl"
+#ifndef TILE
+#define TILE 32u
+#endif
+
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint r = group * gl_NumSubgroups + gl_SubgroupID;
+    if (r >= p.rows) return;
+    uint t0 = gl_WorkGroupID.z * TILE, nt = min(TILE, p.tokens - t0);
+    uint bv = block_values(p.kind), bw = block_words(p.kind), parts = bv / 32u;
+    uint row = p.w_word0 + r * (p.cols / bv) * bw;
+    uint tasks = p.cols / 32u;
+    float acc[TILE];
+    for (uint j = 0u; j < TILE; j++) acc[j] = 0.0;
+    for (uint t = gl_SubgroupInvocationID; t < tasks; t += gl_SubgroupSize) {
+        vec4 v[8];
+        dequant32(p.kind, row + (t / parts) * bw, t % parts, v);
+        for (uint j = 0u; j < nt; j++) {
+            uint xv = (p.x_off + (t0 + j) * p.x_stride) / 4u + t * 8u;
+            float s = 0.0;
+            for (uint k = 0u; k < 8u; k++) s += dot(v[k], x[xv + k]);
+            acc[j] += s;
+        }
+    }
+    for (uint j = 0u; j < nt; j++) {
+        float s = subgroupAdd(acc[j]);
+        if (gl_SubgroupInvocationID == 0u) {
+            uint ya = p.y_off + (t0 + j) * p.y_stride + r;
+            y[ya] = (p.flags & 1u) != 0u ? y[ya] + s : s;
+        }
+    }
+}

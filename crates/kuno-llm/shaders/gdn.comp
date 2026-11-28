@@ -5,6 +5,7 @@
 // state [heads][dk][dv]: S = decay*S; S += k (v - S^T k) beta; o = S^T q. Then
 // out = rmsnorm(o per head) * norm * sigmoid(z).
 // params: a [heads], dt [heads], norm [dv]. ab: alpha [heads] then beta_raw [heads].
+// Tokens in order: token t's u, ab, z and o rows u_stride, ab_stride, z_stride (o as z) apart.
 #version 460
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer U { float u[]; };
@@ -13,7 +14,9 @@ layout(set = 0, binding = 2) readonly buffer P { float prm[]; };
 layout(set = 0, binding = 3) readonly buffer Z { float z[]; };
 layout(set = 0, binding = 4) buffer S { float state[]; };
 layout(set = 0, binding = 5) buffer O { float o[]; };
-layout(push_constant) uniform Constants { uint heads; uint key_heads; float eps; uint ab_off; } p;
+layout(push_constant) uniform Constants {
+    uint heads; uint key_heads; float eps; uint ab_off; uint tokens; uint u_stride; uint ab_stride; uint z_stride;
+} p;
 const uint D = 128u;
 shared float q[D], k[D], red[D];
 float total(float v) {
@@ -30,26 +33,30 @@ float total(float v) {
 }
 void main() {
     uint h = gl_WorkGroupID.x, j = gl_LocalInvocationIndex, kh = h % p.key_heads;
-    float qv = u[kh * D + j], kv = u[p.key_heads * D + kh * D + j];
-    float qn = inversesqrt(total(qv * qv) + p.eps), kn = inversesqrt(total(kv * kv) + p.eps);
-    q[j] = qv * qn * inversesqrt(float(D));
-    k[j] = kv * kn;
-    barrier();
-    float al = ab[p.ab_off + h] + prm[p.heads + h];
-    float sp = max(al, 0.0) + log(1.0 + exp(-abs(al)));
-    float decay = exp(sp * prm[h]);
-    float beta = 1.0 / (1.0 + exp(-ab[p.ab_off + p.heads + h]));
-    float v = u[2u * p.key_heads * D + h * D + j];
     uint base = h * D * D + j;
-    float pred = 0.0;
-    for (uint i = 0u; i < D; i++) pred += state[base + i * D] * k[i];
-    float delta = (v - pred * decay) * beta;
-    float out_ = 0.0;
-    for (uint i = 0u; i < D; i++) {
-        float s = state[base + i * D] * decay + k[i] * delta;
-        state[base + i * D] = s;
-        out_ += s * q[i];
+    for (uint t = 0u; t < p.tokens; t++) {
+        uint ub = t * p.u_stride, abb = p.ab_off + t * p.ab_stride, zb = t * p.z_stride;
+        float qv = u[ub + kh * D + j], kv = u[ub + p.key_heads * D + kh * D + j];
+        float qn = inversesqrt(total(qv * qv) + p.eps), kn = inversesqrt(total(kv * kv) + p.eps);
+        q[j] = qv * qn * inversesqrt(float(D));
+        k[j] = kv * kn;
+        barrier();
+        float al = ab[abb + h] + prm[p.heads + h];
+        float sp = max(al, 0.0) + log(1.0 + exp(-abs(al)));
+        float decay = exp(sp * prm[h]);
+        float beta = 1.0 / (1.0 + exp(-ab[abb + p.heads + h]));
+        float v = u[ub + 2u * p.key_heads * D + h * D + j];
+        float pred = 0.0;
+        for (uint i = 0u; i < D; i++) pred += state[base + i * D] * k[i];
+        float delta = (v - pred * decay) * beta;
+        float out_ = 0.0;
+        for (uint i = 0u; i < D; i++) {
+            float s = state[base + i * D] * decay + k[i] * delta;
+            state[base + i * D] = s;
+            out_ += s * q[i];
+        }
+        float inv = inversesqrt(total(out_ * out_) / float(D) + p.eps);
+        o[zb + h * D + j] = out_ * inv * prm[2u * p.heads + j] / (1.0 + exp(-z[zb + h * D + j]));
+        barrier();
     }
-    float inv = inversesqrt(total(out_ * out_) / float(D) + p.eps);
-    o[h * D + j] = out_ * inv * prm[2u * p.heads + j] / (1.0 + exp(-z[h * D + j]));
 }

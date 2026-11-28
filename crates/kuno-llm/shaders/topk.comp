@@ -1,11 +1,11 @@
 // The k largest of n values (k <= 64; ties: the lower id first), in stages: workgroup g sorts
 // the 1024 candidates from 1024*g (values, and their ids when flags 1, else the index) and
-// writes its first k as (value, id) pairs at out[2*(g*k + i)].
+// writes its first k as (value, id) pairs at out[out_off + 2*(g*k + i)].
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer In { float v_in[]; };
 layout(set = 0, binding = 1) buffer Out { uint out_[]; };
-layout(push_constant) uniform Constants { uint n; uint k; uint flags; uint in_off; } p;
+layout(push_constant) uniform Constants { uint n; uint k; uint flags; uint in_off; uint out_off; } p;
 shared float sv[1024];
 shared uint si[1024];
 bool before(uint a, uint b) { // a sorts before b
@@ -43,7 +43,7 @@ void main() {
         }
     }
     if (t < p.k) {
-        out_[2u * (g * p.k + t)] = floatBitsToUint(sv[t]);
-        out_[2u * (g * p.k + t) + 1u] = si[t];
+        out_[p.out_off + 2u * (g * p.k + t)] = floatBitsToUint(sv[t]);
+        out_[p.out_off + 2u * (g * p.k + t) + 1u] = si[t];
     }
 }

@@ -1,0 +1,61 @@
+// The routed experts held on the device for a batch: entries grouped by slot (built by the
+// host from the routes). ent[0] = the number of groups; group g at 1 + 3g = (slot, count <= 8,
+// first entry); workgroup y takes groups y, y + gridY, ...; entries[e] = t*used + k
+// (token t's choice k), weights[e] its routing weight. Records as qmoe.comp.
+// mode 0: workgroup y = group g; row r < 2ff of its slot . x[t] (rows x_stride apart) into
+//   gu[(t*used + k)*2ff + r].
+// mode 1: row r < d of its slot's down . act[(t*used + k)*ff ..], times the weight, into
+//   y[(t*used + k)*d + r].
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 0) readonly buffer Weights4 { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };
+layout(set = 0, binding = 4) readonly buffer Ent { uint ent[]; };
+layout(push_constant) uniform Constants {
+    uint mode; uint gkind; uint dkind; uint ff; uint d; uint used; uint rec_words;
+    uint up_off; uint down_off; uint x_stride; uint entries_off; uint weights_off;
+} p;
+#include "quant.glsl"
+
+void main() {
+    uint r = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint kind = p.mode == 0u ? p.gkind : p.dkind;
+    uint rows = p.mode == 0u ? 2u * p.ff : p.d;
+    uint cols = p.mode == 0u ? p.d : p.ff;
+    if (r >= rows) return;
+    uint bv = block_values(kind), bw = block_words(kind), parts = bv / 32u;
+    uint rw = cols / bv * bw;
+    uint tasks = cols / 32u;
+    uint ngroups = ent[0];
+    for (uint g = gl_WorkGroupID.y; g < ngroups; g += gl_NumWorkGroups.y) {
+        uint sl = ent[1u + 3u * g], count = ent[2u + 3u * g], first = ent[3u + 3u * g];
+        uint row = sl * p.rec_words + (p.mode == 0u
+            ? (r < p.ff ? r * rw : p.up_off + (r - p.ff) * rw)
+            : p.down_off + r * rw);
+        float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for (uint t = gl_SubgroupInvocationID; t < tasks; t += gl_SubgroupSize) {
+            vec4 v[8];
+            dequant32(kind, row + (t / parts) * bw, t % parts, v);
+            for (uint j = 0u; j < count; j++) {
+                uint e = ent[p.entries_off + first + j];
+                uint xv = (p.mode == 0u ? (e / p.used) * p.x_stride : e * p.ff) / 4u + t * 8u;
+                float s = 0.0;
+                for (uint k = 0u; k < 8u; k++) s += dot(v[k], x[xv + k]);
+                acc[j] += s;
+            }
+        }
+        for (uint j = 0u; j < count; j++) {
+            float s = subgroupAdd(acc[j]);
+            if (gl_SubgroupInvocationID == 0u) {
+                uint e = ent[p.entries_off + first + j];
+                if (p.mode == 0u) y[e * 2u * p.ff + r] = s;
+                else y[e * p.d + r] = s * uintBitsToFloat(ent[p.weights_off + first + j]);
+            }
+        }
+    }
+}

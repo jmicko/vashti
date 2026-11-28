@@ -1,0 +1,18 @@
+// eg[t][i] = sum over the choices k of token t held on the device (slot[route[t][k]] set) of
+// part[(t*used + k)*n + i]. route rows r_stride words apart (ids first).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer P { float part[]; };
+layout(set = 0, binding = 1) buffer Y { float y[]; };
+layout(set = 0, binding = 2) readonly buffer R { uint route[]; };
+layout(set = 0, binding = 3) readonly buffer S { uint slot[]; };
+layout(push_constant) uniform Constants { uint n; uint used; uint tokens; uint r_stride; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n * p.tokens) return;
+    uint t = i / p.n, j = i % p.n;
+    float s = 0.0;
+    for (uint k = 0u; k < p.used; k++)
+        if (slot[route[t * p.r_stride + k]] != 0xffffffffu) s += part[(t * p.used + k) * p.n + j];
+    y[i] = s;
+}

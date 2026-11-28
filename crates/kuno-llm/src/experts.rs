@@ -257,4 +257,116 @@ impl Bank {
         });
         sum
     }
+
+    /// `host_sum` for a batch: `picks` are (token, expert, weight) for the experts not on the
+    /// device; `xs` the tokens' inputs ([tokens][d]). Each expert's rows are read once for
+    /// all its tokens. Returns [tokens][d].
+    pub fn host_batch(&self, picks: &[(usize, usize, f32)], xs: &[f32], tokens: usize) -> Vec<f32> {
+        use crate::cpu::{Q8, RowQ8, decode_q8, dot, dot_rows, input_block};
+        use rayon::prelude::*;
+        const CHUNK: usize = 32;
+        let (ff, d) = (self.ff, self.d);
+        let mut out = vec![0f32; tokens * d];
+        if picks.is_empty() {
+            return out;
+        }
+        let mut order: Vec<&(usize, usize, f32)> = picks.iter().collect();
+        order.sort_by_key(|p| (p.1, p.0));
+        // Per expert: (its weights, first entry, entries).
+        let mut groups: Vec<(&HostExpert, usize, usize)> = Vec::new();
+        for (i, p) in order.iter().enumerate() {
+            match groups.last_mut() {
+                Some(g) if order[g.1].1 == p.1 => g.2 += 1,
+                _ => groups.push((self.host[p.1].as_ref().expect("host expert"), i, 1)),
+            }
+        }
+        let clock = std::time::Instant::now();
+        let qx: Vec<Q8> = xs.chunks_exact(d).take(tokens).map(|x| Q8::new(x, input_block(self.gkind))).collect();
+        let n = order.len();
+        // gate|up per entry.
+        let mut gu = vec![0f32; n * 2 * ff];
+        let tasks: Vec<(usize, usize)> = (0..groups.len())
+            .flat_map(|g| (0..(2 * ff).div_ceil(CHUNK)).map(move |c| (g, c)))
+            .collect();
+        let gu_ptr = gu.as_mut_ptr() as usize;
+        tasks.par_iter().for_each_init(|| (Vec::new(), RowQ8::new(d)), |(scratch, rq), &(g, c)| {
+            let (ex, first, count) = groups[g];
+            for rr in c * CHUNK..((c + 1) * CHUNK).min(2 * ff) {
+                let (m, row) = if rr < ff { (&ex.gate, rr) } else { (&ex.up, rr - ff) };
+                let bytes = &m.bytes[row * m.row_bytes..][..m.row_bytes];
+                let decoded = count > 1 && qx[0].block > 0 && decode_q8(m.dtype, bytes, rq);
+                if decoded {
+                    let mut vals = [0f32; 4];
+                    let mut e0 = first;
+                    while e0 < first + count {
+                        let k = (first + count - e0).min(4);
+                        let xs: [&Q8; 4] = std::array::from_fn(|j| &qx[order[e0 + j.min(k - 1)].0]);
+                        dot_rows(rq, &xs[..k], &mut vals[..k]);
+                        for j in 0..k {
+                            // SAFETY: each (entry, row) is written by exactly one task.
+                            unsafe { *(gu_ptr as *mut f32).add((e0 + j) * 2 * ff + rr) = vals[j] };
+                        }
+                        e0 += k;
+                    }
+                    continue;
+                }
+                for e in first..first + count {
+                    let v = dot(m.dtype, bytes, &qx[order[e].0], scratch);
+                    // SAFETY: each (entry, row) is written by exactly one task.
+                    unsafe { *(gu_ptr as *mut f32).add(e * 2 * ff + rr) = v };
+                }
+            }
+        });
+        let t_gu = clock.elapsed().as_secs_f64();
+        let acts: Vec<Q8> = gu
+            .par_chunks_exact(2 * ff)
+            .map(|v| {
+                let a: Vec<f32> = (0..ff).map(|i| v[i] / (1.0 + (-v[i]).exp()) * v[ff + i]).collect();
+                Q8::new(&a, input_block(self.dkind))
+            })
+            .collect();
+        let mut part = vec![0f32; n * d];
+        let part_ptr = part.as_mut_ptr() as usize;
+        let tasks: Vec<(usize, usize)> = (0..groups.len())
+            .flat_map(|g| (0..d.div_ceil(CHUNK)).map(move |c| (g, c)))
+            .collect();
+        tasks.par_iter().for_each_init(|| (Vec::new(), RowQ8::new(ff)), |(scratch, rq), &(g, c)| {
+            let (ex, first, count) = groups[g];
+            let m = &ex.down;
+            for r in c * CHUNK..((c + 1) * CHUNK).min(d) {
+                let bytes = &m.bytes[r * m.row_bytes..][..m.row_bytes];
+                let decoded = count > 1 && acts[first].block > 0 && decode_q8(m.dtype, bytes, rq);
+                if decoded {
+                    let mut vals = [0f32; 4];
+                    let mut e0 = first;
+                    while e0 < first + count {
+                        let k = (first + count - e0).min(4);
+                        let xs: [&Q8; 4] = std::array::from_fn(|j| &acts[e0 + j.min(k - 1)]);
+                        dot_rows(rq, &xs[..k], &mut vals[..k]);
+                        for j in 0..k {
+                            // SAFETY: each (entry, row) is written by exactly one task.
+                            unsafe { *(part_ptr as *mut f32).add((e0 + j) * d + r) = order[e0 + j].2 * vals[j] };
+                        }
+                        e0 += k;
+                    }
+                    continue;
+                }
+                for e in first..first + count {
+                    let v = order[e].2 * dot(m.dtype, bytes, &acts[e], scratch);
+                    // SAFETY: each (entry, row) is written by exactly one task.
+                    unsafe { *(part_ptr as *mut f32).add(e * d + r) = v };
+                }
+            }
+        });
+        let t_down = clock.elapsed().as_secs_f64();
+        for (e, p) in order.iter().enumerate() {
+            for (o, v) in out[p.0 * d..][..d].iter_mut().zip(&part[e * d..][..d]) {
+                *o += v;
+            }
+        }
+        if std::env::var("KUNO_LLM_HOSTTIME").is_ok() {
+            eprintln!("host batch: {} picks, {} experts, {:.1} ms (gate/up {:.1}), total {:.1} ms", n, groups.len(), t_down * 1e3, t_gu * 1e3, clock.elapsed().as_secs_f64() * 1e3);
+        }
+        out
+    }
 }

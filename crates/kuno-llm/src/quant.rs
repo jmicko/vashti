@@ -117,6 +117,9 @@ impl QMat {
     }
 }
 
+/// Tokens a qmm workgroup takes (qmm.comp's TILE).
+pub const QMM_TILE: usize = 32;
+
 /// Matrices of fewer rows give each row a whole workgroup.
 pub const WIDE_ROWS: usize = 256;
 
@@ -124,6 +127,10 @@ pub const WIDE_ROWS: usize = 256;
 pub struct Kernels {
     pub lanes: u32,
     pub qmv: Kernel,
+    pub qmm: Kernel,
+    /// Cooperative-matrix products (Intel Xe2's half-precision 8x16x16 shape), when the
+    /// device has them.
+    pub qmmc: Option<Kernel>,
     pub tables: Buffer,
 }
 
@@ -133,8 +140,29 @@ impl Kernels {
         Ok(Self {
             lanes,
             qmv: gpu.kernel(include_bytes!("../shaders/qmv.spv"), 4, 7, Some(lanes))?,
+            qmm: gpu.kernel(include_bytes!("../shaders/qmm.spv"), 4, 10, Some(lanes))?,
+            qmmc: if gpu.has_half8() && lanes == 16 && std::env::var("KUNO_LLM_NO_MMC").is_err() {
+                Some(gpu.kernel(include_bytes!("../shaders/qmmc.spv"), 4, 9, Some(lanes))?)
+            } else {
+                None
+            },
             tables: tables(gpu)?,
         })
+    }
+    /// qmm's constants: `qmv`'s for `tokens` inputs `x_stride` floats apart, outputs
+    /// `y_stride` apart.
+    pub fn batch(c: [u32; 7], tokens: usize, x_stride: usize, y_stride: usize) -> [u32; 10] {
+        [c[0], c[1], c[2], c[3], c[4], c[5], c[6] & 1, tokens as u32, x_stride as u32, y_stride as u32]
+    }
+    /// A qmm step over `constants` (from `batch`).
+    pub fn qmm<'a>(&'a self, buffers: &'a [&'a Buffer; 4], constants: &'a [u32; 10]) -> Step<'a> {
+        let groups = constants[0].div_ceil(128 / self.lanes);
+        Step {
+            kernel: &self.qmm,
+            buffers,
+            constants,
+            groups: [groups.min(65535), groups.div_ceil(65535), constants[7].div_ceil(QMM_TILE as u32)],
+        }
     }
     /// Rows a qmv workgroup takes (qmv.comp's lanes per row).
     pub fn rows_per_group(&self, constants: &[u32; 7]) -> usize {

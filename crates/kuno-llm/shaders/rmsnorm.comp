@@ -1,6 +1,6 @@
 // RMS normalization of groups: group g (one workgroup) is `width` values at
 // x_off + g*x_stride, written to y_off + g*y_stride, times gamma (per value of the group, or
-// with flags 1 per value of all groups: gamma[g_off + g*width + i]).
+// with flags 1 per value of `gamma_groups` groups: gamma[g_off + (g % gamma_groups)*width + i]).
 // flags 2: L2 (divide by the root of the sum, not the mean); 4: no gamma.
 // scale multiplies the result (the attention's 1/sqrt(d) folded in).
 #version 460
@@ -10,7 +10,7 @@ layout(set = 0, binding = 1) buffer Y { float y[]; };
 layout(set = 0, binding = 2) readonly buffer G { float gamma[]; };
 layout(push_constant) uniform Constants {
     uint width; uint flags; float eps; uint x_off; uint x_stride; uint y_off; uint y_stride;
-    uint g_off; float scale;
+    uint g_off; float scale; uint gamma_groups;
 } p;
 shared float part[256];
 void main() {
@@ -28,7 +28,7 @@ void main() {
     float inv = inversesqrt(((p.flags & 2u) != 0u ? total : total / float(p.width)) + p.eps) * p.scale;
     for (uint i = t; i < p.width; i += 256u) {
         float gm = (p.flags & 4u) != 0u ? 1.0
-            : gamma[p.g_off + ((p.flags & 1u) != 0u ? g * p.width : 0u) + i];
+            : gamma[p.g_off + ((p.flags & 1u) != 0u ? (g % p.gamma_groups) * p.width : 0u) + i];
         y[yo + i] = x[xo + i] * inv * gm;
     }
 }

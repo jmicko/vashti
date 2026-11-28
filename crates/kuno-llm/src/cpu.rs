@@ -453,6 +453,373 @@ unsafe fn dot_q2_0(row: &[u8], x: &Q8) -> f32 {
     unsafe { hsum(acc) }
 }
 
+/// A row decoded once for several inputs: int8 values and one f32 scale per 16 values
+/// (value i = q[i] * s[i / 16]).
+pub struct RowQ8 {
+    pub q: Vec<i8>,
+    pub s: Vec<f32>,
+    /// The scales as the AVX2 dot takes them: per 32 values eight floats (the first 16
+    /// values' scale four times, then the next 16's).
+    pub sv: Vec<f32>,
+}
+
+impl RowQ8 {
+    pub fn new(cols: usize) -> Self {
+        Self { q: vec![0; cols], s: vec![0.0; cols / 16], sv: vec![0.0; cols / 4] }
+    }
+    fn expand(&mut self) {
+        for (k, s) in self.s.iter().enumerate() {
+            self.sv[k * 4..k * 4 + 4].fill(*s);
+        }
+    }
+}
+
+/// Decodes a raw GGUF row into `out` when the format has an int8 form (the IQ formats and
+/// Q2_0); false otherwise.
+pub fn decode_q8(kind: TensorType, row: &[u8], out: &mut RowQ8) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: AVX2 was detected; writes stay within `out` (sized for the row).
+        if let Some(done) = unsafe { decode_q8_avx2(kind, row, out) } {
+            out.expand();
+            return done;
+        }
+    }
+    let done = decode_q8_scalar(kind, row, out);
+    if done {
+        out.expand();
+    }
+    done
+}
+
+fn decode_q8_scalar(kind: TensorType, row: &[u8], out: &mut RowQ8) -> bool {
+    let signed = |g: u8, neg: bool| if neg { -(g as i8) } else { g as i8 };
+    match kind {
+        TensorType::Iq2S => {
+            for (b, blk) in row.chunks_exact(82).enumerate() {
+                let d = half(blk);
+                let (qs, signs, qh, scales) = (&blk[2..34], &blk[34..66], &blk[66..74], &blk[74..82]);
+                for ib in 0..8 {
+                    let base = b * 256 + ib * 32;
+                    for l in 0..4 {
+                        let idx = usize::from(qs[ib * 4 + l]) | ((usize::from(qh[ib]) << (8 - 2 * l)) & 0x300);
+                        let g = IQ2_S_GRID[idx].to_le_bytes();
+                        let sg = signs[ib * 4 + l];
+                        for j in 0..8 {
+                            out.q[base + l * 8 + j] = signed(g[j], sg >> j & 1 == 1);
+                        }
+                    }
+                    out.s[base / 16] = d * (0.5 + f32::from(scales[ib] & 15)) * 0.25;
+                    out.s[base / 16 + 1] = d * (0.5 + f32::from(scales[ib] >> 4)) * 0.25;
+                }
+            }
+            true
+        }
+        TensorType::Iq3S => {
+            for (b, blk) in row.chunks_exact(110).enumerate() {
+                let d = half(blk);
+                let (qs, qh, signs, scales) = (&blk[2..66], &blk[66..74], &blk[74..106], &blk[106..110]);
+                for ib in 0..8 {
+                    let base = b * 256 + ib * 32;
+                    for l in 0..8 {
+                        let idx = usize::from(qs[ib * 8 + l]) | ((usize::from(qh[ib]) << (8 - l)) & 256);
+                        let g = IQ3_S_GRID[idx].to_le_bytes();
+                        let sg = signs[ib * 4 + l / 2];
+                        for j in 0..4 {
+                            out.q[base + l * 4 + j] = signed(g[j], sg >> ((l % 2) * 4 + j) & 1 == 1);
+                        }
+                    }
+                    let ls = (scales[ib / 2] >> (4 * (ib % 2))) & 15;
+                    let sc = d * f32::from(1 + 2 * ls);
+                    out.s[base / 16] = sc;
+                    out.s[base / 16 + 1] = sc;
+                }
+            }
+            true
+        }
+        TensorType::Iq3Xxs => {
+            for (b, blk) in row.chunks_exact(98).enumerate() {
+                let d = half(blk);
+                let (qs, gas) = (&blk[2..66], &blk[66..98]);
+                for ib in 0..8 {
+                    let base = b * 256 + ib * 32;
+                    let w = u32::from_le_bytes([gas[4 * ib], gas[4 * ib + 1], gas[4 * ib + 2], gas[4 * ib + 3]]);
+                    for l in 0..4 {
+                        let code = (w >> (7 * l)) & 127;
+                        let sg = code | ((code.count_ones() & 1) << 7);
+                        for half_ in 0..2 {
+                            let g = IQ3_XXS_GRID[usize::from(qs[ib * 8 + l * 2 + half_])].to_le_bytes();
+                            for j in 0..4 {
+                                let bit = half_ * 4 + j;
+                                out.q[base + l * 8 + bit] = signed(g[j], sg >> bit & 1 == 1);
+                            }
+                        }
+                    }
+                    let sc = d * (0.5 + (w >> 28) as f32) * 0.5;
+                    out.s[base / 16] = sc;
+                    out.s[base / 16 + 1] = sc;
+                }
+            }
+            true
+        }
+        TensorType::Iq4Xs => {
+            for (b, blk) in row.chunks_exact(136).enumerate() {
+                let d = half(blk);
+                let sh = u16::from_le_bytes([blk[2], blk[3]]);
+                let (sl, qs) = (&blk[4..8], &blk[8..136]);
+                for ib in 0..8 {
+                    let base = b * 256 + ib * 32;
+                    let low = (sl[ib / 2] >> (4 * (ib % 2))) & 15;
+                    let ls = i32::from(low | (((sh >> (2 * ib)) & 3) as u8) << 4) - 32;
+                    for j in 0..16 {
+                        let byte = qs[ib * 16 + j];
+                        out.q[base + j] = IQ4_NL_VALUES[usize::from(byte & 15)];
+                        out.q[base + 16 + j] = IQ4_NL_VALUES[usize::from(byte >> 4)];
+                    }
+                    let sc = d * ls as f32;
+                    out.s[base / 16] = sc;
+                    out.s[base / 16 + 1] = sc;
+                }
+            }
+            true
+        }
+        TensorType::Iq4Nl => {
+            for (b, blk) in row.chunks_exact(18).enumerate() {
+                let d = half(blk);
+                for j in 0..16 {
+                    out.q[b * 32 + j] = IQ4_NL_VALUES[usize::from(blk[2 + j] & 15)];
+                    out.q[b * 32 + 16 + j] = IQ4_NL_VALUES[usize::from(blk[2 + j] >> 4)];
+                }
+                out.s[b * 2] = d;
+                out.s[b * 2 + 1] = d;
+            }
+            true
+        }
+        TensorType::Q2_0 => {
+            for (b, blk) in row.chunks_exact(18).enumerate() {
+                let d = half(blk);
+                for i in 0..64 {
+                    out.q[b * 64 + i] = ((blk[2 + i / 4] >> (2 * (i % 4))) & 3) as i8 - 1;
+                }
+                for k in 0..4 {
+                    out.s[b * 4 + k] = d;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `decode_q8` with AVX2 for the formats it covers (None: not covered here).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn decode_q8_avx2(kind: TensorType, row: &[u8], out: &mut RowQ8) -> Option<bool> {
+    let shuffle = unsafe { _mm256_loadu_si256(SIGN_SHUFFLE.as_ptr().cast()) };
+    let bits = unsafe { _mm256_loadu_si256(SIGN_BITS.as_ptr().cast()) };
+    let store = |q: &mut [i8], at: usize, v: __m256i| unsafe { _mm256_storeu_si256(q[at..].as_mut_ptr().cast(), v) };
+    // signs as 1/-1 bytes for apply_signs-style use: sign_epi8(grid, s)
+    let ones = _mm256_set1_epi8(1);
+    let as_signs = |sg: u32| -> __m256i {
+        let m = unsafe { apply_signs(sg, ones, shuffle, bits) };
+        m
+    };
+    match kind {
+        TensorType::Iq2S => {
+            for (b, blk) in row.chunks_exact(82).enumerate() {
+                let d = half(blk);
+                let (qs, signs, qh, scales) = (&blk[2..34], &blk[34..66], &blk[66..74], &blk[74..82]);
+                for ib in 0..8 {
+                    let base = b * 256 + ib * 32;
+                    let g = |l: usize, shift: usize| IQ2_S_GRID[usize::from(qs[ib * 4 + l]) | ((usize::from(qh[ib]) << shift) & 0x300)] as i64;
+                    let grid = _mm256_set_epi64x(g(3, 2), g(2, 4), g(1, 6), g(0, 8));
+                    let sg = u32::from_le_bytes([signs[ib * 4], signs[ib * 4 + 1], signs[ib * 4 + 2], signs[ib * 4 + 3]]);
+                    store(&mut out.q, base, _mm256_sign_epi8(grid, as_signs(sg)));
+                    out.s[base / 16] = d * (0.5 + f32::from(scales[ib] & 15)) * 0.25;
+                    out.s[base / 16 + 1] = d * (0.5 + f32::from(scales[ib] >> 4)) * 0.25;
+                }
+            }
+            Some(true)
+        }
+        TensorType::Iq3S => {
+            for (b, blk) in row.chunks_exact(110).enumerate() {
+                let d = half(blk);
+                let (qs, qh, signs, scales) = (&blk[2..66], &blk[66..74], &blk[74..106], &blk[106..110]);
+                for ib in 0..8 {
+                    let base = b * 256 + ib * 32;
+                    let o = ib * 8;
+                    let g = |l: usize| IQ3_S_GRID[usize::from(qs[o + l]) | ((usize::from(qh[ib]) << (8 - l)) & 256)] as i32;
+                    let grid = _mm256_set_epi32(g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0));
+                    let sg = u32::from_le_bytes([signs[ib * 4], signs[ib * 4 + 1], signs[ib * 4 + 2], signs[ib * 4 + 3]]);
+                    store(&mut out.q, base, _mm256_sign_epi8(grid, as_signs(sg)));
+                    let sc = d * f32::from(1 + 2 * ((scales[ib / 2] >> (4 * (ib % 2))) & 15));
+                    out.s[base / 16] = sc;
+                    out.s[base / 16 + 1] = sc;
+                }
+            }
+            Some(true)
+        }
+        TensorType::Iq3Xxs => {
+            let table = even_signs();
+            for (b, blk) in row.chunks_exact(98).enumerate() {
+                let d = half(blk);
+                let (qs, gas) = (&blk[2..66], &blk[66..98]);
+                for ib in 0..8 {
+                    let base = b * 256 + ib * 32;
+                    let o = ib * 8;
+                    let g = |l: usize| IQ3_XXS_GRID[usize::from(qs[o + l])] as i32;
+                    let grid = _mm256_set_epi32(g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0));
+                    let w = u32::from_le_bytes([gas[4 * ib], gas[4 * ib + 1], gas[4 * ib + 2], gas[4 * ib + 3]]);
+                    let sg = _mm256_set_epi64x(
+                        table[((w >> 21) & 127) as usize] as i64,
+                        table[((w >> 14) & 127) as usize] as i64,
+                        table[((w >> 7) & 127) as usize] as i64,
+                        table[(w & 127) as usize] as i64,
+                    );
+                    store(&mut out.q, base, _mm256_sign_epi8(grid, sg));
+                    let sc = d * (0.5 + (w >> 28) as f32) * 0.5;
+                    out.s[base / 16] = sc;
+                    out.s[base / 16 + 1] = sc;
+                }
+            }
+            Some(true)
+        }
+        TensorType::Iq4Xs => {
+            let values = unsafe { _mm_loadu_si128(IQ4_NL_VALUES.as_ptr().cast()) };
+            let m4 = _mm_set1_epi8(15);
+            for (b, blk) in row.chunks_exact(136).enumerate() {
+                let d = half(blk);
+                let sh = u16::from_le_bytes([blk[2], blk[3]]);
+                let (sl, qs) = (&blk[4..8], &blk[8..136]);
+                for ib in 0..8 {
+                    let base = b * 256 + ib * 32;
+                    let v = unsafe { _mm_loadu_si128(qs[ib * 16..].as_ptr().cast()) };
+                    let w = _mm256_set_m128i(
+                        _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(v, 4), m4)),
+                        _mm_shuffle_epi8(values, _mm_and_si128(v, m4)),
+                    );
+                    store(&mut out.q, base, w);
+                    let low = (sl[ib / 2] >> (4 * (ib % 2))) & 15;
+                    let ls = i32::from(low | (((sh >> (2 * ib)) & 3) as u8) << 4) - 32;
+                    let sc = d * ls as f32;
+                    out.s[base / 16] = sc;
+                    out.s[base / 16 + 1] = sc;
+                }
+            }
+            Some(true)
+        }
+        TensorType::Iq4Nl => {
+            let values = unsafe { _mm_loadu_si128(IQ4_NL_VALUES.as_ptr().cast()) };
+            let m4 = _mm_set1_epi8(15);
+            for (b, blk) in row.chunks_exact(18).enumerate() {
+                let d = half(blk);
+                let v = unsafe { _mm_loadu_si128(blk[2..].as_ptr().cast()) };
+                let w = _mm256_set_m128i(
+                    _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(v, 4), m4)),
+                    _mm_shuffle_epi8(values, _mm_and_si128(v, m4)),
+                );
+                store(&mut out.q, b * 32, w);
+                out.s[b * 2] = d;
+                out.s[b * 2 + 1] = d;
+            }
+            Some(true)
+        }
+        TensorType::Q2_0 => {
+            let m3 = _mm_set1_epi8(3);
+            let one = _mm256_set1_epi8(1);
+            for (b, blk) in row.chunks_exact(18).enumerate() {
+                let d = half(blk);
+                let v = unsafe { _mm_loadu_si128(blk[2..].as_ptr().cast()) };
+                let c0 = _mm_and_si128(v, m3);
+                let c1 = _mm_and_si128(_mm_srli_epi16(v, 2), m3);
+                let c2 = _mm_and_si128(_mm_srli_epi16(v, 4), m3);
+                let c3 = _mm_and_si128(_mm_srli_epi16(v, 6), m3);
+                let lo01 = _mm_unpacklo_epi8(c0, c1);
+                let hi01 = _mm_unpackhi_epi8(c0, c1);
+                let lo23 = _mm_unpacklo_epi8(c2, c3);
+                let hi23 = _mm_unpackhi_epi8(c2, c3);
+                let first = _mm256_set_m128i(_mm_unpackhi_epi16(lo01, lo23), _mm_unpacklo_epi16(lo01, lo23));
+                let second = _mm256_set_m128i(_mm_unpackhi_epi16(hi01, hi23), _mm_unpacklo_epi16(hi01, hi23));
+                store(&mut out.q, b * 64, _mm256_sub_epi8(first, one));
+                store(&mut out.q, b * 64 + 32, _mm256_sub_epi8(second, one));
+                for k in 0..4 {
+                    out.s[b * 4 + k] = d;
+                }
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// A decoded row (`decode_q8`) dotted with a quantized input (any block size, multiple of 16).
+pub fn dot_row(r: &RowQ8, x: &Q8) -> f32 {
+    let mut out = [0f32; 1];
+    dot_rows(r, &[x], &mut out);
+    out[0]
+}
+
+/// `dot_row` for up to four inputs at once (the row's values loaded once).
+pub fn dot_rows(r: &RowQ8, xs: &[&Q8], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() && xs.iter().all(|x| x.block >= 32) {
+        for (xc, oc) in xs.chunks(4).zip(out.chunks_mut(4)) {
+            // SAFETY: AVX2 and FMA were detected; the lengths are asserted.
+            unsafe { dot_rows_avx2(r, xc, oc) };
+        }
+        return;
+    }
+    for (x, o) in xs.iter().zip(out.iter_mut()) {
+        let mut total = 0f32;
+        for (k, s) in r.s.iter().enumerate() {
+            let mut i = 0i32;
+            for j in k * 16..k * 16 + 16 {
+                i += i32::from(r.q[j]) * i32::from(x.q[j]);
+            }
+            total += s * x.d[k * 16 / x.block] * i as f32;
+        }
+        *o = total;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_rows_avx2(r: &RowQ8, xs: &[&Q8], out: &mut [f32]) {
+    let n = xs.len();
+    let ones = _mm256_set1_epi16(1);
+    let blocks = r.q.len() / 32;
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut part = [_mm256_setzero_ps(); 4];
+    let per = xs[0].block / 32;
+    let same = xs.iter().all(|x| x.block == xs[0].block);
+    for b in 0..blocks {
+        let (w, sv) = unsafe {
+            (
+                _mm256_loadu_si256(r.q[b * 32..].as_ptr().cast()),
+                _mm256_loadu_ps(r.sv[b * 8..].as_ptr()),
+            )
+        };
+        let aw = _mm256_sign_epi8(w, w);
+        for j in 0..n {
+            let x = xs[j];
+            let v = unsafe { _mm256_loadu_si256(x.q[b * 32..].as_ptr().cast()) };
+            let p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(v, w)), ones);
+            part[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), sv, part[j]);
+        }
+        // At the end of each input block, its scale.
+        if same && (b + 1) % per == 0 {
+            let blk = b / per;
+            for j in 0..n {
+                acc[j] = _mm256_fmadd_ps(part[j], _mm256_set1_ps(xs[j].d[blk]), acc[j]);
+                part[j] = _mm256_setzero_ps();
+            }
+        }
+    }
+    for j in 0..n {
+        out[j] = unsafe { hsum(acc[j]) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,6 +862,14 @@ mod tests {
             let got = dot(kind, &row, &q, &mut Vec::new());
             let scale = dec.iter().map(|v| v.abs() as f64).sum::<f64>() * 0.5 / cols as f64 * (cols as f64).sqrt();
             assert!(((got as f64) - want).abs() <= 1e-4 * scale.max(1.0), "{kind:?}: {got} vs {want}");
+            let mut r = RowQ8::new(cols);
+            assert!(decode_q8(kind, &row, &mut r));
+            for (i, v) in dec.iter().enumerate() {
+                let w = f32::from(r.q[i]) * r.s[i / 16];
+                assert!((w - v).abs() <= 1e-5 * v.abs().max(1e-3), "{kind:?} value {i}: {w} vs {v}");
+            }
+            let got2 = dot_row(&r, &q);
+            assert!(((got2 as f64) - want).abs() <= 1e-4 * scale.max(1.0), "{kind:?} row: {got2} vs {want}");
         }
     }
 }

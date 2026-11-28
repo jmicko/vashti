@@ -1,0 +1,9 @@
+// Writes `value` at word `at` (after the writes before it: the host polls it).
+#version 460
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer Out { uint out_[]; };
+layout(push_constant) uniform Constants { uint at; uint value; } p;
+void main() {
+    memoryBarrierBuffer();
+    out_[p.at] = p.value;
+}

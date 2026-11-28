@@ -8,19 +8,33 @@ fn main() {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let g = Gguf::open(&paths).expect("open");
     let tok = kuno_text::Qwen35Tokenizer::from_gguf(&g.file, kuno_text::TokenizerLimits::default()).expect("tokenizer");
-    let prompt = std::env::var("PROMPT").unwrap_or_else(|_| "Write one sentence about rain.".into());
+    let mut prompt = std::env::var("PROMPT").unwrap_or_else(|_| "Write one sentence about rain.".into());
+    if let Ok(path) = std::env::var("PROMPT_FILE") {
+        prompt = std::fs::read_to_string(path).expect("prompt file");
+    }
     let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
     let text = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     let ids = tok.encode(&text, true).expect("encode");
     let gpu = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
     let t0 = std::time::Instant::now();
     let mut m = Qwen4Exp::new(&g, gpu, 2048).expect("engine");
+    if std::env::var("PROFILE_PROMPT").is_ok() {
+        *kuno_llm::ops::PROFILE.lock().unwrap() = Some(Default::default());
+    }
     eprintln!("loaded in {:.1}s; prompt {} tokens", t0.elapsed().as_secs_f64(), ids.len());
     let t1 = std::time::Instant::now();
-    for &t in &ids {
-        m.step(t).expect("step");
+    let batch: usize = std::env::var("BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+    for chunk in ids.chunks(batch) {
+        m.forward(chunk, false).expect("forward");
     }
-    eprintln!("prompt {:.1}s", t1.elapsed().as_secs_f64());
+    eprintln!("prompt {:.1}s; route waits {:.2}s, host experts {:.2}s, trades {:.2}s, input {:.2}s", t1.elapsed().as_secs_f64(), m.split[0], m.split[1], m.split[2], m.prep[0]);
+    if let Some(map) = kuno_llm::ops::PROFILE.lock().unwrap().as_ref() {
+        for (k, (t, c)) in map {
+            eprintln!("{k:12} {:8.1} ms  ({c} steps)", t / 1e6);
+        }
+    }
+    let c = m.candidates().expect("candidates");
+    eprintln!("top after prompt: {:?}", &c[..4]);
     let mut out = Vec::new();
     m.timing = [0.0; 2];
     m.split = [0.0; 3];

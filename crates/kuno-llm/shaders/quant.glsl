@@ -297,3 +297,200 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
     }
     return 0.0;
 }
+
+// The 32 values of part `ib` of the block at `wb`, as eight vec4s (for products with several
+// inputs: decoded once, used for each).
+void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
+    switch (kind) {
+    case K_F32:
+        for (uint k = 0u; k < 8u; k++) v[k] = uintBitsToFloat(w4[(wb >> 2) + k]);
+        return;
+    case K_F16:
+        for (uint k = 0u; k < 4u; k++) {
+            uvec4 u = w4[(wb >> 2) + k];
+            v[2u * k] = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+            v[2u * k + 1u] = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
+        }
+        return;
+    case K_BF16:
+        for (uint k = 0u; k < 4u; k++) {
+            uvec4 u = w4[(wb >> 2) + k];
+            v[2u * k] = vec4(uintBitsToFloat(u.x << 16), uintBitsToFloat(u.x & 0xffff0000u),
+                             uintBitsToFloat(u.y << 16), uintBitsToFloat(u.y & 0xffff0000u));
+            v[2u * k + 1u] = vec4(uintBitsToFloat(u.z << 16), uintBitsToFloat(u.z & 0xffff0000u),
+                                  uintBitsToFloat(u.w << 16), uintBitsToFloat(u.w & 0xffff0000u));
+        }
+        return;
+    case K_Q8_0: {
+        float d = h16(wb, 0u);
+        for (uint k = 0u; k < 8u; k++) v[k] = sbytes4(u32at(wb, 2u + 4u * k)) * d;
+        return;
+    }
+    case K_Q4_0:
+    case K_IQ4_NL: {
+        float d = h16(wb, 0u);
+        for (uint k = 0u; k < 4u; k++) {
+            uint u = u32at(wb, 2u + 4u * k);
+            vec4 a = nib_lo(u), b = nib_hi(u);
+            if (kind == K_IQ4_NL) {
+                a = vec4(IQ4NL[uint(a.x)], IQ4NL[uint(a.y)], IQ4NL[uint(a.z)], IQ4NL[uint(a.w)]);
+                b = vec4(IQ4NL[uint(b.x)], IQ4NL[uint(b.y)], IQ4NL[uint(b.z)], IQ4NL[uint(b.w)]);
+            } else {
+                a -= 8.0;
+                b -= 8.0;
+            }
+            v[k] = a * d;
+            v[4u + k] = b * d;
+        }
+        return;
+    }
+    case K_Q4_1: {
+        float d = h16(wb, 0u), m = h16(wb, 2u);
+        for (uint k = 0u; k < 4u; k++) {
+            uint u = w[wb + 1u + k];
+            v[k] = nib_lo(u) * d + m;
+            v[4u + k] = nib_hi(u) * d + m;
+        }
+        return;
+    }
+    case K_Q5_0:
+    case K_Q5_1: {
+        bool one = kind == K_Q5_1;
+        uint qh = one ? w[wb + 1u] : u32at(wb, 2u);
+        float d = h16(wb, 0u), m = one ? h16(wb, 2u) : -16.0 * d;
+        for (uint k = 0u; k < 4u; k++) {
+            uint u = one ? w[wb + 2u + k] : u32at(wb, 6u + 4u * k);
+            vec4 hl = vec4((qh >> (4u * k)) & 1u, (qh >> (4u * k + 1u)) & 1u,
+                           (qh >> (4u * k + 2u)) & 1u, (qh >> (4u * k + 3u)) & 1u);
+            vec4 hh = vec4((qh >> (16u + 4u * k)) & 1u, (qh >> (17u + 4u * k)) & 1u,
+                           (qh >> (18u + 4u * k)) & 1u, (qh >> (19u + 4u * k)) & 1u);
+            v[k] = (nib_lo(u) + 16.0 * hl) * d + m;
+            v[4u + k] = (nib_hi(u) + 16.0 * hh) * d + m;
+        }
+        return;
+    }
+    case K_Q2_0: {
+        float d = h16(wb, 0u);
+        for (uint k = 0u; k < 2u; k++) {
+            uint u = u32at(wb, 2u + ib * 8u + 4u * k);
+            for (uint b = 0u; b < 4u; b++) {
+                uint c = byte_of(u, b);
+                v[4u * k + b] = (vec4(c & 3u, (c >> 2) & 3u, (c >> 4) & 3u, c >> 6) - 1.0) * d;
+            }
+        }
+        return;
+    }
+    case K_Q2_K: {
+        uint half_ = ib / 4u, j = ib % 4u;
+        float d = h16(wb, 80u), dmin = h16(wb, 82u);
+        for (uint part = 0u; part < 2u; part++) {
+            uint sc = u8at(wb, half_ * 8u + j * 2u + part);
+            float a = d * float(sc & 15u), m = dmin * float(sc >> 4);
+            for (uint k = 0u; k < 4u; k++) {
+                uint u = w[wb + 4u + half_ * 8u + part * 4u + k];
+                vec4 q = vec4((u >> (2u * j)) & 3u, (u >> (8u + 2u * j)) & 3u,
+                              (u >> (16u + 2u * j)) & 3u, (u >> (24u + 2u * j)) & 3u);
+                v[part * 4u + k] = q * a - m;
+            }
+        }
+        return;
+    }
+    case K_Q3_K: {
+        uint half_ = ib / 4u, j = ib % 4u, m = half_ * 4u + j;
+        float d = h16(wb, 108u);
+        for (uint part = 0u; part < 2u; part++) {
+            uint is = half_ * 8u + j * 2u + part, wi = is / 4u, b = is % 4u;
+            uint low = (u8at(wb, 96u + ((wi & 1u) != 0u ? 4u : 0u) + b) >> (wi >= 2u ? 4u : 0u)) & 15u;
+            uint high = (u8at(wb, 104u + b) >> (2u * wi)) & 3u;
+            float sc = d * float(int(low | (high << 4)) - 32);
+            for (uint k = 0u; k < 4u; k++) {
+                uint u = w[wb + 8u + half_ * 8u + part * 4u + k];
+                uint hm = w[wb + part * 4u + k];
+                vec4 q = vec4((u >> (2u * j)) & 3u, (u >> (8u + 2u * j)) & 3u,
+                              (u >> (16u + 2u * j)) & 3u, (u >> (24u + 2u * j)) & 3u);
+                v[part * 4u + k] = (q - 4.0 * (1.0 - bit4(hm, m))) * sc;
+            }
+        }
+        return;
+    }
+    case K_Q4_K: {
+        uint group = ib / 2u, shift = 4u * (ib % 2u);
+        uvec2 sm = scale_min(wb, ib);
+        float a = h16(wb, 0u) * float(sm.x), m = h16(wb, 2u) * float(sm.y);
+        for (uint k = 0u; k < 8u; k++) v[k] = nib_lo(w[wb + 4u + group * 8u + k] >> shift) * a - m;
+        return;
+    }
+    case K_Q5_K: {
+        uint group = ib / 2u, nib = ib % 2u, hb = 2u * group + nib;
+        uvec2 sm = scale_min(wb, ib);
+        float a = h16(wb, 0u) * float(sm.x), m = h16(wb, 2u) * float(sm.y);
+        for (uint k = 0u; k < 8u; k++) {
+            uint u = w[wb + 12u + group * 8u + k] >> (4u * nib);
+            v[k] = (nib_lo(u) + 16.0 * bit4(w[wb + 4u + k], hb)) * a - m;
+        }
+        return;
+    }
+    case K_Q6_K: {
+        uint half_ = ib / 4u, quarter = ib % 4u;
+        uint sc = u16at(wb, 192u + half_ * 8u + quarter * 2u);
+        float d = h16(wb, 208u);
+        float a = d * float(bitfieldExtract(int(sc), 0, 8)), b = d * float(bitfieldExtract(int(sc), 8, 8));
+        for (uint k = 0u; k < 8u; k++) {
+            uint lo = w[wb + half_ * 16u + (quarter & 1u) * 8u + k] >> (4u * (quarter >> 1));
+            uint hi = w[wb + 32u + half_ * 8u + k] >> (2u * quarter);
+            vec4 q = nib_lo(lo) + 16.0 * vec4(hi & 3u, (hi >> 8) & 3u, (hi >> 16) & 3u, (hi >> 24) & 3u) - 32.0;
+            v[k] = q * (k < 4u ? a : b);
+        }
+        return;
+    }
+    case K_IQ4_XS: {
+        uint sh = u16at(wb, 2u);
+        uint sl = (u8at(wb, 4u + ib / 2u) >> (4u * (ib % 2u))) & 15u;
+        float d = h16(wb, 0u) * float(int(sl | (((sh >> (2u * ib)) & 3u) << 4)) - 32);
+        for (uint q = 0u; q < 4u; q++) {
+            uint u = w[wb + 2u + ib * 4u + q];
+            v[q] = vec4(IQ4NL[u & 15u], IQ4NL[(u >> 8) & 15u], IQ4NL[(u >> 16) & 15u], IQ4NL[(u >> 24) & 15u]) * d;
+            v[4u + q] = vec4(IQ4NL[(u >> 4) & 15u], IQ4NL[(u >> 12) & 15u], IQ4NL[(u >> 20) & 15u], IQ4NL[u >> 28]) * d;
+        }
+        return;
+    }
+    case K_IQ3_XXS: {
+        uint word = u32at(wb, 66u + 4u * ib);
+        float d = h16(wb, 0u) * (0.5 + float(word >> 28)) * 0.5;
+        for (uint l = 0u; l < 4u; l++) {
+            uint code = (word >> (7u * l)) & 127u;
+            uint sg = code | ((bitCount(code) & 1u) << 7);
+            v[2u * l] = bytes4(grid3x[u8at(wb, 2u + ib * 8u + 2u * l)]) * signs4(sg) * d;
+            v[2u * l + 1u] = bytes4(grid3x[u8at(wb, 3u + ib * 8u + 2u * l)]) * signs4(sg >> 4) * d;
+        }
+        return;
+    }
+    case K_IQ3_S: {
+        uint high = u8at(wb, 66u + ib);
+        uint sub = (u8at(wb, 106u + ib / 2u) >> (4u * (ib % 2u))) & 15u;
+        float d = h16(wb, 0u) * float(1u + 2u * sub);
+        for (uint o = 0u; o < 4u; o++) {
+            uint first = 2u + ib * 8u + o * 2u;
+            uint a = grid3s[u8at(wb, first) | ((high << (8u - 2u * o)) & 256u)];
+            uint b = grid3s[u8at(wb, first + 1u) | ((high << (7u - 2u * o)) & 256u)];
+            uint sg = u8at(wb, 74u + ib * 4u + o);
+            v[2u * o] = bytes4(a) * signs4(sg) * d;
+            v[2u * o + 1u] = bytes4(b) * signs4(sg >> 4) * d;
+        }
+        return;
+    }
+    case K_IQ2_S: {
+        uint sc = u8at(wb, 74u + ib), qh = u8at(wb, 66u + ib);
+        float d = h16(wb, 0u) * 0.25;
+        for (uint o = 0u; o < 4u; o++) {
+            uint idx = u8at(wb, 2u + ib * 4u + o) | ((qh << (8u - 2u * o)) & 0x300u);
+            uint sg = u8at(wb, 34u + ib * 4u + o);
+            float f = d * (0.5 + float(o < 2u ? (sc & 15u) : (sc >> 4)));
+            v[2u * o] = bytes4(grid2[2u * idx]) * signs4(sg) * f;
+            v[2u * o + 1u] = bytes4(grid2[2u * idx + 1u]) * signs4(sg >> 4) * f;
+        }
+        return;
+    }
+    }
+    for (uint k = 0u; k < 8u; k++) v[k] = vec4(0.0);
+}

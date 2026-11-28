@@ -1,7 +1,8 @@
-// A causal depthwise convolution's step: channel c's output is the kernel's last tap times the
-// input plus the earlier taps times its history (hist[c*past + tap*dilation], oldest first,
-// past = (kernel-1)*dilation); then the history moves on by the input. flags 1: silu after.
-// Weights w[c*kernel + tap] (f32).
+// A causal depthwise convolution over `tokens` steps: channel c's output is the kernel's last
+// tap times the input plus the earlier taps times its history (hist[c*past + tap*dilation],
+// oldest first, past = (kernel-1)*dilation); then the history moves on by the input.
+// flags 1: silu after. Weights w[c*kernel + tap] (f32). Token t's input at x_off + t*stride,
+// output at y_off + t*stride.
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer X { float x[]; };
@@ -9,16 +10,18 @@ layout(set = 0, binding = 1) buffer Y { float y[]; };
 layout(set = 0, binding = 2) readonly buffer W { float w[]; };
 layout(set = 0, binding = 3) buffer H { float hist[]; };
 layout(push_constant) uniform Constants {
-    uint channels; uint kernel; uint dilation; uint flags; uint x_off; uint y_off;
+    uint channels; uint kernel; uint dilation; uint flags; uint x_off; uint y_off; uint tokens; uint stride;
 } p;
 void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= p.channels) return;
     uint past = (p.kernel - 1u) * p.dilation, hb = c * past;
-    float in_ = x[p.x_off + c];
-    float s = in_ * w[c * p.kernel + p.kernel - 1u];
-    for (uint t = 0u; t + 1u < p.kernel; t++) s += hist[hb + t * p.dilation] * w[c * p.kernel + t];
-    for (uint i = 0u; i + 1u < past; i++) hist[hb + i] = hist[hb + i + 1u];
-    if (past > 0u) hist[hb + past - 1u] = in_;
-    y[p.y_off + c] = (p.flags & 1u) != 0u ? s / (1.0 + exp(-s)) : s;
+    for (uint t = 0u; t < p.tokens; t++) {
+        float in_ = x[p.x_off + t * p.stride + c];
+        float s = in_ * w[c * p.kernel + p.kernel - 1u];
+        for (uint k = 0u; k + 1u < p.kernel; k++) s += hist[hb + k * p.dilation] * w[c * p.kernel + k];
+        for (uint i = 0u; i + 1u < past; i++) hist[hb + i] = hist[hb + i + 1u];
+        if (past > 0u) hist[hb + past - 1u] = in_;
+        y[p.y_off + t * p.stride + c] = (p.flags & 1u) != 0u ? s / (1.0 + exp(-s)) : s;
+    }
 }

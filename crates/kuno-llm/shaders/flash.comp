@@ -1,0 +1,62 @@
+// Causal attention with grouped queries (any number of tokens), one workgroup per (token t,
+// head h), an online softmax over the cached positions in chunks of 256: token t (at position
+// base + t) attends positions 0..base+t. q rows q_stride apart ([heads][dim] each), caches
+// [pos][kv_heads][dim]; out rows o_stride apart, times sigmoid(gate[g_off + t*g_tstride +
+// h*gstride + d]) when gstride > 0. dim is at most 256.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float kc[]; };
+layout(set = 0, binding = 2) readonly buffer V { float vc[]; };
+layout(set = 0, binding = 3) buffer O { float o[]; };
+layout(set = 0, binding = 4) readonly buffer G { float gate[]; };
+layout(push_constant) uniform Constants {
+    uint heads; uint kv_heads; uint dim; uint base; float scale; uint q_stride; uint o_stride;
+    uint gstride; uint g_off; uint g_tstride;
+} p;
+shared float qs[256];
+shared float pr[256];
+shared float red[256];
+void main() {
+    uint t = gl_WorkGroupID.y, h = gl_WorkGroupID.x, j = gl_LocalInvocationIndex;
+    uint kh = h / (p.heads / p.kv_heads);
+    uint n = p.base + t + 1u;
+    if (j < p.dim) qs[j] = q[t * p.q_stride + h * p.dim + j];
+    barrier();
+    float m = -1e30, l = 0.0, acc = 0.0;
+    for (uint c0 = 0u; c0 < n; c0 += 256u) {
+        uint pos = c0 + j;
+        float s = -1e30;
+        if (pos < n) {
+            uint kb = (pos * p.kv_heads + kh) * p.dim;
+            s = 0.0;
+            for (uint d = 0u; d < p.dim; d += 4u)
+                s += dot(vec4(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]),
+                         vec4(kc[kb + d], kc[kb + d + 1u], kc[kb + d + 2u], kc[kb + d + 3u]));
+            s *= p.scale;
+        }
+        red[j] = s;
+        barrier();
+        for (uint r = 128u; r > 0u; r >>= 1) { if (j < r) red[j] = max(red[j], red[j + r]); barrier(); }
+        float mc = max(m, red[0]);
+        barrier();
+        float e = pos < n ? exp(s - mc) : 0.0;
+        pr[j] = e;
+        red[j] = e;
+        barrier();
+        for (uint r = 128u; r > 0u; r >>= 1) { if (j < r) red[j] += red[j + r]; barrier(); }
+        float corr = exp(m - mc);
+        l = l * corr + red[0];
+        acc *= corr;
+        uint cn = min(256u, n - c0);
+        if (j < p.dim)
+            for (uint i = 0u; i < cn; i++) acc += pr[i] * vc[((c0 + i) * p.kv_heads + kh) * p.dim + j];
+        m = mc;
+        barrier();
+    }
+    if (j < p.dim) {
+        float v = acc / l;
+        if (p.gstride > 0u) v /= 1.0 + exp(-gate[p.g_off + t * p.g_tstride + h * p.gstride + j]);
+        o[t * p.o_stride + h * p.dim + j] = v;
+    }
+}
