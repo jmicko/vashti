@@ -10,7 +10,7 @@ layout(push_constant) uniform Constants {
 } p;
 void main() {
     uint half_ = p.rot / 2u;
-    uint id = gl_GlobalInvocationID.x;
+    uint id = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     if (id >= p.tokens * p.heads * half_) return;
     uint t = id / (p.heads * half_), r = id % (p.heads * half_);
     uint h = r / half_, i = r % half_, pos = p.pos + t;

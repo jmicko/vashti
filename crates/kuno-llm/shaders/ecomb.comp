@@ -1,0 +1,22 @@
+// A batch's routed expert sums (after qmec): eg[t][i] = sum over the choices k of token t of
+// weight_k * part[position(t*used + k)][i] (positions at lists[2*experts + lp + a]; weights
+// in the route rows, r_stride words apart, after the ids).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer P { float part[]; };
+layout(set = 0, binding = 1) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 2) readonly buffer R { uint route[]; };
+layout(set = 0, binding = 3) readonly buffer L { uint lists[]; };
+layout(push_constant) uniform Constants { uint n; uint used; uint tokens; uint r_stride; uint experts; uint lp; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+    if (i >= p.n * p.tokens) return;
+    uint t = i / p.n, j = i % p.n;
+    float s = 0.0;
+    for (uint k = 0u; k < p.used; k++) {
+        uint a = t * p.used + k;
+        uint pos = lists[2u * p.experts + p.lp + a];
+        s += uintBitsToFloat(route[t * p.r_stride + p.used + k]) * part[pos * p.n + j];
+    }
+    y[i] = s;
+}

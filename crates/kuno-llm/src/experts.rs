@@ -1,6 +1,6 @@
 //! Where a MoE block's routed experts live: a bank of slots on the device (`qmoe.comp`, any
 //! GGUF formats) and the rest in host memory for the CPU.
-use kuno_image::engine::gpu::{Buffer, Gpu, bytes_of};
+use kuno_image::engine::gpu::{Buffer, Gpu, Mapped, bytes_of};
 use kuno_text::TensorType;
 
 use crate::quant::{self, upload};
@@ -17,12 +17,37 @@ pub fn available_memory() -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// One expert's weights in host memory (GGUF layout): gate and up [ff][d], down [d][ff].
-pub struct HostExpert {
-    pub gate: Matrix,
-    pub up: Matrix,
-    pub down: Matrix,
+/// Rows of a GGUF weight in place (host memory).
+pub struct Rows<'a> {
+    pub dtype: TensorType,
+    pub rows: usize,
+    pub cols: usize,
+    pub row_bytes: usize,
+    pub bytes: &'a [u8],
 }
+
+impl Rows<'_> {
+    /// `out[r] = row r . x` in f64 (a reference).
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        let mut row = vec![0f32; self.cols];
+        (0..self.rows)
+            .map(|r| {
+                self.dtype.decode(&self.bytes[r * self.row_bytes..][..self.row_bytes], &mut row).expect("decode");
+                row.iter().zip(x).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() as f32
+            })
+            .collect()
+    }
+}
+
+/// One expert's weights in host memory (GGUF layout): gate and up [ff][d], down [d][ff].
+pub struct HostExpert<'a> {
+    pub gate: Rows<'a>,
+    pub up: Rows<'a>,
+    pub down: Rows<'a>,
+}
+
+/// Expert records per host-visible arena chunk (about 1 GiB each).
+const CHUNK_BYTES: usize = 1 << 30;
 
 /// The tensor names of a block's stacked experts.
 pub struct Names {
@@ -44,9 +69,18 @@ pub struct Bank {
     /// Slot per expert (u32::MAX: on the host), on the device and here.
     pub slots: Buffer,
     pub slot: Vec<u32>,
-    pub host: Vec<Option<HostExpert>>,
-    /// Per slot the expert in it.
+    /// Every expert's record (the device's layout) in host-visible memory: the CPU computes
+    /// from it in place, trades copy from it, prompts read it across the bus. `per_chunk`
+    /// records per chunk; none for banks wholly on the device.
+    pub arena: Vec<Mapped>,
+    pub per_chunk: usize,
+    pub gate_row_bytes: usize,
+    pub down_row_bytes: usize,
+    /// Per slot the expert in it, here and on the device (for qmec); every expert id in
+    /// order (the arena chunks' order lists).
     pub resident: Vec<usize>,
+    pub resident_buf: Buffer,
+    pub ids: Buffer,
     /// Recent use per expert (a count decaying by half every HALF_LIFE tokens; in memory
     /// only: nothing about requests is kept).
     pub uses: Vec<f32>,
@@ -55,19 +89,13 @@ pub struct Bank {
 /// Tokens for a use's weight to halve.
 pub const HALF_LIFE: f32 = 64.0;
 
-/// One expert's device record: gate, up and down bytes, each part on 16 bytes.
-fn record(gate: &Matrix, up: &Matrix, down: &Matrix, bytes: usize) -> Vec<u8> {
-    let mut out = vec![0u8; bytes];
-    record_into(gate, up, down, &mut out);
-    out
-}
-
-/// `record` into `out` (its exact size; padding left as it is).
-fn record_into(gate: &Matrix, up: &Matrix, down: &Matrix, out: &mut [u8]) {
-    let g = gate.bytes.len().next_multiple_of(16);
-    out[..gate.bytes.len()].copy_from_slice(&gate.bytes);
-    out[g..g + up.bytes.len()].copy_from_slice(&up.bytes);
-    out[2 * g..2 * g + down.bytes.len()].copy_from_slice(&down.bytes);
+/// One expert's device record into `out` (its exact size): gate, up and down bytes, each
+/// part on 16 bytes (padding left as it is).
+fn record_into(gate: &[u8], up: &[u8], down: &[u8], out: &mut [u8]) {
+    let g = gate.len().next_multiple_of(16);
+    out[..gate.len()].copy_from_slice(gate);
+    out[g..g + up.len()].copy_from_slice(up);
+    out[2 * g..2 * g + down.len()].copy_from_slice(down);
 }
 
 /// A ranking of (block, expert) pairs by routing frequency (Strata's `STRP` profile).
@@ -117,45 +145,52 @@ impl Bank {
             return Err("model_file_invalid");
         }
         let capacity = resident.len().min(experts);
-        let one = |m: &Matrix, e: usize, rows: usize| Matrix {
-            dtype: m.dtype,
-            rows,
-            cols: m.cols,
-            row_bytes: m.row_bytes,
-            bytes: m.bytes[e * rows * m.row_bytes..][..rows * m.row_bytes].to_vec(),
-        };
         let gate_bytes = ff * gate.row_bytes;
+        let down_bytes = d * down.row_bytes;
         // Every expert stays in host memory (the device's are copies): trades then only copy
         // up, never back.
-        let host_need = (experts * (2 * gate_bytes + d * down.row_bytes)) as u64;
+        let host_need = (experts * (2 * gate_bytes + down_bytes)) as u64;
         if available_memory().is_some_and(|a| a < host_need + HOST_FLOOR) {
             return Err("host_memory_low");
         }
         // A record: gate rows, up rows, down rows (raw), each part starting on 16 bytes.
-        let gseg = (ff * gate.row_bytes).next_multiple_of(16);
-        let dseg = (d * down.row_bytes).next_multiple_of(16);
+        let gseg = gate_bytes.next_multiple_of(16);
+        let dseg = down_bytes.next_multiple_of(16);
         let up_off = gseg / 4;
         let down_off = 2 * gseg / 4;
         let rec_words = (2 * gseg + dseg) / 4;
+        let rec = rec_words * 4;
+        let rec_of = |e: usize, out: &mut [u8]| {
+            record_into(
+                &gate.bytes[e * gate_bytes..][..gate_bytes],
+                &up.bytes[e * gate_bytes..][..gate_bytes],
+                &down.bytes[e * down_bytes..][..down_bytes],
+                out,
+            )
+        };
+        let per_chunk = (CHUNK_BYTES / rec).max(1);
+        let mut arena = Vec::new();
+        for c in 0..experts.div_ceil(per_chunk) {
+            let n = per_chunk.min(experts - c * per_chunk);
+            let m = gpu.mapped((n * rec) as u64)?;
+            // SAFETY: just made; no pass uses it yet.
+            let bytes = unsafe { m.bytes_mut() };
+            for i in 0..n {
+                rec_of(c * per_chunk + i, &mut bytes[i * rec..][..rec]);
+            }
+            arena.push(m);
+        }
         let mut slot = vec![u32::MAX; experts];
-        let mut host = Vec::with_capacity(experts);
         let w = if capacity > 0 {
-            let mut bytes = Vec::with_capacity(capacity * rec_words * 4);
+            let mut bytes = vec![0u8; capacity * rec];
             for (i, &e) in resident.iter().take(capacity).enumerate() {
-                bytes.extend_from_slice(&record(&one(&gate, e, ff), &one(&up, e, ff), &one(&down, e, d), rec_words * 4));
+                rec_of(e, &mut bytes[i * rec..][..rec]);
                 slot[e] = i as u32;
             }
             Some(upload(gpu, &bytes)?)
         } else {
             None
         };
-        for e in 0..experts {
-            host.push(Some(HostExpert {
-                gate: one(&gate, e, ff),
-                up: one(&up, e, ff),
-                down: one(&down, e, d),
-            }));
-        }
         Ok(Self {
             gkind: gate.dtype,
             dkind: down.dtype,
@@ -167,11 +202,46 @@ impl Bank {
             capacity,
             w,
             slots: upload(gpu, bytes_of(&slot))?,
+            resident_buf: upload(gpu, bytes_of(&resident[..capacity].iter().map(|&e| e as u32).collect::<Vec<u32>>()))?,
+            ids: upload(gpu, bytes_of(&(0..experts as u32).collect::<Vec<u32>>()))?,
             resident: resident[..capacity].to_vec(),
             uses: vec![0.0; experts],
             slot,
-            host,
+            arena,
+            per_chunk,
+            gate_row_bytes: gate.row_bytes,
+            down_row_bytes: down.row_bytes,
         })
+    }
+
+    /// Expert `e`'s weights in host memory (None for banks wholly on the device).
+    pub fn host_expert(&self, e: usize) -> Option<HostExpert<'_>> {
+        let (chunk, at) = self.host_at(e)?;
+        // SAFETY: the arena is only written at load; the device only reads it.
+        let bytes = unsafe { self.arena[chunk].bytes() };
+        let r = &bytes[at * 4..][..self.rec_words * 4];
+        let rows = |dtype, rows: usize, cols, row_bytes: usize, at: usize| Rows { dtype, rows, cols, row_bytes, bytes: &r[at..at + rows * row_bytes] };
+        Some(HostExpert {
+            gate: rows(self.gkind, self.ff, self.d, self.gate_row_bytes, 0),
+            up: rows(self.gkind, self.ff, self.d, self.gate_row_bytes, self.up_off * 4),
+            down: rows(self.dkind, self.d, self.ff, self.down_row_bytes, self.down_off * 4),
+        })
+    }
+
+    /// Expert `e`'s record in the arena: (chunk, word offset).
+    pub fn host_at(&self, e: usize) -> Option<(usize, usize)> {
+        if self.arena.is_empty() {
+            return None;
+        }
+        Some((e / self.per_chunk, (e % self.per_chunk) * self.rec_words))
+    }
+
+    /// A batch's counts (how often its `tokens` chose each expert): uses decay by the batch.
+    pub fn note_counts(&mut self, counts: &[u32], tokens: usize) {
+        let decay = 0.5f32.powf(tokens as f32 / HALF_LIFE);
+        for (u, &c) in self.uses.iter_mut().zip(counts) {
+            *u = *u * decay + c as f32 / tokens as f32 * HALF_LIFE.min(tokens as f32);
+        }
     }
 
     /// One token's choice: every expert's use decays, the chosen ones' grows.
@@ -184,11 +254,11 @@ impl Bank {
     }
 
     /// Plans a trade: the most used host expert replaces the least used resident one, when it
-    /// is used clearly more. Its record (padded) goes to `stage`; the bookkeeping changes now
-    /// and the device's copy must run before the bank is next used. Returns (slot, expert in,
-    /// expert out).
-    pub fn plan_trade(&mut self, stage: &mut [u8]) -> Option<(usize, usize, usize)> {
+    /// is used clearly more. The bookkeeping changes now; the device's copy (from the arena)
+    /// must run before the bank is next used. Returns (slot, expert in, expert out).
+    pub fn plan_trade(&mut self) -> Option<(usize, usize, usize)> {
         self.w.as_ref()?;
+        self.host_at(0)?;
         let hot = (0..self.uses.len())
             .filter(|e| self.slot[*e] == u32::MAX)
             .max_by(|a, b| self.uses[*a].total_cmp(&self.uses[*b]))?;
@@ -201,8 +271,6 @@ impl Bank {
         if self.uses[hot] < 1.25 * self.uses[cold] + 0.5 {
             return None;
         }
-        let h = self.host[hot].as_ref()?;
-        record_into(&h.gate, &h.up, &h.down, &mut stage[..self.rec_words * 4]);
         self.slot[hot] = s as u32;
         self.slot[cold] = u32::MAX;
         self.resident[s] = hot;
@@ -234,9 +302,9 @@ impl Bank {
         use crate::cpu::{Q8, dot, input_block};
         use rayon::prelude::*;
         const CHUNK: usize = 32;
-        let hosts: Vec<(&HostExpert, f32)> = chosen
+        let hosts: Vec<(HostExpert, f32)> = chosen
             .iter()
-            .filter_map(|&(e, w)| self.host[e].as_ref().map(|h| (h, w)))
+            .filter_map(|&(e, w)| self.host_expert(e).map(|h| (h, w)))
             .collect();
         let (ff, d) = (self.ff, self.d);
         let qx = Q8::new(x, input_block(self.gkind));
@@ -286,11 +354,11 @@ impl Bank {
         let mut order: Vec<&(usize, usize, f32)> = picks.iter().collect();
         order.sort_by_key(|p| (p.1, p.0));
         // Per expert: (its weights, first entry, entries).
-        let mut groups: Vec<(&HostExpert, usize, usize)> = Vec::new();
+        let mut groups: Vec<(HostExpert, usize, usize)> = Vec::new();
         for (i, p) in order.iter().enumerate() {
             match groups.last_mut() {
                 Some(g) if order[g.1].1 == p.1 => g.2 += 1,
-                _ => groups.push((self.host[p.1].as_ref().expect("host expert"), i, 1)),
+                _ => groups.push((self.host_expert(p.1).expect("host expert"), i, 1)),
             }
         }
         let clock = std::time::Instant::now();
@@ -303,7 +371,8 @@ impl Bank {
             .collect();
         let gu_ptr = gu.as_mut_ptr() as usize;
         tasks.par_iter().for_each_init(|| (Vec::new(), RowQ8::new(d)), |(scratch, rq), &(g, c)| {
-            let (ex, first, count) = groups[g];
+            let (ex, first, count) = &groups[g];
+            let (first, count) = (*first, *count);
             for rr in c * CHUNK..((c + 1) * CHUNK).min(2 * ff) {
                 let (m, row) = if rr < ff { (&ex.gate, rr) } else { (&ex.up, rr - ff) };
                 let bytes = &m.bytes[row * m.row_bytes..][..m.row_bytes];
@@ -344,7 +413,8 @@ impl Bank {
             .flat_map(|g| (0..d.div_ceil(CHUNK)).map(move |c| (g, c)))
             .collect();
         tasks.par_iter().for_each_init(|| (Vec::new(), RowQ8::new(ff)), |(scratch, rq), &(g, c)| {
-            let (ex, first, count) = groups[g];
+            let (ex, first, count) = &groups[g];
+            let (first, count) = (*first, *count);
             let m = &ex.down;
             for r in c * CHUNK..((c + 1) * CHUNK).min(d) {
                 let bytes = &m.bytes[r * m.row_bytes..][..m.row_bytes];
@@ -417,8 +487,13 @@ impl Bank {
             capacity: experts,
             w: Some(upload(gpu, &bytes)?),
             slots: upload(gpu, bytes_of(&slot))?,
+            resident_buf: upload(gpu, bytes_of(&slot))?,
+            ids: upload(gpu, bytes_of(&slot))?,
             slot,
-            host: (0..experts).map(|_| None).collect(),
+            arena: Vec::new(),
+            per_chunk: 0,
+            gate_row_bytes: gu.row_bytes,
+            down_row_bytes: dn.row_bytes,
             resident: (0..experts).collect(),
             uses: vec![0.0; experts],
         })

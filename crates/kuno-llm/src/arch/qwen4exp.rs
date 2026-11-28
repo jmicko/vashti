@@ -16,6 +16,8 @@ const D: usize = 2560;
 const LR: usize = 320;
 const EXPERTS: usize = 512;
 const TOP_K: usize = 10;
+/// Experts each token chooses.
+pub const USED: usize = TOP_K;
 const FF: usize = 640;
 const EPS: f32 = 1e-6;
 // GDN
@@ -46,8 +48,10 @@ const PROFILE: &[u8] = include_bytes!("../../data/qwen4exp-expert-profile.bin");
 const MAX_TRADES: usize = 24;
 /// Logits the host receives (the most probable; the sampler's top_k is at most this).
 pub const TOP_CANDIDATES: usize = 64;
-/// Tokens a pass takes at most.
-pub const MAX_BATCH: usize = 512;
+/// Tokens a pass takes at most (with every expert on the device; CPU_BATCH when the host
+/// runs its own).
+pub const MAX_BATCH: usize = 2048;
+pub const CPU_BATCH: usize = 512;
 /// Logits rows a pass produces at most (a verification's).
 pub const MAX_LOGITS: usize = 16;
 /// Floats per token of the hyper-connections' low-rank values (and the injection's).
@@ -55,9 +59,11 @@ const LOW: usize = LR + HC;
 /// Words per token of the router's output (ids, weights).
 const RS: usize = 2 * TOP_K;
 /// Words of the batch expert lists: groups (3 words each), entries, weights.
-const GROUPS: usize = MAX_BATCH * TOP_K;
+const GROUPS: usize = CPU_BATCH * TOP_K;
 const ENT_OFF: usize = 1 + 3 * GROUPS;
 const WEIGHT_OFF: usize = ENT_OFF + GROUPS;
+/// Positions of a batch's grouped choices at most (group.comp pads each expert's run to 8).
+const LP: usize = MAX_BATCH * TOP_K + 8 * EXPERTS;
 
 struct Hc {
     norm: Buffer,
@@ -123,11 +129,10 @@ struct Ple {
 struct Scratch {
     res: Buffer,
     norm: Buffer,
+    up: Buffer,
     low: Buffer,
     low2: Buffer,
-    up: Buffer,
     x: Buffer,
-    inj: Buffer,
     a: Buffer,
     b: Buffer,
     c: Buffer,
@@ -140,7 +145,6 @@ struct Scratch {
     sa: Buffer,
     shared: Buffer,
     scal: Buffer,
-    ffn: Buffer,
     gu: Buffer,
     act: Buffer,
     eg: Buffer,
@@ -152,6 +156,10 @@ struct Scratch {
     part: Buffer,
     iq: Buffer,
     graw: Buffer,
+    lists: Buffer,
+    gpos: Buffer,
+    ppos: Buffer,
+    zero: Buffer,
     sel: Buffer,
     cnt: Buffer,
 }
@@ -203,10 +211,11 @@ pub struct Qwen4Exp<'g> {
     /// Trades waiting for their device copy (block, slot, expert, staged at byte), and the
     /// staging they come from.
     pending: Vec<(usize, usize, usize, usize, usize)>,
-    stage: Mapped,
     pub capacity: usize,
     /// Run single tokens through the batch path (checks).
     pub force_batch: bool,
+    /// Per block how often the last device-only batch chose each expert (host-visible).
+    usage: Vec<Mapped>,
     /// When set (profiling only), the streams after each pass of the last forward.
     pub trace: Option<Vec<Vec<f32>>>,
     /// Per block the recurrent state and convolution history after each of a verification's
@@ -358,11 +367,10 @@ impl<'g> Qwen4Exp<'g> {
         let s = Scratch {
             res: zeros(&gpu, t * HC * D)?,
             norm: zeros(&gpu, t * HC * D)?,
+            up: zeros(&gpu, t * HC * D)?,
             low: zeros(&gpu, t * (LR + HC))?,
             low2: zeros(&gpu, t * (LR + HC))?,
-            up: zeros(&gpu, t * HC * D)?,
             x: zeros(&gpu, t * D)?,
-            inj: zeros(&gpu, t * 2 * HC)?,
             a: zeros(&gpu, t * QH * 2 * HD)?,
             b: zeros(&gpu, t * (2 * GK * GD + GV * GD))?,
             c: zeros(&gpu, t * GV * GD)?,
@@ -375,18 +383,21 @@ impl<'g> Qwen4Exp<'g> {
             sa: zeros(&gpu, t * FF)?,
             shared: zeros(&gpu, t * D)?,
             scal: zeros(&gpu, t.max(4))?,
-            ffn: zeros(&gpu, t * D)?,
-            gu: zeros(&gpu, t * TOP_K * 2 * FF)?,
-            act: zeros(&gpu, t * TOP_K * FF)?,
+            gu: zeros(&gpu, CPU_BATCH * TOP_K * 2 * FF)?,
+            act: zeros(&gpu, CPU_BATCH * TOP_K * FF)?,
             eg: zeros(&gpu, t * D)?,
             pk: zeros(&gpu, t * HC * D)?,
             logits: zeros(&gpu, MAX_LOGITS * vocab)?,
             top_a: zeros(&gpu, 2 * (vocab / 1024 + 1) * TOP_CANDIDATES)?,
             top_b: zeros(&gpu, 2 * (vocab / 1024 + 1) * TOP_CANDIDATES)?,
             pv: zeros(&gpu, t * D)?,
-            part: zeros(&gpu, t * TOP_K * D)?,
+            part: zeros(&gpu, CPU_BATCH * TOP_K * D)?,
             iq: zeros(&gpu, t * IH * ID)?,
             graw: zeros(&gpu, t * GV * GD)?,
+            lists: zeros(&gpu, 2 * EXPERTS + LP + t * TOP_K)?,
+            gpos: zeros(&gpu, LP * 2 * FF)?,
+            ppos: zeros(&gpu, LP * D)?,
+            zero: zeros(&gpu, t * D)?,
             sel: zeros(&gpu, t * SEL)?,
             cnt: zeros(&gpu, t)?,
         };
@@ -400,6 +411,7 @@ impl<'g> Qwen4Exp<'g> {
             ent: gpu.mapped(((WEIGHT_OFF + GROUPS) * 4) as u64)?,
         };
         let timeline = gpu.timeline()?;
+        let usage = (0..blocks).map(|_| gpu.mapped((EXPERTS * 4) as u64)).collect::<Result<Vec<_>>>()?;
         let ple_snap = zeros(&gpu, HC * D * (CONV - 1) * PLE_DILATION * (MAX_VERIFY - 1))?;
         let snaps = layers
             .iter()
@@ -451,7 +463,6 @@ impl<'g> Qwen4Exp<'g> {
             resident[l].push(e);
         }
         let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
-        let stage = gpu.mapped((MAX_TRADES * records.iter().max().copied().unwrap_or(0)) as u64)?;
         let banks = names
             .iter()
             .zip(&resident)
@@ -482,9 +493,9 @@ impl<'g> Qwen4Exp<'g> {
             trades: std::env::var("KUNO_LLM_TRADES").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_TRADES),
             turn: 0,
             pending: Vec::new(),
-            stage,
             capacity,
             force_batch: std::env::var("KUNO_LLM_FORCE_BATCH").is_ok(),
+            usage,
             trace: None,
             snaps,
             ple_snap,
@@ -597,24 +608,28 @@ impl<'g> Qwen4Exp<'g> {
         for (bank, c) in self.banks.iter_mut().zip(&chosen) {
             bank.note(c);
         }
-        // Stage up to `trades` (the copies run at the start of the next forward).
+        self.plan_trades()
+    }
+
+    fn adapt_trades(&mut self) -> Result<()> {
+        let t = std::time::Instant::now();
+        let r = self.plan_trades();
+        self.split[2] += t.elapsed().as_secs_f64();
+        r
+    }
+
+    fn plan_trades(&mut self) -> Result<()> {
+        // Plan up to `trades` (the copies, from the arenas, run at the start of the next
+        // forward).
         let blocks = self.banks.len();
         let n = self.trades.min(MAX_TRADES);
-        let mut at = 0;
-        // SAFETY: no pass is running (the forward waited for all of them).
-        let stage = unsafe { self.stage.bytes_mut() };
         for i in 0..blocks {
             if self.pending.len() >= n {
                 break;
             }
             let l = (self.turn + i) % blocks;
-            let rec = self.banks[l].record_bytes();
-            if at + rec > stage.len() {
-                break;
-            }
-            if let Some((slot, e, out)) = self.banks[l].plan_trade(&mut stage[at..at + rec]) {
-                self.pending.push((l, slot, e, out, at));
-                at += rec;
+            if let Some((slot, e, out)) = self.banks[l].plan_trade() {
+                self.pending.push((l, slot, e, out, 0));
             }
         }
         self.turn = (self.turn + 1) % blocks;
@@ -624,15 +639,18 @@ impl<'g> Qwen4Exp<'g> {
     /// The staged trades' device copies and slot-table updates (recorded first in a forward).
     fn record_trades<'a>(&'a self, p: &mut Pass<'a>) {
         p.label("trades");
-        for &(l, slot, e, out, at) in &self.pending {
+        for &(l, slot, e, out, _) in &self.pending {
             let bank = &self.banks[l];
             let Some(w) = &bank.w else { continue };
+            let Some((chunk, at)) = bank.host_at(e) else { continue };
             let words = bank.record_bytes() / 4;
-            p.copyw(words, self.stage.buffer(), at / 4, w, slot * words);
+            p.copyw(words, bank.arena[chunk].buffer(), at, w, slot * words);
             p.indep();
             p.word(&bank.slots, e, slot as u32);
             p.indep();
             p.word(&bank.slots, out, u32::MAX);
+            p.indep();
+            p.word(&bank.resident_buf, slot, e as u32);
             p.indep();
         }
     }
@@ -647,6 +665,17 @@ impl<'g> Qwen4Exp<'g> {
         if t == 1 {
             p.mv_ex(&hc.down, &s.norm, 0, &s.low, 0, LR, 1.0 / HC as f32, false);
             p.hcup(&hc.up, &s.low, LOW, &s.norm, &s.x, D, HC, 1);
+        } else if t > MAX_VERIFY {
+            // Long batches: the down rows and the injection's apart (cooperative matrices
+            // take multiples of 16 rows), the up-projection then the mix.
+            p.mvt_rows(&hc.down, 0, LR, &s.norm, 0, HC * D, &s.low, 0, LOW, t);
+            if lw > LR {
+                p.indep();
+                p.mvt_rows(&hc.down, LR, lw - LR, &s.norm, 0, HC * D, &s.low, LR, LOW, t);
+            }
+            p.ew(0, LOW * t, &s.low, 0, &s.low, 0, &s.low2, 0, 1.0 / HC as f32);
+            p.mvt(&hc.up, &s.low2, 0, LOW, &s.up, 0, HC * D, t);
+            p.hcmix(&s.norm, &s.up, &s.x, D, HC, t);
         } else {
             p.mvt(&hc.down, &s.norm, 0, HC * D, &s.low, 0, LOW, t);
             p.ew(0, LOW * t, &s.low, 0, &s.low, 0, &s.low2, 0, 1.0 / HC as f32);
@@ -669,7 +698,8 @@ impl<'g> Qwen4Exp<'g> {
             p.copy(HC * D * t, 1, self.h.emb.buffer(), 0, 0, &s.res, 0, 0);
         } else {
             // The previous block's FFN: host + device experts, the gated shared expert.
-            p.ffncomb(&s.res, self.h.eh.buffer(), &s.eg, &s.shared, &s.scal, &s.low, LR, LOW, D, HC, t);
+            let eh = if self.gpu_experts(t) { &s.zero } else { self.h.eh.buffer() };
+            p.ffncomb(&s.res, eh, &s.eg, &s.shared, &s.scal, &s.low, LR, LOW, D, HC, t);
         }
         if l == blocks {
             self.hc_read(&mut p, &self.out_hc, t);
@@ -792,7 +822,29 @@ impl<'g> Qwen4Exp<'g> {
             p.ew(1, FF * t, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
             p.mvt(&layer.sh_down, &s.sa, 0, FF, &s.shared, 0, D, t);
         }
-        if t <= MAX_VERIFY && !self.force_batch {
+        if self.gpu_experts(t) {
+            // A long batch: every expert on the device, the host's read across the bus.
+            p.label("experts");
+            let b = &self.banks[l];
+            p.group(self.h.route.buffer(), &s.lists, self.usage[l].buffer(), t, TOP_K, EXPERTS, RS, LP);
+            for mode in 0..2u32 {
+                let (x, xs, y) = if mode == 0 { (&s.x, D, &s.gpos) } else { (&s.gpos, 0, &s.ppos) };
+                p.label("experts dev");
+                if let Some(w) = &b.w {
+                    p.qmec(b, mode, w, &b.resident_buf, 0, b.capacity, false, x, xs, y, &s.lists, t, EXPERTS);
+                    p.indep();
+                }
+                p.label("experts host");
+                for (c, chunk) in b.arena.iter().enumerate() {
+                    let n = b.per_chunk.min(EXPERTS - c * b.per_chunk);
+                    p.qmec(b, mode, chunk.buffer(), &b.ids, c * b.per_chunk, n, true, x, xs, y, &s.lists, t, EXPERTS);
+                    if c + 1 < b.arena.len() {
+                        p.indep();
+                    }
+                }
+            }
+            p.ecomb(&s.ppos, &s.eg, self.h.route.buffer(), &s.lists, D, TOP_K, t, RS, EXPERTS, LP);
+        } else if t <= MAX_VERIFY && !self.force_batch {
             // The device's experts read the router's choice themselves (a barrier first).
             p.label("experts");
             p.moe_tokens(&self.banks[l], &s.x, 0, D, self.h.route.buffer(), 0, RS, &s.gu, &s.act, &s.eg, 0, D, TOP_K, t, if std::env::var("KUNO_LLM_MOE_SERIAL").is_ok() { None } else { Some(&s.part) });
@@ -893,6 +945,11 @@ impl<'g> Qwen4Exp<'g> {
         Ok(out)
     }
 
+    /// Whether a batch of `t` runs every expert on the device (cooperative matrices).
+    fn gpu_experts(&self, t: usize) -> bool {
+        t > MAX_VERIFY && self.o.qmec.is_some() && !self.force_batch && std::env::var("KUNO_LLM_CPU_PREFILL").is_err()
+    }
+
     fn next_seq(&mut self) -> u32 {
         self.seq = self.seq.wrapping_add(1).max(1);
         self.seq
@@ -918,7 +975,7 @@ impl<'g> Qwen4Exp<'g> {
         }
         self.history.extend_from_slice(tokens);
         let t = tokens.len();
-        if t == 0 || t > MAX_BATCH || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= self.vocab) {
+        if t == 0 || t > if self.gpu_experts(t) { MAX_BATCH } else { CPU_BATCH } || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= self.vocab) {
             return Err("native_context_exceeded");
         }
         // The embeddings, four times each, and the PLE rows (the history advances).
@@ -957,6 +1014,9 @@ impl<'g> Qwen4Exp<'g> {
             p.run(&self.gpu)?;
             drop(p);
             self.pending.clear();
+        }
+        if self.gpu_experts(t) {
+            return self.forward_device(pos, t, &seqs, &logits_rows, snap, t0);
         }
         if Pass::profiling() {
             for l in 0..=blocks {
@@ -1012,6 +1072,9 @@ impl<'g> Qwen4Exp<'g> {
         // host's experts of block l - 1) and its device experts for 2l + 1 (the lists).
         let single = t <= MAX_VERIFY && !self.force_batch;
         let per = if single { 1 } else { 2 };
+        if self.gpu_experts(t) {
+            return self.forward_device(pos, t, &seqs, &logits_rows, snap, t0);
+        }
         let base = self.released;
         let t1 = std::time::Instant::now();
         let mut passes: Vec<(Pass, u64)> = Vec::with_capacity(per * blocks + 2);
@@ -1170,6 +1233,59 @@ impl<'g> Qwen4Exp<'g> {
         result?;
         self.pos += t;
         self.adapt(chosen)
+    }
+
+    /// A batch entirely on the device: every pass queued at once, no host step between.
+    fn forward_device(&mut self, pos: usize, t: usize, seqs: &[u32], logits_rows: &[usize], snap: bool, t0: std::time::Instant) -> Result<()> {
+        let blocks = self.layers.len();
+        let mut passes = Vec::with_capacity(blocks + 2);
+        if !self.pending.is_empty() {
+            let mut p = Pass::new(&self.o);
+            self.record_trades(&mut p);
+            passes.push(p);
+        }
+        for l in 0..=blocks {
+            passes.push(self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), logits_rows, snap)?);
+        }
+        let c = std::time::Instant::now();
+        let mut pending = Vec::with_capacity(passes.len());
+        let mut result = Ok(());
+        for p in &passes {
+            if Pass::profiling() {
+                if let Err(e) = p.run(&self.gpu) {
+                    result = Err(e);
+                    break;
+                }
+                continue;
+            }
+            // SAFETY: the buffers are the engine's; every pass is waited for below.
+            match unsafe { p.submit(&self.gpu, &[]) } {
+                Ok(x) => pending.push(x),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        for x in pending {
+            if let Err(e) = x.wait() {
+                result = Err(e);
+            }
+        }
+        drop(passes);
+        self.pending.clear();
+        self.split[0] += c.elapsed().as_secs_f64();
+        self.prep[0] += (c - t0).as_secs_f64();
+        result?;
+        self.pos += t;
+        // Placement learns from the batch's counts.
+        for (bank, u) in self.banks.iter_mut().zip(&self.usage) {
+            let mut counts = vec![0f32; EXPERTS];
+            self.gpu.read_mapped(u, 0, &mut counts)?;
+            let counts: Vec<u32> = counts.iter().map(|v| v.to_bits()).collect();
+            bank.note_counts(&counts, t);
+        }
+        self.adapt_trades()
     }
 
     /// The host's experts of block `l` for a batch's picks (inputs in `xh`), into `eh`.
@@ -1438,7 +1554,8 @@ impl<'g> Qwen4Exp<'g> {
             self.record_mtp(cells, self.mtp_pos, Some(self.mtp_row), true)?.run(&self.gpu)?;
             self.mtp_pos = base;
         }
-        for chunk in tokens.chunks(MAX_BATCH) {
+        let size = if self.o.qmec.is_some() && std::env::var("KUNO_LLM_CPU_PREFILL").is_err() { MAX_BATCH } else { CPU_BATCH };
+        for chunk in tokens.chunks(size) {
             let start = self.pos;
             self.forward(chunk, false)?;
             if self.mtp.is_some() {

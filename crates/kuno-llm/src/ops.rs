@@ -18,6 +18,9 @@ pub struct Ops {
     pub flash: Kernel,
     pub pool: Kernel,
     pub gdn2: Kernel,
+    pub group: Kernel,
+    pub qmec: Option<Kernel>,
+    pub ecomb: Kernel,
     pub gdnout: Kernel,
     pub qsel: Kernel,
     pub router: Kernel,
@@ -69,6 +72,13 @@ impl Ops {
             flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
             pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
             gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
+            group: k(include_bytes!("../shaders/group.spv"), 3, 5)?,
+            qmec: if gpu.has_half8() && gpu.subgroup() == Some(16) {
+                Some(gpu.kernel(include_bytes!("../shaders/qmec.spv"), 7, 12, Some(16))?)
+            } else {
+                None
+            },
+            ecomb: k(include_bytes!("../shaders/ecomb.spv"), 4, 6)?,
             gdnout: k(include_bytes!("../shaders/gdnout.spv"), 4, 3)?,
             qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 7)?,
             router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
@@ -277,6 +287,26 @@ impl<'a> Pass<'a> {
             groups(width * streams * tokens, 256),
         );
     }
+    /// `mvt` of rows first..first + rows of `m` only (outputs y_off + r - first).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mvt_rows(&mut self, m: &'a QMat, first: usize, rows: usize, x: &'a Buffer, x_off: usize, xs: usize, y: &'a Buffer, y_off: usize, ys: usize, tokens: usize) {
+        let mut c = m.constants(0, x_off, y_off, false);
+        c[0] = rows as u32;
+        c[5] += (first * m.row_bytes() / 4) as u32;
+        let padded = (y_off + tokens.next_multiple_of(8) * ys) * 4;
+        if let Some(k) = &self.o.q.qmmc
+            && tokens >= 16
+            && rows.is_multiple_of(16)
+            && padded as u64 <= y.bytes()
+        {
+            let cc = [rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, c[5], tokens as u32, xs as u32, ys as u32];
+            self.push(k, vec![&m.buffer, x, y, &self.o.q.tables], cc.to_vec(), [rows.div_ceil(128) as u32, tokens.div_ceil(64) as u32, 1]);
+            return;
+        }
+        let cb = quant::Kernels::batch(c, tokens, xs, ys);
+        let g = (rows as u32).div_ceil(128 / self.o.q.lanes);
+        self.push(&self.o.q.qmm, vec![&m.buffer, x, y, &self.o.q.tables], cb.to_vec(), [g.min(65535), g.div_ceil(65535), tokens.div_ceil(quant::QMM_TILE) as u32]);
+    }
     /// `mv` for `tokens` inputs (rows `xs` floats apart) into rows `ys` apart.
     #[allow(clippy::too_many_arguments)]
     pub fn mvt(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, xs: usize, y: &'a Buffer, y_off: usize, ys: usize, tokens: usize) {
@@ -302,11 +332,11 @@ impl<'a> Pass<'a> {
         let padded = (y_off + tokens.next_multiple_of(8) * ys) * 4;
         if let Some(k) = &self.o.q.qmmc
             && tokens >= 16
-            && m.rows.is_multiple_of(128)
+            && m.rows.is_multiple_of(16)
             && padded as u64 <= y.bytes()
         {
             let c = [m.rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, 0, tokens as u32, xs as u32, ys as u32];
-            self.push(k, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), [(m.rows / 128) as u32, tokens.div_ceil(64) as u32, 1]);
+            self.push(k, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), [m.rows.div_ceil(128) as u32, tokens.div_ceil(64) as u32, 1]);
             return;
         }
         let c = quant::Kernels::batch(m.constants(0, x_off, y_off, false), tokens, xs, ys);
@@ -659,6 +689,63 @@ impl<'a> Pass<'a> {
             vec![part, eg, route, &bank.slots],
             vec![bank.d as u32, used as u32, tokens as u32, rs as u32],
             groups(bank.d * tokens, 256),
+        );
+    }
+    /// A batch's routing grouped by expert (group.comp) into `lists`, counts into `usage`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group(&mut self, route: &'a Buffer, lists: &'a Buffer, usage: &'a Buffer, tokens: usize, used: usize, experts: usize, rs: usize, lp: usize) {
+        self.push(&self.o.group, vec![route, lists, usage], vec![tokens as u32, used as u32, experts as u32, rs as u32, lp as u32], [1, 1, 1]);
+    }
+    /// A source's experts for a batch on cooperative matrices (qmec.comp): records `w`
+    /// (record y = order[order_off + y], `count` of them); `host`: skip device-held ones.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmec(
+        &mut self,
+        bank: &'a crate::experts::Bank,
+        mode: u32,
+        w: &'a Buffer,
+        order: &'a Buffer,
+        order_off: usize,
+        count: usize,
+        host: bool,
+        x: &'a Buffer,
+        xs: usize,
+        y: &'a Buffer,
+        lists: &'a Buffer,
+        tokens: usize,
+        experts: usize,
+    ) {
+        let Some(k) = &self.o.qmec else { return };
+        let kind = if mode == 0 { bank.gkind } else { bank.dkind }.gguf_id();
+        let rows = if mode == 0 { 2 * bank.ff } else { bank.d };
+        self.push(
+            k,
+            vec![w, x, y, &self.o.q.tables, order, lists, &bank.slots],
+            vec![
+                mode,
+                kind,
+                bank.ff as u32,
+                bank.d as u32,
+                crate::arch::qwen4exp::USED as u32,
+                experts as u32,
+                bank.rec_words as u32,
+                bank.up_off as u32,
+                bank.down_off as u32,
+                xs as u32,
+                host as u32,
+                order_off as u32,
+            ],
+            [rows.div_ceil(128) as u32, count as u32, tokens.div_ceil(64) as u32],
+        );
+    }
+    /// A batch's routed sums from qmec's outputs (ecomb.comp).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ecomb(&mut self, part: &'a Buffer, y: &'a Buffer, route: &'a Buffer, lists: &'a Buffer, n: usize, used: usize, tokens: usize, rs: usize, experts: usize, lp: usize) {
+        self.push(
+            &self.o.ecomb,
+            vec![part, y, route, lists],
+            vec![n as u32, used as u32, tokens as u32, rs as u32, experts as u32, lp as u32],
+            groups(n * tokens, 256),
         );
     }
     /// The `k` largest of `n` logits from float `at` as (value, id) pairs into `out` at word

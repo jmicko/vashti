@@ -31,7 +31,7 @@ fn main() {
         // f64 decode reference
         let mut want = vec![0f64; 2560];
         for &(e, w) in &chosen {
-            let h = bank.host[e].as_ref().unwrap();
+            let h = bank.host_expert(e).unwrap();
             let gt = h.gate.matvec(&x);
             let up = h.up.matvec(&x);
             let act: Vec<f32> = gt.iter().zip(&up).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
@@ -54,7 +54,7 @@ fn main() {
                 std::hint::black_box(bank.host_sum(&ch, &x));
             }
             let per = t.elapsed().as_secs_f64() / reps as f64;
-            let bytes: usize = ch.iter().map(|(e, _)| { let h = bank.host[*e].as_ref().unwrap(); h.gate.bytes.len() + h.up.bytes.len() + h.down.bytes.len() }).sum();
+            let bytes: usize = ch.iter().map(|(e, _)| { let h = bank.host_expert(*e).unwrap(); h.gate.bytes.len() + h.up.bytes.len() + h.down.bytes.len() }).sum();
             println!("block {l}: {n} experts in {:.3} ms ({:.1} GB/s)", per * 1e3, bytes as f64 / per / 1e9);
         }
         println!("block {l} ({:?}/{:?}): sum vs batch {ab:.2e}; vs f64: sum {:.2e}, batch {:.2e} (of {scale:.3})", bank.gkind, bank.dkind, d(&a), d(&b));

@@ -13,6 +13,13 @@
 #ifndef XV
 #define XV(i) x[i]
 #endif
+// Weights are read through WRD(word) and WRD4(uvec4 index) (by default the buffers w, w4).
+#ifndef WRD
+#define WRD(i) w[i]
+#endif
+#ifndef WRD4
+#define WRD4(i) w4[i]
+#endif
 
 const uint K_F32 = 0u, K_F16 = 1u, K_Q4_0 = 2u, K_Q4_1 = 3u, K_Q5_0 = 6u, K_Q5_1 = 7u,
     K_Q8_0 = 8u, K_Q2_K = 10u, K_Q3_K = 11u, K_Q4_K = 12u, K_Q5_K = 13u, K_Q6_K = 14u,
@@ -55,14 +62,14 @@ uint block_bytes(uint kind) {
     return 0u;
 }
 
-uint u8at(uint wb, uint off) { uint b = wb + off; return (w[b >> 2] >> ((b & 3u) * 8u)) & 255u; }
-uint u16at(uint wb, uint off) { uint b = wb + off; return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xffffu; }
+uint u8at(uint wb, uint off) { uint b = wb + off; return (WRD(b >> 2) >> ((b & 3u) * 8u)) & 255u; }
+uint u16at(uint wb, uint off) { uint b = wb + off; return (WRD(b >> 2) >> ((b & 2u) * 8u)) & 0xffffu; }
 float h16(uint wb, uint off) { return unpackHalf2x16(u16at(wb, off)).x; }
 // Four bytes from any byte address (blocks are only 2-byte aligned).
 uint u32at(uint wb, uint off) {
-    uint b = wb + off, s = (b & 3u) * 8u, a = w[b >> 2];
+    uint b = wb + off, s = (b & 3u) * 8u, a = WRD(b >> 2);
     if (s == 0u) return a;
-    return (a >> s) | (w[(b >> 2) + 1u] << (32u - s));
+    return (a >> s) | (WRD((b >> 2) + 1u) << (32u - s));
 }
 uint byte_of(uint v, uint i) { return (v >> (8u * i)) & 255u; }
 vec4 bytes4(uint v) { return vec4(v & 255u, (v >> 8) & 255u, (v >> 16) & 255u, v >> 24); }
@@ -98,18 +105,18 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
     switch (kind) {
     // f32, f16 and bf16 blocks start on 16 bytes: read whole uvec4s.
     case K_F32:
-        for (uint k = 0u; k < 8u; k++) sum += dot(uintBitsToFloat(w4[(wb >> 4) + k]), XV(xv + k));
+        for (uint k = 0u; k < 8u; k++) sum += dot(uintBitsToFloat(WRD4((wb >> 4) + k)), XV(xv + k));
         return sum;
     case K_F16:
         for (uint k = 0u; k < 4u; k++) {
-            uvec4 v = w4[(wb >> 4) + k];
+            uvec4 v = WRD4((wb >> 4) + k);
             sum += dot(vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)), XV(xv + 2u * k))
                 + dot(vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w)), XV(xv + 2u * k + 1u));
         }
         return sum;
     case K_BF16:
         for (uint k = 0u; k < 4u; k++) {
-            uvec4 v = w4[(wb >> 4) + k];
+            uvec4 v = WRD4((wb >> 4) + k);
             sum += dot(vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xffff0000u),
                             uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xffff0000u)), XV(xv + 2u * k))
                 + dot(vec4(uintBitsToFloat(v.z << 16), uintBitsToFloat(v.z & 0xffff0000u),
@@ -307,18 +314,18 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
 void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
     switch (kind) {
     case K_F32:
-        for (uint k = 0u; k < 8u; k++) v[k] = uintBitsToFloat(w4[(wb >> 4) + k]);
+        for (uint k = 0u; k < 8u; k++) v[k] = uintBitsToFloat(WRD4((wb >> 4) + k));
         return;
     case K_F16:
         for (uint k = 0u; k < 4u; k++) {
-            uvec4 u = w4[(wb >> 4) + k];
+            uvec4 u = WRD4((wb >> 4) + k);
             v[2u * k] = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
             v[2u * k + 1u] = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
         }
         return;
     case K_BF16:
         for (uint k = 0u; k < 4u; k++) {
-            uvec4 u = w4[(wb >> 4) + k];
+            uvec4 u = WRD4((wb >> 4) + k);
             v[2u * k] = vec4(uintBitsToFloat(u.x << 16), uintBitsToFloat(u.x & 0xffff0000u),
                              uintBitsToFloat(u.y << 16), uintBitsToFloat(u.y & 0xffff0000u));
             v[2u * k + 1u] = vec4(uintBitsToFloat(u.z << 16), uintBitsToFloat(u.z & 0xffff0000u),

@@ -24,7 +24,7 @@ fn main() {
     }
     eprintln!("loaded in {:.1}s; prompt {} tokens", t0.elapsed().as_secs_f64(), ids.len());
     let t1 = std::time::Instant::now();
-    let batch: usize = std::env::var("BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+    let batch: usize = std::env::var("BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
     if mtp_file.is_some() {
         m.prompt(&ids).expect("prompt");
     } else {

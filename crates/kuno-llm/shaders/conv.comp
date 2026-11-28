@@ -15,7 +15,7 @@ layout(push_constant) uniform Constants {
     uint channels; uint kernel; uint dilation; uint flags; uint x_off; uint y_off; uint tokens; uint stride;
 } p;
 void main() {
-    uint c = gl_GlobalInvocationID.x;
+    uint c = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     if (c >= p.channels) return;
     uint past = (p.kernel - 1u) * p.dilation, hb = c * past;
     for (uint t = 0u; t < p.tokens; t++) {

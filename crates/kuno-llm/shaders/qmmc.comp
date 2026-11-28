@@ -3,7 +3,8 @@
 // y[t][y_off + r] = W[r] . x[t][x_off..] for t < tokens (x rows x_st apart, y rows y_st).
 // Workgroup (x, y) takes rows [128x, +128) and tokens [64y, +64). Per 32 columns, lanes 0..127
 // decode one row's 32 weights each to halves in shared memory and lanes 128..255 the tokens'
-// inputs; each of the 16 subgroups multiplies 32 tokens by 16 rows. rows a multiple of 128.
+// inputs; each of the 16 subgroups multiplies 32 tokens by 16 rows. rows a multiple of 16
+// (rows of a tile past them decode zeros and are not stored).
 // Rows of tokens past `tokens` up to the next multiple of 8 are written (sums of zeros).
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -56,7 +57,8 @@ void main() {
         if (lane < 128u) {
             uint part = k0 / 32u;
             vec4 v[8];
-            dequant32(p.kind, row + (part / parts) * bw, part % parts, v);
+            if (r0 + lane < p.rows) dequant32(p.kind, row + (part / parts) * bw, part % parts, v);
+            else for (uint q = 0u; q < 8u; q++) v[q] = vec4(0.0);
             d0 = pack8(v[0], v[1]); d1 = pack8(v[2], v[3]); d2 = pack8(v[4], v[5]); d3 = pack8(v[6], v[7]);
         } else {
             vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
@@ -87,6 +89,7 @@ void main() {
         }
     }
     uint t = t0 + tg * 32;
+    if (r0 + rg * 16u >= p.rows) return;
     uint first = t * p.y_st + p.y_off + r0 + rg * 16, st = p.y_st;
     if (t < p.tokens) coopMatStore(c0, y, first, st, gl_CooperativeMatrixLayoutRowMajor);
     if (t + 8 < p.tokens) coopMatStore(c1, y, first + 8 * st, st, gl_CooperativeMatrixLayoutRowMajor);

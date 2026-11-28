@@ -1,0 +1,37 @@
+// A batch's routing grouped by expert (one workgroup; after GLM's group.comp): the assignments
+// a = t*used + k of `tokens` tokens (route rows r_stride words apart, ids first) as lists:
+// count [experts], first [experts] (runs start on multiples of 8), then from 2*experts the
+// assignments by expert (each run in no particular order), and at 2*experts + lp + a the
+// assignment's position in that list. The counts also go to usage[] (how often the batch
+// chose each expert: placement, in memory only).
+#version 460
+layout(local_size_x = 1024) in;
+layout(set = 0, binding = 0) readonly buffer R { uint route[]; };
+layout(set = 0, binding = 1) writeonly buffer L { uint lists[]; };
+layout(set = 0, binding = 2) writeonly buffer U { uint usage[]; };
+layout(push_constant) uniform Constants { uint tokens; uint used; uint experts; uint r_stride; uint lp; } p;
+shared uint count[1024], first[1024], cursor[1024];
+void main() {
+    uint lane = gl_LocalInvocationIndex, total = p.tokens * p.used;
+    for (uint e = lane; e < p.experts; e += 1024u) { count[e] = 0u; cursor[e] = 0u; }
+    barrier();
+    for (uint a = lane; a < total; a += 1024u)
+        atomicAdd(count[route[(a / p.used) * p.r_stride + a % p.used]], 1u);
+    barrier();
+    if (lane == 0u) {
+        uint at = 0u;
+        for (uint e = 0u; e < p.experts; e++) { first[e] = at; at += (count[e] + 7u) & ~7u; }
+    }
+    barrier();
+    for (uint e = lane; e < p.experts; e += 1024u) {
+        lists[e] = count[e];
+        lists[p.experts + e] = first[e];
+        usage[e] = count[e];
+    }
+    for (uint a = lane; a < total; a += 1024u) {
+        uint e = route[(a / p.used) * p.r_stride + a % p.used];
+        uint at = first[e] + atomicAdd(cursor[e], 1u);
+        lists[2u * p.experts + at] = a;
+        lists[2u * p.experts + p.lp + a] = at;
+    }
+}
