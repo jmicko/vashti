@@ -1,7 +1,8 @@
 // y[y_off + r] (+)= W[r] . x[x_off..] for rows r < rows of one weight (any GGUF format,
 // quant.glsl), one token: one subgroup per row, several rows per workgroup.
 // w_word0: the weight's first word in the buffer (an expert's rows within a stacked tensor).
-// flags: 1 adds into y; 2 gives each row a whole workgroup (matrices of few rows); 4: rows
+// flags: 1 adds into y; 2 gives each row a whole workgroup (matrices of few rows); bits 16..19:
+// subgroups per row (2, 4: rows of few rows not given a whole workgroup); 4: rows
 // below act_rows write silu(v * act_scale); 8: the input is SwiGLU of x (silu(x[i]) *
 // x[i + cols], x_off at the gate half). Rows past 65535 workgroups continue on the grid's second axis.
 #version 460
@@ -38,16 +39,20 @@ uint lanes_for(uint tasks) {
 void main() {
     uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     bool wide = (p.flags & 2u) != 0u;
+    uint spr = wide ? gl_NumSubgroups : max(1u, (p.flags >> 16) & 15u);
     uint tasks = p.cols / 32u, xv = p.x_off / 4u;
-    uint lpr = wide ? gl_SubgroupSize : lanes_for(tasks);
+    uint lpr = spr > 1u ? gl_SubgroupSize : lanes_for(tasks);
     uint per_sub = gl_SubgroupSize / lpr;
-    uint r = wide ? group : (group * gl_NumSubgroups + gl_SubgroupID) * per_sub + gl_SubgroupInvocationID / lpr;
+    uint rows_wg = spr > 1u ? gl_NumSubgroups / spr : gl_NumSubgroups * per_sub;
+    uint sub_in_row = spr > 1u ? gl_SubgroupID % spr : 0u;
+    uint r = spr > 1u ? group * rows_wg + gl_SubgroupID / spr
+                      : (group * gl_NumSubgroups + gl_SubgroupID) * per_sub + gl_SubgroupInvocationID / lpr;
     bool live = r < p.rows;
-    uint bv = block_values(p.kind), bw = block_words(p.kind), parts = bv / 32u;
-    uint row = p.w_word0 + r * (p.cols / bv) * bw;
+    uint bv = block_values(p.kind), bw = block_bytes(p.kind), parts = bv / 32u;
+    uint row = p.w_word0 * 4u + r * (p.cols / bv) * bw;
     float acc = 0.0, acc2 = 0.0;
-    uint t = wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID % lpr;
-    uint width = wide ? gl_WorkGroupSize.x : lpr;
+    uint t = spr > 1u ? sub_in_row * gl_SubgroupSize + gl_SubgroupInvocationID : gl_SubgroupInvocationID % lpr;
+    uint width = spr > 1u ? spr * gl_SubgroupSize : lpr;
     if (!live) t = tasks;
     for (; t + width < tasks; t += 2u * width) {
         acc += dot32(p.kind, row + (t / parts) * bw, t % parts, xv + t * 8u);
@@ -56,16 +61,20 @@ void main() {
     }
     if (t < tasks) acc += dot32(p.kind, row + (t / parts) * bw, t % parts, xv + t * 8u);
     float v = acc + acc2;
-    if (wide) {
+    bool lead;
+    if (spr > 1u) {
         v = subgroupAdd(v);
         if (gl_SubgroupInvocationID == 0u) wide_part[gl_SubgroupID] = v;
         barrier();
+        uint first = (gl_SubgroupID / spr) * spr;
         v = 0.0;
-        for (uint g = 0u; g < gl_NumSubgroups; g++) v += wide_part[g];
+        for (uint g = 0u; g < spr; g++) v += wide_part[first + g];
+        lead = sub_in_row == 0u && gl_SubgroupInvocationID == 0u;
     } else {
         for (uint m = lpr >> 1; m > 0u; m >>= 1) v += subgroupShuffleXor(v, m);
+        lead = gl_SubgroupInvocationID % lpr == 0u;
     }
-    if (live && (wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID % lpr) == 0u) {
+    if (live && lead) {
         uint ya = p.y_off + r;
         if ((p.flags & 4u) != 0u && r < p.act_rows) { float a = v * p.act_scale; v = a / (1.0 + exp(-a)); }
         y[ya] = (p.flags & 1u) != 0u ? y[ya] + v : v;

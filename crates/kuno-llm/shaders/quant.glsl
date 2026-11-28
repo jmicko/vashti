@@ -1,14 +1,14 @@
 // Dot products of GGUF weights with f32 inputs, every format Kuno reads, 32 values at a time.
 //
-// Weights are uploaded as GGUF stores them, each block padded at its end to whole 32-bit
-// words (`quant.rs`'s `block_words`), so a block's byte offsets are the GGML struct's. The
+// Weights are uploaded as GGUF stores them (blocks back to back, any 2-byte alignment). The
 // including shader declares `uint w[]` and, aliased on the same binding, `uvec4 w4[]`
 // (weights), `vec4 x[]` (inputs) and the tables buffer
 // (`uint grid2[2048]; uint grid3s[512]; uint grid3x[256];`: IQ2_S's, IQ3_S's and IQ3_XXS's
 // magnitude grids, little-endian bytes).
 //
 // `kind` is the GGUF type id. `wb` is the block's first word, `ib` the 32 values within the
-// block (0 for blocks of 32), `xv` the vec4 index of the first input. Inputs are read through
+// block (0 for blocks of 32), `xv` the vec4 index of the first input. `wb` is the block's
+// first BYTE. Inputs are read through
 // XV(i) (the includer may define it; by default x[i]).
 #ifndef XV
 #define XV(i) x[i]
@@ -30,39 +30,39 @@ uint block_values(uint kind) {
         default: return 32u;
     }
 }
-// Words per padded block (blocks of 32 values for f32, f16 and bf16).
-uint block_words(uint kind) {
+// Bytes per block (blocks of 32 values for f32, f16 and bf16).
+uint block_bytes(uint kind) {
     switch (kind) {
-        case K_F32: return 32u;
-        case K_F16: case K_BF16: return 16u;
-        case K_Q4_0: return 5u;
-        case K_Q4_1: return 5u;
-        case K_Q5_0: return 6u;
-        case K_Q5_1: return 6u;
-        case K_Q8_0: return 9u;
-        case K_Q2_K: return 21u;
-        case K_Q3_K: return 28u;
-        case K_Q4_K: return 36u;
-        case K_Q5_K: return 44u;
-        case K_Q6_K: return 53u;
-        case K_IQ3_XXS: return 25u;
-        case K_IQ4_NL: return 5u;
-        case K_IQ3_S: return 28u;
-        case K_IQ2_S: return 21u;
-        case K_IQ4_XS: return 34u;
-        case K_Q2_0: return 5u;
+        case K_F32: return 128u;
+        case K_F16: case K_BF16: return 64u;
+        case K_Q4_0: return 18u;
+        case K_Q4_1: return 20u;
+        case K_Q5_0: return 22u;
+        case K_Q5_1: return 24u;
+        case K_Q8_0: return 34u;
+        case K_Q2_K: return 84u;
+        case K_Q3_K: return 110u;
+        case K_Q4_K: return 144u;
+        case K_Q5_K: return 176u;
+        case K_Q6_K: return 210u;
+        case K_IQ3_XXS: return 98u;
+        case K_IQ4_NL: return 18u;
+        case K_IQ3_S: return 110u;
+        case K_IQ2_S: return 82u;
+        case K_IQ4_XS: return 136u;
+        case K_Q2_0: return 18u;
     }
     return 0u;
 }
 
-uint u8at(uint wb, uint off) { return (w[wb + (off >> 2)] >> ((off & 3u) * 8u)) & 255u; }
-uint u16at(uint wb, uint off) { return (w[wb + (off >> 2)] >> ((off & 2u) * 8u)) & 0xffffu; }
+uint u8at(uint wb, uint off) { uint b = wb + off; return (w[b >> 2] >> ((b & 3u) * 8u)) & 255u; }
+uint u16at(uint wb, uint off) { uint b = wb + off; return (w[b >> 2] >> ((b & 2u) * 8u)) & 0xffffu; }
 float h16(uint wb, uint off) { return unpackHalf2x16(u16at(wb, off)).x; }
-// Four bytes from a byte offset that may be off a word boundary.
+// Four bytes from any byte address (blocks are only 2-byte aligned).
 uint u32at(uint wb, uint off) {
-    uint s = (off & 3u) * 8u, a = w[wb + (off >> 2)];
+    uint b = wb + off, s = (b & 3u) * 8u, a = w[b >> 2];
     if (s == 0u) return a;
-    return (a >> s) | (w[wb + (off >> 2) + 1u] << (32u - s));
+    return (a >> s) | (w[(b >> 2) + 1u] << (32u - s));
 }
 uint byte_of(uint v, uint i) { return (v >> (8u * i)) & 255u; }
 vec4 bytes4(uint v) { return vec4(v & 255u, (v >> 8) & 255u, (v >> 16) & 255u, v >> 24); }
@@ -98,18 +98,18 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
     switch (kind) {
     // f32, f16 and bf16 blocks start on 16 bytes: read whole uvec4s.
     case K_F32:
-        for (uint k = 0u; k < 8u; k++) sum += dot(uintBitsToFloat(w4[(wb >> 2) + k]), XV(xv + k));
+        for (uint k = 0u; k < 8u; k++) sum += dot(uintBitsToFloat(w4[(wb >> 4) + k]), XV(xv + k));
         return sum;
     case K_F16:
         for (uint k = 0u; k < 4u; k++) {
-            uvec4 v = w4[(wb >> 2) + k];
+            uvec4 v = w4[(wb >> 4) + k];
             sum += dot(vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)), XV(xv + 2u * k))
                 + dot(vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w)), XV(xv + 2u * k + 1u));
         }
         return sum;
     case K_BF16:
         for (uint k = 0u; k < 4u; k++) {
-            uvec4 v = w4[(wb >> 2) + k];
+            uvec4 v = w4[(wb >> 4) + k];
             sum += dot(vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xffff0000u),
                             uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xffff0000u)), XV(xv + 2u * k))
                 + dot(vec4(uintBitsToFloat(v.z << 16), uintBitsToFloat(v.z & 0xffff0000u),
@@ -139,7 +139,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
     }
     case K_Q4_1: {
         for (uint k = 0u; k < 4u; k++) {
-            uint v = w[wb + 1u + k];
+            uint v = u32at(wb, 4u * (1u + k));
             sum += dot(nib_lo(v), XV(xv + k)) + dot(nib_hi(v), XV(xv + 4u + k));
         }
         return sum * h16(wb, 0u) + h16(wb, 2u) * xsum(xv);
@@ -147,9 +147,9 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
     case K_Q5_0:
     case K_Q5_1: {
         bool one = kind == K_Q5_1;
-        uint qh = one ? w[wb + 1u] : u32at(wb, 2u);
+        uint qh = one ? u32at(wb, 4u * (1u)) : u32at(wb, 2u);
         for (uint k = 0u; k < 4u; k++) {
-            uint v = one ? w[wb + 2u + k] : u32at(wb, 6u + 4u * k);
+            uint v = one ? u32at(wb, 4u * (2u + k)) : u32at(wb, 6u + 4u * k);
             vec4 hl = vec4((qh >> (4u * k)) & 1u, (qh >> (4u * k + 1u)) & 1u,
                            (qh >> (4u * k + 2u)) & 1u, (qh >> (4u * k + 3u)) & 1u);
             vec4 hh = vec4((qh >> (16u + 4u * k)) & 1u, (qh >> (17u + 4u * k)) & 1u,
@@ -181,7 +181,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
             uint sc = u8at(wb, half_ * 8u + j * 2u + part);
             float s = 0.0;
             for (uint k = 0u; k < 4u; k++) {
-                uint v = w[wb + 4u + half_ * 8u + part * 4u + k];
+                uint v = u32at(wb, 4u * (4u + half_ * 8u + part * 4u + k));
                 vec4 q = vec4((v >> (2u * j)) & 3u, (v >> (8u + 2u * j)) & 3u,
                               (v >> (16u + 2u * j)) & 3u, (v >> (24u + 2u * j)) & 3u);
                 s += dot(q, XV(xv + part * 4u + k));
@@ -203,8 +203,8 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
             float sc = float(int(low | (high << 4)) - 32);
             float s = 0.0;
             for (uint k = 0u; k < 4u; k++) {
-                uint v = w[wb + 8u + half_ * 8u + part * 4u + k];
-                uint hm = w[wb + part * 4u + k];
+                uint v = u32at(wb, 4u * (8u + half_ * 8u + part * 4u + k));
+                uint hm = u32at(wb, 4u * (part * 4u + k));
                 vec4 q = vec4((v >> (2u * j)) & 3u, (v >> (8u + 2u * j)) & 3u,
                               (v >> (16u + 2u * j)) & 3u, (v >> (24u + 2u * j)) & 3u);
                 q -= 4.0 * (1.0 - bit4(hm, m));
@@ -218,7 +218,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
         uint group = ib / 2u, shift = 4u * (ib % 2u);
         uvec2 sm = scale_min(wb, ib);
         for (uint k = 0u; k < 8u; k++) {
-            uint v = w[wb + 4u + group * 8u + k] >> shift;
+            uint v = u32at(wb, 4u * (4u + group * 8u + k)) >> shift;
             sum += dot(nib_lo(v), XV(xv + k));
         }
         return h16(wb, 0u) * float(sm.x) * sum - h16(wb, 2u) * float(sm.y) * xsum(xv);
@@ -227,8 +227,8 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
         uint group = ib / 2u, nib = ib % 2u, hb = 2u * group + nib;
         uvec2 sm = scale_min(wb, ib);
         for (uint k = 0u; k < 8u; k++) {
-            uint v = w[wb + 12u + group * 8u + k] >> (4u * nib);
-            uint h = w[wb + 4u + k];
+            uint v = u32at(wb, 4u * (12u + group * 8u + k)) >> (4u * nib);
+            uint h = u32at(wb, 4u * (4u + k));
             sum += dot(nib_lo(v) + 16.0 * bit4(h, hb), XV(xv + k));
         }
         return h16(wb, 0u) * float(sm.x) * sum - h16(wb, 2u) * float(sm.y) * xsum(xv);
@@ -238,8 +238,8 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
         uint half_ = ib / 4u, quarter = ib % 4u;
         float s0 = 0.0, s1 = 0.0;
         for (uint k = 0u; k < 8u; k++) {
-            uint lo = w[wb + half_ * 16u + (quarter & 1u) * 8u + k] >> (4u * (quarter >> 1));
-            uint hi = w[wb + 32u + half_ * 8u + k] >> (2u * quarter);
+            uint lo = u32at(wb, 4u * (half_ * 16u + (quarter & 1u) * 8u + k)) >> (4u * (quarter >> 1));
+            uint hi = u32at(wb, 4u * (32u + half_ * 8u + k)) >> (2u * quarter);
             vec4 q = nib_lo(lo) + 16.0 * vec4(hi & 3u, (hi >> 8) & 3u, (hi >> 16) & 3u, (hi >> 24) & 3u) - 32.0;
             float v = dot(q, XV(xv + k));
             if (k < 4u) s0 += v; else s1 += v;
@@ -253,7 +253,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
         uint sl = (u8at(wb, 4u + ib / 2u) >> (4u * (ib % 2u))) & 15u;
         int ls = int(sl | (((sh >> (2u * ib)) & 3u) << 4)) - 32;
         for (uint q = 0u; q < 4u; q++) {
-            uint v = w[wb + 2u + ib * 4u + q];
+            uint v = u32at(wb, 4u * (2u + ib * 4u + q));
             vec4 lo = vec4(IQ4NL[v & 15u], IQ4NL[(v >> 8) & 15u], IQ4NL[(v >> 16) & 15u], IQ4NL[(v >> 24) & 15u]);
             vec4 hi = vec4(IQ4NL[(v >> 4) & 15u], IQ4NL[(v >> 12) & 15u], IQ4NL[(v >> 20) & 15u], IQ4NL[v >> 28]);
             sum += dot(lo, XV(xv + q)) + dot(hi, XV(xv + 4u + q));
@@ -307,18 +307,18 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
 void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
     switch (kind) {
     case K_F32:
-        for (uint k = 0u; k < 8u; k++) v[k] = uintBitsToFloat(w4[(wb >> 2) + k]);
+        for (uint k = 0u; k < 8u; k++) v[k] = uintBitsToFloat(w4[(wb >> 4) + k]);
         return;
     case K_F16:
         for (uint k = 0u; k < 4u; k++) {
-            uvec4 u = w4[(wb >> 2) + k];
+            uvec4 u = w4[(wb >> 4) + k];
             v[2u * k] = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
             v[2u * k + 1u] = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
         }
         return;
     case K_BF16:
         for (uint k = 0u; k < 4u; k++) {
-            uvec4 u = w4[(wb >> 2) + k];
+            uvec4 u = w4[(wb >> 4) + k];
             v[2u * k] = vec4(uintBitsToFloat(u.x << 16), uintBitsToFloat(u.x & 0xffff0000u),
                              uintBitsToFloat(u.y << 16), uintBitsToFloat(u.y & 0xffff0000u));
             v[2u * k + 1u] = vec4(uintBitsToFloat(u.z << 16), uintBitsToFloat(u.z & 0xffff0000u),
@@ -351,7 +351,7 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
     case K_Q4_1: {
         float d = h16(wb, 0u), m = h16(wb, 2u);
         for (uint k = 0u; k < 4u; k++) {
-            uint u = w[wb + 1u + k];
+            uint u = u32at(wb, 4u * (1u + k));
             v[k] = nib_lo(u) * d + m;
             v[4u + k] = nib_hi(u) * d + m;
         }
@@ -360,10 +360,10 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
     case K_Q5_0:
     case K_Q5_1: {
         bool one = kind == K_Q5_1;
-        uint qh = one ? w[wb + 1u] : u32at(wb, 2u);
+        uint qh = one ? u32at(wb, 4u * (1u)) : u32at(wb, 2u);
         float d = h16(wb, 0u), m = one ? h16(wb, 2u) : -16.0 * d;
         for (uint k = 0u; k < 4u; k++) {
-            uint u = one ? w[wb + 2u + k] : u32at(wb, 6u + 4u * k);
+            uint u = one ? u32at(wb, 4u * (2u + k)) : u32at(wb, 6u + 4u * k);
             vec4 hl = vec4((qh >> (4u * k)) & 1u, (qh >> (4u * k + 1u)) & 1u,
                            (qh >> (4u * k + 2u)) & 1u, (qh >> (4u * k + 3u)) & 1u);
             vec4 hh = vec4((qh >> (16u + 4u * k)) & 1u, (qh >> (17u + 4u * k)) & 1u,
@@ -391,7 +391,7 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
             uint sc = u8at(wb, half_ * 8u + j * 2u + part);
             float a = d * float(sc & 15u), m = dmin * float(sc >> 4);
             for (uint k = 0u; k < 4u; k++) {
-                uint u = w[wb + 4u + half_ * 8u + part * 4u + k];
+                uint u = u32at(wb, 4u * (4u + half_ * 8u + part * 4u + k));
                 vec4 q = vec4((u >> (2u * j)) & 3u, (u >> (8u + 2u * j)) & 3u,
                               (u >> (16u + 2u * j)) & 3u, (u >> (24u + 2u * j)) & 3u);
                 v[part * 4u + k] = q * a - m;
@@ -408,8 +408,8 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
             uint high = (u8at(wb, 104u + b) >> (2u * wi)) & 3u;
             float sc = d * float(int(low | (high << 4)) - 32);
             for (uint k = 0u; k < 4u; k++) {
-                uint u = w[wb + 8u + half_ * 8u + part * 4u + k];
-                uint hm = w[wb + part * 4u + k];
+                uint u = u32at(wb, 4u * (8u + half_ * 8u + part * 4u + k));
+                uint hm = u32at(wb, 4u * (part * 4u + k));
                 vec4 q = vec4((u >> (2u * j)) & 3u, (u >> (8u + 2u * j)) & 3u,
                               (u >> (16u + 2u * j)) & 3u, (u >> (24u + 2u * j)) & 3u);
                 v[part * 4u + k] = (q - 4.0 * (1.0 - bit4(hm, m))) * sc;
@@ -421,7 +421,7 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
         uint group = ib / 2u, shift = 4u * (ib % 2u);
         uvec2 sm = scale_min(wb, ib);
         float a = h16(wb, 0u) * float(sm.x), m = h16(wb, 2u) * float(sm.y);
-        for (uint k = 0u; k < 8u; k++) v[k] = nib_lo(w[wb + 4u + group * 8u + k] >> shift) * a - m;
+        for (uint k = 0u; k < 8u; k++) v[k] = nib_lo(u32at(wb, 4u * (4u + group * 8u + k)) >> shift) * a - m;
         return;
     }
     case K_Q5_K: {
@@ -429,8 +429,8 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
         uvec2 sm = scale_min(wb, ib);
         float a = h16(wb, 0u) * float(sm.x), m = h16(wb, 2u) * float(sm.y);
         for (uint k = 0u; k < 8u; k++) {
-            uint u = w[wb + 12u + group * 8u + k] >> (4u * nib);
-            v[k] = (nib_lo(u) + 16.0 * bit4(w[wb + 4u + k], hb)) * a - m;
+            uint u = u32at(wb, 4u * (12u + group * 8u + k)) >> (4u * nib);
+            v[k] = (nib_lo(u) + 16.0 * bit4(u32at(wb, 4u * (4u + k)), hb)) * a - m;
         }
         return;
     }
@@ -440,8 +440,8 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
         float d = h16(wb, 208u);
         float a = d * float(bitfieldExtract(int(sc), 0, 8)), b = d * float(bitfieldExtract(int(sc), 8, 8));
         for (uint k = 0u; k < 8u; k++) {
-            uint lo = w[wb + half_ * 16u + (quarter & 1u) * 8u + k] >> (4u * (quarter >> 1));
-            uint hi = w[wb + 32u + half_ * 8u + k] >> (2u * quarter);
+            uint lo = u32at(wb, 4u * (half_ * 16u + (quarter & 1u) * 8u + k)) >> (4u * (quarter >> 1));
+            uint hi = u32at(wb, 4u * (32u + half_ * 8u + k)) >> (2u * quarter);
             vec4 q = nib_lo(lo) + 16.0 * vec4(hi & 3u, (hi >> 8) & 3u, (hi >> 16) & 3u, (hi >> 24) & 3u) - 32.0;
             v[k] = q * (k < 4u ? a : b);
         }
@@ -452,7 +452,7 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
         uint sl = (u8at(wb, 4u + ib / 2u) >> (4u * (ib % 2u))) & 15u;
         float d = h16(wb, 0u) * float(int(sl | (((sh >> (2u * ib)) & 3u) << 4)) - 32);
         for (uint q = 0u; q < 4u; q++) {
-            uint u = w[wb + 2u + ib * 4u + q];
+            uint u = u32at(wb, 4u * (2u + ib * 4u + q));
             v[q] = vec4(IQ4NL[u & 15u], IQ4NL[(u >> 8) & 15u], IQ4NL[(u >> 16) & 15u], IQ4NL[(u >> 24) & 15u]) * d;
             v[4u + q] = vec4(IQ4NL[(u >> 4) & 15u], IQ4NL[(u >> 12) & 15u], IQ4NL[(u >> 20) & 15u], IQ4NL[u >> 28]) * d;
         }

@@ -1305,6 +1305,17 @@ impl Gpu {
         constants: usize,
         subgroup: Option<u32>,
     ) -> Result<Kernel, &'static str> {
+        self.kernel_spec(spirv, bindings, constants, subgroup, &[])
+    }
+    /// `kernel` with specialization constants: `spec[i]` for constant_id i (32-bit each).
+    pub fn kernel_spec(
+        &self,
+        spirv: &[u8],
+        bindings: usize,
+        constants: usize,
+        subgroup: Option<u32>,
+        spec: &[u32],
+    ) -> Result<Kernel, &'static str> {
         let core = &self.core;
         let words: Vec<u32> = spirv
             .chunks_exact(4)
@@ -1354,10 +1365,25 @@ impl Gpu {
             kernel.layout = check(d.create_pipeline_layout(&layout, None), "gpu_kernel")?;
             let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                 .required_subgroup_size(subgroup.unwrap_or(0));
+            let entries: Vec<vk::SpecializationMapEntry> = (0..spec.len() as u32)
+                .map(|i| {
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(i)
+                        .offset(i * 4)
+                        .size(4)
+                })
+                .collect();
+            let spec_bytes = bytes_of(spec);
+            let spec_info = vk::SpecializationInfo::default()
+                .map_entries(&entries)
+                .data(spec_bytes);
             let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(kernel.module)
                 .name(c"main");
+            if !spec.is_empty() {
+                stage = stage.specialization_info(&spec_info);
+            }
             if subgroup.is_some() {
                 stage = stage
                     .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)

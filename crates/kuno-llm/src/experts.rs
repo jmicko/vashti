@@ -55,6 +55,33 @@ pub struct Bank {
 /// Tokens for a use's weight to halve.
 pub const HALF_LIFE: f32 = 64.0;
 
+/// One expert's device record: gate, up and down bytes, each part on 16 bytes.
+fn record(gate: &Matrix, up: &Matrix, down: &Matrix, bytes: usize) -> Vec<u8> {
+    let g = gate.bytes.len().next_multiple_of(16);
+    let mut out = vec![0u8; bytes];
+    out[..gate.bytes.len()].copy_from_slice(&gate.bytes);
+    out[g..g + up.bytes.len()].copy_from_slice(&up.bytes);
+    out[2 * g..2 * g + down.bytes.len()].copy_from_slice(&down.bytes);
+    out
+}
+
+/// A ranking of (block, expert) pairs by routing frequency (Strata's `STRP` profile).
+pub fn read_profile(bytes: &[u8], blocks: usize, experts: usize) -> Result<Vec<(usize, usize)>> {
+    let word = |i: usize| bytes.get(4 + 4 * i..8 + 4 * i).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    if bytes.get(..4) != Some(b"STRP") || word(0) != Some(1) || word(1) != Some(blocks) || word(2) != Some(experts) {
+        return Err("expert_profile_invalid");
+    }
+    let n = word(4).ok_or("expert_profile_invalid")?;
+    let pairs = bytes.get(24..24 + 4 * n).ok_or("expert_profile_invalid")?;
+    pairs
+        .chunks_exact(4)
+        .map(|p| {
+            let (l, e) = (u16::from_le_bytes([p[0], p[1]]) as usize, u16::from_le_bytes([p[2], p[3]]) as usize);
+            if l < blocks && e < experts { Ok((l, e)) } else { Err("expert_profile_invalid") }
+        })
+        .collect()
+}
+
 /// Bytes of one expert's record on the device.
 pub fn record_bytes(g: &Gguf, n: &Names) -> Result<usize> {
     let t = g.file.tensors();
@@ -62,8 +89,7 @@ pub fn record_bytes(g: &Gguf, n: &Names) -> Result<usize> {
     let di = t.get(&n.down).ok_or("model_tensor_missing")?;
     let experts = gi.dimensions()[2] as usize;
     let rows = |i: &kuno_text::TensorInfo| {
-        let (values, words) = quant::block(i.dtype());
-        i.row_count() as usize / experts * (i.row_len() as usize / values) * words * 4
+        (i.row_count() as usize / experts * quant::row_bytes(i.dtype(), i.row_len() as usize)).next_multiple_of(16)
     };
     Ok(2 * rows(gi) + rows(di))
 }
@@ -71,6 +97,12 @@ pub fn record_bytes(g: &Gguf, n: &Names) -> Result<usize> {
 impl Bank {
     /// Block experts `n`, the first `capacity` on the device.
     pub fn load(gpu: &Gpu, g: &Gguf, n: &Names, capacity: usize) -> Result<Self> {
+        let experts = g.file.tensors().get(&n.gate).ok_or("model_tensor_missing")?.dimensions()[2] as usize;
+        Self::load_with(gpu, g, n, &(0..capacity.min(experts)).collect::<Vec<_>>())
+    }
+
+    /// Block experts `n`, those listed in `resident` (distinct ids) on the device.
+    pub fn load_with(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize]) -> Result<Self> {
         let gate = g.matrix(&n.gate)?;
         let up = g.matrix(&n.up)?;
         let down = g.matrix(&n.down)?;
@@ -79,7 +111,7 @@ impl Bank {
         if gate.rows != ff * experts || up.dtype != gate.dtype || down.rows != d * experts {
             return Err("model_file_invalid");
         }
-        let capacity = capacity.min(experts);
+        let capacity = resident.len().min(experts);
         let one = |m: &Matrix, e: usize, rows: usize| Matrix {
             dtype: m.dtype,
             rows,
@@ -88,41 +120,36 @@ impl Bank {
             bytes: m.bytes[e * rows * m.row_bytes..][..rows * m.row_bytes].to_vec(),
         };
         let gate_bytes = ff * gate.row_bytes;
-        let host_need = ((experts - capacity) * (2 * gate_bytes + d * down.row_bytes)) as u64;
+        // Every expert stays in host memory (the device's are copies): trades then only copy
+        // up, never back.
+        let host_need = (experts * (2 * gate_bytes + d * down.row_bytes)) as u64;
         if available_memory().is_some_and(|a| a < host_need + HOST_FLOOR) {
             return Err("host_memory_low");
         }
-        let (gv, gw) = quant::block(gate.dtype);
-        let (dv, dw) = quant::block(down.dtype);
-        let grw = d / gv * gw;
-        let drw = ff / dv * dw;
-        let up_off = ff * grw;
-        let down_off = 2 * ff * grw;
-        let rec_words = down_off + d * drw;
+        // A record: gate rows, up rows, down rows (raw), each part starting on 16 bytes.
+        let gseg = (ff * gate.row_bytes).next_multiple_of(16);
+        let dseg = (d * down.row_bytes).next_multiple_of(16);
+        let up_off = gseg / 4;
+        let down_off = 2 * gseg / 4;
+        let rec_words = (2 * gseg + dseg) / 4;
         let mut slot = vec![u32::MAX; experts];
         let mut host = Vec::with_capacity(experts);
         let w = if capacity > 0 {
             let mut bytes = Vec::with_capacity(capacity * rec_words * 4);
-            for (e, s) in slot.iter_mut().enumerate().take(capacity) {
-                bytes.extend_from_slice(&quant::padded(&one(&gate, e, ff)));
-                bytes.extend_from_slice(&quant::padded(&one(&up, e, ff)));
-                bytes.extend_from_slice(&quant::padded(&one(&down, e, d)));
-                *s = e as u32;
+            for (i, &e) in resident.iter().take(capacity).enumerate() {
+                bytes.extend_from_slice(&record(&one(&gate, e, ff), &one(&up, e, ff), &one(&down, e, d), rec_words * 4));
+                slot[e] = i as u32;
             }
             Some(upload(gpu, &bytes)?)
         } else {
             None
         };
         for e in 0..experts {
-            host.push(if e < capacity {
-                None
-            } else {
-                Some(HostExpert {
-                    gate: one(&gate, e, ff),
-                    up: one(&up, e, ff),
-                    down: one(&down, e, d),
-                })
-            });
+            host.push(Some(HostExpert {
+                gate: one(&gate, e, ff),
+                up: one(&up, e, ff),
+                down: one(&down, e, d),
+            }));
         }
         Ok(Self {
             gkind: gate.dtype,
@@ -135,7 +162,7 @@ impl Bank {
             capacity,
             w,
             slots: upload(gpu, bytes_of(&slot))?,
-            resident: (0..capacity).collect(),
+            resident: resident[..capacity].to_vec(),
             uses: vec![0.0; experts],
             slot,
             host,
@@ -151,54 +178,36 @@ impl Bank {
         }
     }
 
-    /// Moves the most used host expert onto the device in place of the least used resident
-    /// one (which goes to host memory), when it is used clearly more. No pass may be
-    /// running. Returns whether it traded.
-    pub fn trade(&mut self, gpu: &Gpu) -> Result<bool> {
-        let Some(w) = &self.w else { return Ok(false) };
-        let Some(hot) = (0..self.uses.len())
+    /// Plans a trade: the most used host expert replaces the least used resident one, when it
+    /// is used clearly more. Its record (padded) goes to `stage`; the bookkeeping changes now
+    /// and the device's copy must run before the bank is next used. Returns (slot, expert in,
+    /// expert out).
+    pub fn plan_trade(&mut self, stage: &mut [u8]) -> Option<(usize, usize, usize)> {
+        self.w.as_ref()?;
+        let hot = (0..self.uses.len())
             .filter(|e| self.slot[*e] == u32::MAX)
-            .max_by(|a, b| self.uses[*a].total_cmp(&self.uses[*b]))
-        else {
-            return Ok(false);
-        };
+            .max_by(|a, b| self.uses[*a].total_cmp(&self.uses[*b]))?;
         let (s, cold) = self
             .resident
             .iter()
             .enumerate()
             .min_by(|a, b| self.uses[*a.1].total_cmp(&self.uses[*b.1]))
-            .map(|(s, e)| (s, *e))
-            .ok_or("expert_bank_empty")?;
+            .map(|(s, e)| (s, *e))?;
         if self.uses[hot] < 1.25 * self.uses[cold] + 0.5 {
-            return Ok(false);
+            return None;
         }
-        let rec = self.rec_words * 4;
-        let back = gpu.download(w, (s * rec) as u64, rec)?;
-        let h = self.host[hot].take().ok_or("expert_bank_invalid")?;
-        let mut bytes = Vec::with_capacity(rec);
-        bytes.extend_from_slice(&quant::padded(&h.gate));
-        bytes.extend_from_slice(&quant::padded(&h.up));
-        bytes.extend_from_slice(&quant::padded(&h.down));
-        gpu.upload(w, (s * rec) as u64, &bytes)?;
-        let m = |dtype: TensorType, rows: usize, like: &Matrix, b: &[u8]| Matrix {
-            dtype,
-            rows,
-            cols: like.cols,
-            row_bytes: like.row_bytes,
-            bytes: quant::unpadded(dtype, b),
-        };
-        let (g, d) = (self.up_off * 4, self.down_off * 4);
-        self.host[cold] = Some(HostExpert {
-            gate: m(self.gkind, self.ff, &h.gate, &back[..g]),
-            up: m(self.gkind, self.ff, &h.up, &back[g..d]),
-            down: m(self.dkind, self.d, &h.down, &back[d..]),
-        });
+        let h = self.host[hot].as_ref()?;
+        let r = record(&h.gate, &h.up, &h.down, self.rec_words * 4);
+        stage[..r.len()].copy_from_slice(&r);
         self.slot[hot] = s as u32;
         self.slot[cold] = u32::MAX;
         self.resident[s] = hot;
-        gpu.upload(&self.slots, (hot * 4) as u64, bytes_of(&[s as u32]))?;
-        gpu.upload(&self.slots, (cold * 4) as u64, bytes_of(&[u32::MAX]))?;
-        Ok(true)
+        Some((s, hot, cold))
+    }
+
+    /// The record's bytes on the device.
+    pub fn record_bytes(&self) -> usize {
+        self.rec_words * 4
     }
 
     /// qmoe's constants for `mode`.

@@ -28,15 +28,15 @@ void main() {
     uint rows = p.mode == 0u ? 2u * p.ff : p.d;
     uint cols = p.mode == 0u ? p.d : p.ff;
     if (r >= rows) return;
-    uint bv = block_values(kind), bw = block_words(kind), parts = bv / 32u;
+    uint bv = block_values(kind), bw = block_bytes(kind), parts = bv / 32u;
     uint rw = cols / bv * bw;
     uint tasks = cols / 32u;
     uint ngroups = ent[0];
     for (uint g = gl_WorkGroupID.y; g < ngroups; g += gl_NumWorkGroups.y) {
         uint sl = ent[1u + 3u * g], count = ent[2u + 3u * g], first = ent[3u + 3u * g];
-        uint row = sl * p.rec_words + (p.mode == 0u
-            ? (r < p.ff ? r * rw : p.up_off + (r - p.ff) * rw)
-            : p.down_off + r * rw);
+        uint row = sl * p.rec_words * 4u + (p.mode == 0u
+            ? (r < p.ff ? r * rw : p.up_off * 4u + (r - p.ff) * rw)
+            : p.down_off * 4u + r * rw);
         float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         for (uint t = gl_SubgroupInvocationID; t < tasks; t += gl_SubgroupSize) {
             vec4 v[8];

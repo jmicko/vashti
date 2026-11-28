@@ -26,6 +26,7 @@ pub struct Ops {
     pub topk: Kernel,
     pub hcup: Kernel,
     pub ffncomb: Kernel,
+    pub copyw: Kernel,
 }
 
 impl Ops {
@@ -53,6 +54,7 @@ impl Ops {
             topk: k(include_bytes!("../shaders/topk.spv"), 2, 5)?,
             hcup: gpu.kernel(include_bytes!("../shaders/hcup.spv"), 5, 6, lanes)?,
             ffncomb: k(include_bytes!("../shaders/ffncomb.spv"), 6, 5)?,
+            copyw: k(include_bytes!("../shaders/copyw.spv"), 2, 3)?,
         })
     }
 }
@@ -394,6 +396,10 @@ impl<'a> Pass<'a> {
             vec![n as u32, k as u32, normalize as u32, 0, 0, if tokens == 1 { seq } else { 0 }, stride as u32],
             [tokens as u32, 1, 1],
         );
+    }
+    /// dst[dst_off..][..n] = src[src_off..][..n] in words.
+    pub fn copyw(&mut self, n: usize, src: &'a Buffer, src_off: usize, dst: &'a Buffer, dst_off: usize) {
+        self.push(&self.o.copyw, vec![src, dst], vec![n as u32, src_off as u32, dst_off as u32], groups(n, 256));
     }
     /// Writes `value` at word `at` of `out` after the steps before (the host polls it).
     pub fn word(&mut self, out: &'a Buffer, at: usize, value: u32) {

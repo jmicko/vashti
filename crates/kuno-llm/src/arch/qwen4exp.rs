@@ -36,6 +36,10 @@ const PLE_DIM: usize = 160;
 const PLE_DILATION: usize = 3;
 /// Device memory kept free after the expert banks.
 const RESERVE: u64 = 1536 << 20;
+/// Strata's public routing-frequency profile of this model's experts (data/NOTICE.md).
+const PROFILE: &[u8] = include_bytes!("../../data/qwen4exp-expert-profile.bin");
+/// Trades staged per token at most.
+const MAX_TRADES: usize = 8;
 /// Logits the host receives (the most probable; the sampler's top_k is at most this).
 pub const TOP_CANDIDATES: usize = 64;
 /// Tokens a pass takes at most.
@@ -183,6 +187,10 @@ pub struct Qwen4Exp<'g> {
     /// Trades per token, and the block the next round starts from.
     pub trades: usize,
     turn: usize,
+    /// Trades waiting for their device copy (block, slot, expert, staged at byte), and the
+    /// staging they come from.
+    pending: Vec<(usize, usize, usize, usize, usize)>,
+    stage: Mapped,
     pub capacity: usize,
     /// Run single tokens through the batch path (checks).
     pub force_batch: bool,
@@ -350,16 +358,27 @@ impl<'g> Qwen4Exp<'g> {
                 down: format!("blk.{l}.ffn_down_exps.weight"),
             })
             .collect();
-        let per_set: usize = names.iter().map(|n| record_bytes(g, n)).sum::<Result<usize>>()?;
+        let records: Vec<usize> = names.iter().map(|n| record_bytes(g, n)).collect::<Result<_>>()?;
         let free = gpu.free_memory().unwrap_or(0).saturating_sub(RESERVE) as usize;
-        let capacity = std::env::var("KUNO_LLM_SLOTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(free / per_set)
-            .min(EXPERTS);
+        let budget = std::env::var("KUNO_LLM_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20).unwrap_or(free);
+        // The most used (block, expert) pairs first (Strata's public profile), until the
+        // device's memory is spent: busier blocks get more slots.
+        let ranked = crate::experts::read_profile(PROFILE, blocks, EXPERTS)?;
+        let mut resident: Vec<Vec<usize>> = vec![Vec::new(); blocks];
+        let mut used = 0;
+        for (l, e) in ranked {
+            if used + records[l] > budget {
+                break;
+            }
+            used += records[l];
+            resident[l].push(e);
+        }
+        let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
+        let stage = gpu.mapped((MAX_TRADES * records.iter().max().copied().unwrap_or(0)) as u64)?;
         let banks = names
             .iter()
-            .map(|n| Bank::load(&gpu, g, n, capacity))
+            .zip(&resident)
+            .map(|(n, r)| Bank::load_with(&gpu, g, n, r))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             out_hc,
@@ -383,8 +402,10 @@ impl<'g> Qwen4Exp<'g> {
             timeline,
             released: 0,
             seq: 0,
-            trades: std::env::var("KUNO_LLM_TRADES").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+            trades: std::env::var("KUNO_LLM_TRADES").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_TRADES),
             turn: 0,
+            pending: Vec::new(),
+            stage,
             capacity,
             force_batch: std::env::var("KUNO_LLM_FORCE_BATCH").is_ok(),
             trace: None,
@@ -490,19 +511,44 @@ impl<'g> Qwen4Exp<'g> {
         for (bank, c) in self.banks.iter_mut().zip(&chosen) {
             bank.note(c);
         }
+        // Stage up to `trades` (the copies run at the start of the next forward).
         let blocks = self.banks.len();
-        let mut done = 0;
+        let n = self.trades.min(MAX_TRADES);
+        let mut at = 0;
+        // SAFETY: no pass is running (the forward waited for all of them).
+        let stage = unsafe { self.stage.bytes_mut() };
         for i in 0..blocks {
-            if done >= self.trades {
+            if self.pending.len() >= n {
                 break;
             }
             let l = (self.turn + i) % blocks;
-            if self.banks[l].trade(&self.gpu)? {
-                done += 1;
+            let rec = self.banks[l].record_bytes();
+            if at + rec > stage.len() {
+                break;
+            }
+            if let Some((slot, e, out)) = self.banks[l].plan_trade(&mut stage[at..at + rec]) {
+                self.pending.push((l, slot, e, out, at));
+                at += rec;
             }
         }
         self.turn = (self.turn + 1) % blocks;
         Ok(())
+    }
+
+    /// The staged trades' device copies and slot-table updates (recorded first in a forward).
+    fn record_trades<'a>(&'a self, p: &mut Pass<'a>) {
+        p.label("trades");
+        for &(l, slot, e, out, at) in &self.pending {
+            let bank = &self.banks[l];
+            let Some(w) = &bank.w else { continue };
+            let words = bank.record_bytes() / 4;
+            p.copyw(words, self.stage.buffer(), at / 4, w, slot * words);
+            p.indep();
+            p.word(&bank.slots, e, slot as u32);
+            p.indep();
+            p.word(&bank.slots, out, u32::MAX);
+            p.indep();
+        }
     }
 
     /// Records hyper-connection `hc`'s read of `t` tokens' streams into `s.x`; its
@@ -747,6 +793,13 @@ impl<'g> Qwen4Exp<'g> {
         }
         let logits_rows: Vec<usize> = if all { (0..t).collect() } else { vec![t - 1] };
         let mut chosen = Vec::with_capacity(blocks);
+        if !self.pending.is_empty() && Pass::profiling() {
+            let mut p = Pass::new(&self.o);
+            self.record_trades(&mut p);
+            p.run(&self.gpu)?;
+            drop(p);
+            self.pending.clear();
+        }
         if Pass::profiling() {
             for l in 0..=blocks {
                 let c = std::time::Instant::now();
@@ -788,7 +841,13 @@ impl<'g> Qwen4Exp<'g> {
         let per = if single { 1 } else { 2 };
         let base = self.released;
         let t1 = std::time::Instant::now();
-        let mut passes: Vec<(Pass, u64)> = Vec::with_capacity(per * blocks + 1);
+        let mut passes: Vec<(Pass, u64)> = Vec::with_capacity(per * blocks + 2);
+        let first = usize::from(!self.pending.is_empty());
+        if first == 1 {
+            let mut p = Pass::new(&self.o);
+            self.record_trades(&mut p);
+            passes.push((p, base));
+        }
         for l in 0..=blocks {
             passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), &logits_rows)?, base + (per * l) as u64));
             if !single && l < blocks {
@@ -802,6 +861,8 @@ impl<'g> Qwen4Exp<'g> {
         let submit = |next: &mut usize, pending: &mut Vec<_>| -> Result<()> {
             let (p, at) = &passes[*next];
             let waits = [(&self.timeline, *at)];
+            let no_host = std::env::var("KUNO_LLM_NO_HOST").is_ok();
+            let at = if no_host { &base } else { at };
             // SAFETY: the buffers are the engine's; every pass is waited for below, after
             // the timeline is released to its end (also on failure).
             let x = unsafe { p.submit(&self.gpu, if *at == base { &[] } else { &waits }) }?;
@@ -812,13 +873,17 @@ impl<'g> Qwen4Exp<'g> {
         let t3 = std::time::Instant::now();
         let prep = [(t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), 0.0];
         let mut waits = 0.0;
+        let no_host = std::env::var("KUNO_LLM_NO_HOST").is_ok();
         for (l, seq) in seqs.iter().enumerate() {
+            if no_host {
+                break;
+            }
             let w = std::time::Instant::now();
             let started = std::time::Instant::now();
             let mut word = [0f32; 1];
-            // The head of block l is pass (per * l).
+            // The head of block l is pass (first + per * l).
             let ready = loop {
-                if next <= per * l {
+                if next <= first + per * l {
                     if let Err(e) = submit(&mut next, &mut pending) {
                         break Err(e);
                     }
@@ -869,6 +934,12 @@ impl<'g> Qwen4Exp<'g> {
                 result = Err(e);
             }
         }
+        if no_host {
+            for x in pending.drain(..) {
+                x.wait()?;
+            }
+            waits = t3.elapsed().as_secs_f64();
+        }
         let host_time = t3.elapsed().as_secs_f64();
         let end = base + (per * blocks) as u64;
         let release = self.timeline.signal(end);
@@ -879,6 +950,7 @@ impl<'g> Qwen4Exp<'g> {
             }
         }
         drop(passes);
+        self.pending.clear();
         self.released = end;
         self.timing[1] += host_time;
         self.split[0] += waits;

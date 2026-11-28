@@ -49,7 +49,7 @@ fn main() {
         let best = m.candidates().expect("candidates")[0].0 as usize;
         out.push(best as u32);
         eprint!("{} ", best);
-        if best as u32 == tok.eos_token_id() || tok.is_special(best as u32) {
+        if std::env::var("KUNO_LLM_NO_HOST").is_err() && (best as u32 == tok.eos_token_id() || tok.is_special(best as u32)) {
             break;
         }
         m.step(best as u32).expect("step");

@@ -1,61 +1,23 @@
-//! Weights on the device in their GGUF formats (`shaders/quant.glsl` reads them): each block
-//! as stored, padded at its end to whole words.
+//! Weights on the device in their GGUF formats, exactly as stored (`shaders/quant.glsl`
+//! reads any block at any 2-byte alignment; llama.cpp's kernels read the same bytes).
 use kuno_image::engine::gpu::{Buffer, Gpu, Kernel, Step, bytes_of};
 use kuno_text::TensorType;
 
 use crate::{Matrix, Result};
 
-/// Values per block, and words per padded block (f32, f16 and bf16 in blocks of 32).
+/// Values per block, and bytes per block (f32, f16 and bf16 in blocks of 32).
 pub fn block(dtype: TensorType) -> (usize, usize) {
-    let values = match dtype {
-        TensorType::F32 | TensorType::F16 | TensorType::Bf16 => 32,
-        other => other.block_elements() as usize,
-    };
-    let bytes = match dtype {
-        TensorType::F32 => 128,
-        TensorType::F16 | TensorType::Bf16 => 64,
-        other => other.block_bytes() as usize,
-    };
-    (values, bytes.div_ceil(4))
+    match dtype {
+        TensorType::F32 => (32, 128),
+        TensorType::F16 | TensorType::Bf16 => (32, 64),
+        other => (other.block_elements() as usize, other.block_bytes() as usize),
+    }
 }
 
-
-/// `m`'s bytes with each block padded to whole words.
-pub fn padded(m: &Matrix) -> Vec<u8> {
-    let (values, words) = block(m.dtype);
-    let src = match m.dtype {
-        TensorType::F32 => 128,
-        TensorType::F16 | TensorType::Bf16 => 64,
-        other => other.block_bytes() as usize,
-    };
-    assert!(m.cols.is_multiple_of(values));
-    if src == words * 4 {
-        return m.bytes.clone();
-    }
-    let blocks = m.bytes.len() / src;
-    let mut out = vec![0u8; blocks * words * 4];
-    for (b, chunk) in m.bytes.chunks_exact(src).enumerate() {
-        out[b * words * 4..][..src].copy_from_slice(chunk);
-    }
-    out
-}
-
-/// The inverse of `padded`: padded rows of `dtype` back to GGUF bytes.
-pub fn unpadded(dtype: TensorType, bytes: &[u8]) -> Vec<u8> {
-    let (_, words) = block(dtype);
-    let src = match dtype {
-        TensorType::F32 => 128,
-        TensorType::F16 | TensorType::Bf16 => 64,
-        other => other.block_bytes() as usize,
-    };
-    if src == words * 4 {
-        return bytes.to_vec();
-    }
-    let mut out = Vec::with_capacity(bytes.len() / (words * 4) * src);
-    for b in bytes.chunks_exact(words * 4) {
-        out.extend_from_slice(&b[..src]);
-    }
-    out
+/// Bytes per row of `cols` values.
+pub fn row_bytes(dtype: TensorType, cols: usize) -> usize {
+    let (values, bytes) = block(dtype);
+    cols / values * bytes
 }
 
 /// The magnitude grids of IQ2_S, IQ3_S and IQ3_XXS, as quant.glsl's tables.
@@ -95,13 +57,26 @@ impl QMat {
             rows: m.rows / experts,
             cols: m.cols,
             experts,
-            buffer: upload(gpu, &padded(m))?,
+            buffer: upload(gpu, &m.bytes)?,
         })
     }
-    /// Words per row.
-    pub fn row_words(&self) -> usize {
-        let (values, words) = block(TensorType::from_gguf_id(self.kind).unwrap());
-        self.cols / values * words
+    /// qmv's split flags: a whole workgroup per row for few rows; 2 or 4 subgroups per row
+    /// while the matrix would give the device few workgroups.
+    fn split(&self) -> u32 {
+        let tasks = self.cols / 32;
+        if self.rows < WIDE_ROWS {
+            2
+        } else if self.rows < 2048 && tasks >= 64 {
+            4 << 16
+        } else if self.rows < 4096 && tasks >= 32 {
+            2 << 16
+        } else {
+            0
+        }
+    }
+    /// Bytes per row.
+    pub fn row_bytes(&self) -> usize {
+        row_bytes(TensorType::from_gguf_id(self.kind).unwrap(), self.cols)
     }
     /// `qmv`'s constants: rows `rows` of expert `expert`, x at float `x_off`, y at `y_off`.
     pub fn constants(&self, expert: usize, x_off: usize, y_off: usize, add: bool) -> [u32; 9] {
@@ -111,8 +86,8 @@ impl QMat {
             self.kind,
             x_off as u32,
             y_off as u32,
-            (expert * self.rows * self.row_words()) as u32,
-            add as u32 | if self.rows < WIDE_ROWS { 2 } else { 0 },
+            (expert * self.rows * self.row_bytes() / 4) as u32,
+            add as u32 | self.split(),
             0,
             0,
         ]
@@ -170,6 +145,10 @@ impl Kernels {
     pub fn rows_per_group(&self, constants: &[u32; 9]) -> usize {
         if constants[6] & 2 != 0 {
             return 1;
+        }
+        let spr = (constants[6] >> 16) & 15;
+        if spr > 1 {
+            return (128 / self.lanes / spr) as usize;
         }
         let tasks = (constants[1] / 32).max(1);
         let lpr = tasks.next_power_of_two().min(self.lanes);

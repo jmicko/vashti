@@ -41,8 +41,8 @@ uvec4 pack8(vec4 a, vec4 b) {
 void main() {
     uint lane = gl_LocalInvocationIndex, sg = gl_SubgroupID;
     uint r0 = gl_WorkGroupID.x * 128, t0 = gl_WorkGroupID.y * 64;
-    uint bv = block_values(p.kind), bw = block_words(p.kind), parts = bv / 32u;
-    uint row = p.w_word0 + (r0 + lane % 128u) * (p.cols / bv) * bw;
+    uint bv = block_values(p.kind), bw = block_bytes(p.kind), parts = bv / 32u;
+    uint row = p.w_word0 * 4u + (r0 + lane % 128u) * (p.cols / bv) * bw;
     // Lanes 128..255: token at (32 inputs per pair of lanes: half ah of them).
     uint at = (lane - 128u) / 2u, ah = lane % 2u;
     bool ain = lane >= 128u && t0 + at < p.tokens;
