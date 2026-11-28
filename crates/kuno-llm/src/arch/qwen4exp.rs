@@ -151,6 +151,7 @@ struct Scratch {
     pv: Buffer,
     part: Buffer,
     iq: Buffer,
+    graw: Buffer,
     sel: Buffer,
     cnt: Buffer,
 }
@@ -385,6 +386,7 @@ impl<'g> Qwen4Exp<'g> {
             pv: zeros(&gpu, t * D)?,
             part: zeros(&gpu, t * TOP_K * D)?,
             iq: zeros(&gpu, t * IH * ID)?,
+            graw: zeros(&gpu, t * GV * GD)?,
             sel: zeros(&gpu, t * SEL)?,
             cnt: zeros(&gpu, t)?,
         };
@@ -705,7 +707,11 @@ impl<'g> Qwen4Exp<'g> {
                 p.label("gdn conv");
                 p.conv(&s.a, &s.b, conv, hist, w, CONV, 1, true, t, w, snaps.map(|v| &v[l].conv));
                 p.label("gdn rule");
-                p.gdn(&s.b, &s.ab, prm, &s.c, state, &s.d, GV, GK, EPS, t, [w, 2 * GV, GV * GD], snaps.map(|v| &v[l].state));
+                if std::env::var("KUNO_LLM_OLD_GDN").is_ok() {
+                    p.gdn(&s.b, &s.ab, prm, &s.c, state, &s.d, GV, GK, EPS, t, [w, 2 * GV, GV * GD], snaps.map(|v| &v[l].state));
+                } else {
+                    p.gdn_fast(&s.b, &s.ab, prm, &s.c, state, &s.graw, &s.d, GV, GK, EPS, t, [w, 2 * GV, GV * GD], snaps.map(|v| &v[l].state));
+                }
                 p.label("gdn mv");
                 p.mvt(out, &s.d, 0, GV * GD, &s.blk, 0, D, t);
             }

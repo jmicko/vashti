@@ -1,0 +1,23 @@
+// GDN's output (qwen4exp): per token t and head h (workgroup), o = rmsnorm(raw) * norm *
+// sigmoid(z) (raw and z rows z_stride apart; norm [D] at params 2*heads).
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer R { float raw[]; };
+layout(set = 0, binding = 1) readonly buffer Z { float z[]; };
+layout(set = 0, binding = 2) readonly buffer P { float prm[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform Constants { uint heads; float eps; uint z_stride; } p;
+shared float red[16];
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, j = gl_LocalInvocationIndex;
+    uint at = t * p.z_stride + h * 128u + j;
+    float v = raw[at];
+    float sq = subgroupAdd(v * v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sq;
+    barrier();
+    float total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) total += red[i];
+    float inv = inversesqrt(total / 128.0 + p.eps);
+    o[at] = v * inv * prm[2u * p.heads + j] / (1.0 + exp(-z[at]));
+}

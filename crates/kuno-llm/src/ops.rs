@@ -17,6 +17,8 @@ pub struct Ops {
     pub copy: Kernel,
     pub flash: Kernel,
     pub pool: Kernel,
+    pub gdn2: Kernel,
+    pub gdnout: Kernel,
     pub qsel: Kernel,
     pub router: Kernel,
     pub word: Kernel,
@@ -66,6 +68,8 @@ impl Ops {
             copy: k(include_bytes!("../shaders/copy.spv"), 2, 6)?,
             flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
             pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
+            gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
+            gdnout: k(include_bytes!("../shaders/gdnout.spv"), 4, 3)?,
             qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 7)?,
             router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
@@ -428,6 +432,33 @@ impl<'a> Pass<'a> {
             vec![heads as u32, key_heads as u32, f(eps), 0, tokens as u32, strides[0] as u32, strides[1] as u32, strides[2] as u32, snap.is_some() as u32],
             [heads as u32, 1, 1],
         );
+    }
+    /// The gated delta rule with the state in registers (gdn2.comp), then its normalized,
+    /// gated output (gdnout.comp): raw outputs in `raw`, the result in `o` (rows like z).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_fast(
+        &mut self,
+        u: &'a Buffer,
+        ab: &'a Buffer,
+        prm: &'a Buffer,
+        z: &'a Buffer,
+        state: &'a Buffer,
+        raw: &'a Buffer,
+        o: &'a Buffer,
+        heads: usize,
+        key_heads: usize,
+        eps: f32,
+        tokens: usize,
+        strides: [usize; 3],
+        snap: Option<&'a Buffer>,
+    ) {
+        self.push(
+            &self.o.gdn2,
+            vec![u, ab, prm, state, raw, snap.unwrap_or(&self.o.dummy)],
+            vec![heads as u32, key_heads as u32, f(eps), tokens as u32, strides[0] as u32, strides[1] as u32, strides[2] as u32, snap.is_some() as u32],
+            [heads as u32, 8, 1],
+        );
+        self.push(&self.o.gdnout, vec![raw, z, prm, o], vec![heads as u32, f(eps), strides[2] as u32], [heads as u32, tokens as u32, 1]);
     }
     /// Rotary embedding of `tokens` rows (xs apart) at positions pos, pos + 1, ...
     #[allow(clippy::too_many_arguments)]

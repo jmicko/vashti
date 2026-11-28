@@ -1,0 +1,66 @@
+// Gated delta rule over `tokens` tokens in order (qwen4exp's GDN), the state in registers:
+// workgroup (h, cg) is value head h's columns [16cg, +16); subgroup c (16 lanes) is one column,
+// lane g its rows [8g, +8). Inputs as gdn.comp (u: q [key_heads][dk], k, v [heads][dv];
+// alpha/beta in ab; params a, dt). Per token: S = decay S; S += k (v - S^T k) beta; the raw
+// o = S^T q goes to raw[t*z_stride + h*D + col] (gdnout.comp normalizes and gates it). With
+// snap: the state after each token but the last also to snaps[t].
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer U { float u[]; };
+layout(set = 0, binding = 1) readonly buffer AB { float ab[]; };
+layout(set = 0, binding = 2) readonly buffer P { float prm[]; };
+layout(set = 0, binding = 3) buffer S { float state[]; };
+layout(set = 0, binding = 4) buffer O { float raw[]; };
+layout(set = 0, binding = 5) buffer Snap { float snaps[]; };
+layout(push_constant) uniform Constants {
+    uint heads; uint key_heads; float eps; uint tokens; uint u_stride; uint ab_stride; uint z_stride;
+    uint snap;
+} p;
+const uint D = 128u;
+shared float q[D], k[D];
+shared float red[16];
+void main() {
+    uint h = gl_WorkGroupID.x, kh = h % p.key_heads;
+    uint col = gl_WorkGroupID.y * 16u + gl_SubgroupID, g = gl_SubgroupInvocationID;
+    uint lane = gl_LocalInvocationIndex;
+    // This lane's 8 state values: rows 8g..8g+7 of column col.
+    uint base = h * D * D + col;
+    float s[8];
+    for (uint i = 0u; i < 8u; i++) s[i] = state[base + (8u * g + i) * D];
+    for (uint t = 0u; t < p.tokens; t++) {
+        uint ub = t * p.u_stride, abb = t * p.ab_stride;
+        // q and k of the key head, L2-normalized (q also by 1/sqrt(D)).
+        float qv = 0.0, kv = 0.0;
+        if (lane < D) qv = u[ub + kh * D + lane];
+        else kv = u[ub + p.key_heads * D + kh * D + lane - D];
+        float sq = subgroupAdd(lane < D ? qv * qv : kv * kv);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sq;
+        barrier();
+        float nq = 0.0, nk = 0.0;
+        for (uint i = 0u; i < 8u; i++) { nq += red[i]; nk += red[8u + i]; }
+        if (lane < D) q[lane] = qv * inversesqrt(nq + p.eps) * inversesqrt(float(D));
+        else k[lane - D] = kv * inversesqrt(nk + p.eps);
+        barrier();
+        float al = ab[abb + h] + prm[p.heads + h];
+        float sp = max(al, 0.0) + log(1.0 + exp(-abs(al)));
+        float decay = exp(sp * prm[h]);
+        float beta = 1.0 / (1.0 + exp(-ab[abb + p.heads + h]));
+        float v = u[ub + 2u * p.key_heads * D + h * D + col];
+        float pred = 0.0;
+        for (uint i = 0u; i < 8u; i++) pred += s[i] * k[8u * g + i];
+        pred = subgroupAdd(pred);
+        float delta = (v - pred * decay) * beta;
+        float o = 0.0;
+        for (uint i = 0u; i < 8u; i++) {
+            s[i] = s[i] * decay + k[8u * g + i] * delta;
+            o += s[i] * q[8u * g + i];
+        }
+        o = subgroupAdd(o);
+        if (g == 0u) raw[t * p.z_stride + h * D + col] = o;
+        if (p.snap > 0u && t + 1u < p.tokens)
+            for (uint i = 0u; i < 8u; i++) snaps[t * p.heads * D * D + base + (8u * g + i) * D] = s[i];
+        barrier();
+    }
+    for (uint i = 0u; i < 8u; i++) state[base + (8u * g + i) * D] = s[i];
+}
