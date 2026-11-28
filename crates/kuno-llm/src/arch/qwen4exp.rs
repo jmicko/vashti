@@ -42,6 +42,8 @@ pub const TOP_CANDIDATES: usize = 64;
 pub const MAX_BATCH: usize = 512;
 /// Logits rows a pass produces at most (a verification's).
 pub const MAX_LOGITS: usize = 16;
+/// Floats per token of the hyper-connections' low-rank values (and the injection's).
+const LOW: usize = LR + HC;
 /// Words per token of the router's output (ids, weights).
 const RS: usize = 2 * TOP_K;
 /// Words of the batch expert lists: groups (3 words each), entries, weights.
@@ -312,7 +314,7 @@ impl<'g> Qwen4Exp<'g> {
             ab: zeros(&gpu, t * 2 * GV)?,
             blk: zeros(&gpu, t * D)?,
             rl: zeros(&gpu, t * EXPERTS)?,
-            sg: zeros(&gpu, t * FF)?,
+            sg: zeros(&gpu, t * 2 * FF)?,
             su: zeros(&gpu, t * FF)?,
             sa: zeros(&gpu, t * FF)?,
             shared: zeros(&gpu, t * D)?,
@@ -504,20 +506,21 @@ impl<'g> Qwen4Exp<'g> {
     }
 
     /// Records hyper-connection `hc`'s read of `t` tokens' streams into `s.x`; its
-    /// injection weights (if any) are left in `inj` (rows 2*HC apart) at `i_off`.
-    fn hc_read<'a>(&'a self, p: &mut Pass<'a>, hc: &'a Hc, i_off: usize, t: usize) {
+    /// injection weights (if any) are left in `low` (rows `LOW` apart) at `LR`.
+    fn hc_read<'a>(&'a self, p: &mut Pass<'a>, hc: &'a Hc, t: usize) {
         let s = &self.s;
         let lw = hc.down.rows;
         p.label("hc");
         p.rmsnorm(&s.res, 0, D, &s.norm, 0, D, &hc.norm, D, HC * t, 1, EPS, HC);
-        p.mvt(&hc.down, &s.norm, 0, HC * D, &s.low, 0, lw, t);
-        p.ew(0, lw * t, &s.low, 0, &s.low, 0, &s.low2, 0, 1.0 / HC as f32);
-        if lw > LR {
-            p.indep();
-            p.copy(HC, t, &s.low, LR, lw, &s.inj, i_off, 2 * HC);
+        if t == 1 {
+            p.mv_ex(&hc.down, &s.norm, 0, &s.low, 0, LR, 1.0 / HC as f32, false);
+            p.hcup(&hc.up, &s.low, LOW, &s.norm, &s.x, D, HC, 1);
+        } else {
+            p.mvt(&hc.down, &s.norm, 0, HC * D, &s.low, 0, LOW, t);
+            p.ew(0, LOW * t, &s.low, 0, &s.low, 0, &s.low2, 0, 1.0 / HC as f32);
+            p.hcup(&hc.up, &s.low2, LOW, &s.norm, &s.x, D, HC, t);
         }
-        p.mvt(&hc.up, &s.low2, 0, lw, &s.up, 0, HC * D, t);
-        p.hcmix(&s.norm, &s.up, &s.x, D, HC, t);
+        let _ = lw;
     }
 
     /// Records block `l`'s head for `t` tokens at `pos` (`l == blocks`: the output head's),
@@ -533,12 +536,10 @@ impl<'g> Qwen4Exp<'g> {
             p.copy(HC * D * t, 1, self.h.emb.buffer(), 0, 0, &s.res, 0, 0);
         } else {
             // The previous block's FFN: host + device experts, the gated shared expert.
-            p.ew(4, D * t, self.h.eh.buffer(), 0, &s.eg, 0, &s.ffn, 0, 0.0);
-            p.gate_rows(D, t, &s.shared, &s.scal, &s.ffn);
-            p.hccomb(&s.res, &s.ffn, D, &s.inj, HC, 2 * HC, D, HC, t);
+            p.ffncomb(&s.res, self.h.eh.buffer(), &s.eg, &s.shared, &s.scal, &s.low, LR, LOW, D, HC, t);
         }
         if l == blocks {
-            self.hc_read(&mut p, &self.out_hc, 0, t);
+            self.hc_read(&mut p, &self.out_hc, t);
             p.label("output");
             for (i, &row) in logits_rows.iter().enumerate() {
                 if i > 0 {
@@ -560,7 +561,7 @@ impl<'g> Qwen4Exp<'g> {
             p.mvt(&pl.value, self.h.ple.buffer(), 0, D, &s.pv, 0, D, t);
             p.ple(&s.res, &s.pk, &s.pv, &pl.prm, &pl.conv, &pl.hist, D, HC, CONV, PLE_DILATION, EPS, t);
         }
-        self.hc_read(&mut p, &layer.attn, 0, t);
+        self.hc_read(&mut p, &layer.attn, t);
         match &layer.mixer {
             Mixer::Gdn { qkv, gate, ab, conv, prm, out, hist, state } => {
                 let w = 2 * GK * GD + GV * GD;
@@ -602,28 +603,41 @@ impl<'g> Qwen4Exp<'g> {
             }
         }
         p.label("hc");
-        p.hccomb(&s.res, &s.blk, D, &s.inj, 0, 2 * HC, D, HC, t);
-        self.hc_read(&mut p, &layer.ffn, HC, t);
+        p.hccomb(&s.res, &s.blk, D, &s.low, LR, LOW, D, HC, t);
+        self.hc_read(&mut p, &layer.ffn, t);
         p.label("router");
         p.copy(D * t, 1, &s.x, 0, 0, self.h.xh.buffer(), 0, 0);
         p.indep();
         p.mvt(&layer.router, &s.x, 0, D, &s.rl, 0, EXPERTS, t);
         p.indep();
         p.label("shared");
-        p.mvt(&layer.sh_gate, &s.x, 0, D, &s.sg, 0, FF, t);
-        p.indep();
-        p.mvt(&layer.sh_up, &s.x, 0, D, &s.su, 0, FF, t);
+        if t == 1 {
+            // Gate and up side by side; the down product takes their SwiGLU.
+            p.mv(&layer.sh_gate, 0, &s.x, 0, &s.sg, 0, false);
+            p.indep();
+            p.mv(&layer.sh_up, 0, &s.x, 0, &s.sg, FF, false);
+        } else {
+            p.mvt(&layer.sh_gate, &s.x, 0, D, &s.sg, 0, FF, t);
+            p.indep();
+            p.mvt(&layer.sh_up, &s.x, 0, D, &s.su, 0, FF, t);
+        }
         p.indep();
         p.mvt(&layer.sh_inp, &s.x, 0, D, &s.scal, 0, 1, t);
         p.label("router");
-        p.router(&s.rl, self.h.route.buffer(), EXPERTS, TOP_K, true, t, RS);
-        p.word(self.h.route.buffer(), t * RS, seq);
+        p.router(&s.rl, self.h.route.buffer(), EXPERTS, TOP_K, true, t, RS, seq);
+        if t > 1 {
+            p.word(self.h.route.buffer(), t * RS, seq);
+        }
         p.indep();
         p.label("shared");
-        p.ew(1, FF * t, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
-        p.mvt(&layer.sh_down, &s.sa, 0, FF, &s.shared, 0, D, t);
+        if t == 1 {
+            p.mv_ex(&layer.sh_down, &s.sg, 0, &s.shared, 0, 0, 0.0, true);
+        } else {
+            p.ew(1, FF * t, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
+            p.mvt(&layer.sh_down, &s.sa, 0, FF, &s.shared, 0, D, t);
+        }
         if t == 1 && !self.force_batch {
-            p.indep();
+            // (A barrier first: the experts read the router's choice.)
             p.label("experts");
             p.moe(&self.banks[l], &s.x, self.h.route.buffer(), &s.gu, &s.act, &s.eg, TOP_K);
         }

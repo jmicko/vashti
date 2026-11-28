@@ -1,0 +1,37 @@
+// The hyper-connections' up-projection and read fused (qwen4exp), per token t:
+// x[t][d] = mean over streams c of norm[t][c][d] * sigmoid(U[c*width + d] . low[t]), the
+// four rows of d dotted by one subgroup's lanes (lanes per row: subgroup / streams). U in any
+// GGUF format (quant.glsl), cols = the low rank (a multiple of 32).
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 0) readonly buffer Weights4 { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };
+layout(set = 0, binding = 4) readonly buffer N { float norm[]; };
+layout(push_constant) uniform Constants {
+    uint width; uint cols; uint kind; uint streams; uint tokens; uint x_stride;
+} p;
+#include "quant.glsl"
+
+void main() {
+    uint lpr = gl_SubgroupSize / p.streams;
+    uint d = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint t = gl_WorkGroupID.y;
+    if (d >= p.width) return;
+    uint c = gl_SubgroupInvocationID / lpr, lane = gl_SubgroupInvocationID % lpr;
+    uint bv = block_values(p.kind), bw = block_words(p.kind), parts = bv / 32u;
+    uint row = (c * p.width + d) * (p.cols / bv) * bw;
+    uint tasks = p.cols / 32u, xv = t * p.x_stride / 4u;
+    float acc = 0.0;
+    for (uint k = lane; k < tasks; k += lpr)
+        acc += dot32(p.kind, row + (k / parts) * bw, k % parts, xv + k * 8u);
+    for (uint m = lpr >> 1; m > 0u; m >>= 1) acc += subgroupShuffleXor(acc, m);
+    float v = lane == 0u ? norm[(t * p.streams + c) * p.width + d] / (1.0 + exp(-acc)) : 0.0;
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) y[t * p.width + d] = s / float(p.streams);
+}

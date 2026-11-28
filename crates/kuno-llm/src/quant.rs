@@ -104,7 +104,7 @@ impl QMat {
         self.cols / values * words
     }
     /// `qmv`'s constants: rows `rows` of expert `expert`, x at float `x_off`, y at `y_off`.
-    pub fn constants(&self, expert: usize, x_off: usize, y_off: usize, add: bool) -> [u32; 7] {
+    pub fn constants(&self, expert: usize, x_off: usize, y_off: usize, add: bool) -> [u32; 9] {
         [
             self.rows as u32,
             self.cols as u32,
@@ -113,6 +113,8 @@ impl QMat {
             y_off as u32,
             (expert * self.rows * self.row_words()) as u32,
             add as u32 | if self.rows < WIDE_ROWS { 2 } else { 0 },
+            0,
+            0,
         ]
     }
 }
@@ -139,7 +141,7 @@ impl Kernels {
         let lanes = gpu.subgroup().unwrap_or(32).clamp(8, 128);
         Ok(Self {
             lanes,
-            qmv: gpu.kernel(include_bytes!("../shaders/qmv.spv"), 4, 7, Some(lanes))?,
+            qmv: gpu.kernel(include_bytes!("../shaders/qmv.spv"), 4, 9, Some(lanes))?,
             qmm: gpu.kernel(include_bytes!("../shaders/qmm.spv"), 4, 10, Some(lanes))?,
             qmmc: if gpu.has_half8() && lanes == 16 && std::env::var("KUNO_LLM_NO_MMC").is_err() {
                 Some(gpu.kernel(include_bytes!("../shaders/qmmc.spv"), 4, 9, Some(lanes))?)
@@ -151,7 +153,7 @@ impl Kernels {
     }
     /// qmm's constants: `qmv`'s for `tokens` inputs `x_stride` floats apart, outputs
     /// `y_stride` apart.
-    pub fn batch(c: [u32; 7], tokens: usize, x_stride: usize, y_stride: usize) -> [u32; 10] {
+    pub fn batch(c: [u32; 9], tokens: usize, x_stride: usize, y_stride: usize) -> [u32; 10] {
         [c[0], c[1], c[2], c[3], c[4], c[5], c[6] & 1, tokens as u32, x_stride as u32, y_stride as u32]
     }
     /// A qmm step over `constants` (from `batch`).
@@ -165,7 +167,7 @@ impl Kernels {
         }
     }
     /// Rows a qmv workgroup takes (qmv.comp's lanes per row).
-    pub fn rows_per_group(&self, constants: &[u32; 7]) -> usize {
+    pub fn rows_per_group(&self, constants: &[u32; 9]) -> usize {
         if constants[6] & 2 != 0 {
             return 1;
         }
@@ -174,7 +176,7 @@ impl Kernels {
         (128 / lpr) as usize
     }
     /// A qmv step over `constants` (from `QMat::constants`).
-    pub fn qmv<'a>(&'a self, buffers: &'a [&'a Buffer; 4], constants: &'a [u32; 7]) -> Step<'a> {
+    pub fn qmv<'a>(&'a self, buffers: &'a [&'a Buffer; 4], constants: &'a [u32; 9]) -> Step<'a> {
         let groups = constants[0].div_ceil(self.rows_per_group(constants) as u32);
         Step {
             kernel: &self.qmv,

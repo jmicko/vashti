@@ -8,7 +8,11 @@
 // magnitude grids, little-endian bytes).
 //
 // `kind` is the GGUF type id. `wb` is the block's first word, `ib` the 32 values within the
-// block (0 for blocks of 32), `xv` the vec4 index of the first input.
+// block (0 for blocks of 32), `xv` the vec4 index of the first input. Inputs are read through
+// XV(i) (the includer may define it; by default x[i]).
+#ifndef XV
+#define XV(i) x[i]
+#endif
 
 const uint K_F32 = 0u, K_F16 = 1u, K_Q4_0 = 2u, K_Q4_1 = 3u, K_Q5_0 = 6u, K_Q5_1 = 7u,
     K_Q8_0 = 8u, K_Q2_K = 10u, K_Q3_K = 11u, K_Q4_K = 12u, K_Q5_K = 13u, K_Q6_K = 14u,
@@ -78,8 +82,8 @@ vec4 signs4(uint s) {
                 (s & 4u) != 0u ? -1.0 : 1.0, (s & 8u) != 0u ? -1.0 : 1.0);
 }
 float xsum(uint xv) { // the sum of 32 inputs
-    vec4 a = x[xv] + x[xv + 1u] + x[xv + 2u] + x[xv + 3u];
-    vec4 b = x[xv + 4u] + x[xv + 5u] + x[xv + 6u] + x[xv + 7u];
+    vec4 a = XV(xv) + XV(xv + 1u) + XV(xv + 2u) + XV(xv + 3u);
+    vec4 b = XV(xv + 4u) + XV(xv + 5u) + XV(xv + 6u) + XV(xv + 7u);
     return dot(a + b, vec4(1.0));
 }
 // Q4_K's and Q5_K's 6-bit scale and minimum `j` (scales at byte 4).
@@ -94,26 +98,26 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
     switch (kind) {
     // f32, f16 and bf16 blocks start on 16 bytes: read whole uvec4s.
     case K_F32:
-        for (uint k = 0u; k < 8u; k++) sum += dot(uintBitsToFloat(w4[(wb >> 2) + k]), x[xv + k]);
+        for (uint k = 0u; k < 8u; k++) sum += dot(uintBitsToFloat(w4[(wb >> 2) + k]), XV(xv + k));
         return sum;
     case K_F16:
         for (uint k = 0u; k < 4u; k++) {
             uvec4 v = w4[(wb >> 2) + k];
-            sum += dot(vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)), x[xv + 2u * k])
-                + dot(vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w)), x[xv + 2u * k + 1u]);
+            sum += dot(vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)), XV(xv + 2u * k))
+                + dot(vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w)), XV(xv + 2u * k + 1u));
         }
         return sum;
     case K_BF16:
         for (uint k = 0u; k < 4u; k++) {
             uvec4 v = w4[(wb >> 2) + k];
             sum += dot(vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xffff0000u),
-                            uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xffff0000u)), x[xv + 2u * k])
+                            uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xffff0000u)), XV(xv + 2u * k))
                 + dot(vec4(uintBitsToFloat(v.z << 16), uintBitsToFloat(v.z & 0xffff0000u),
-                           uintBitsToFloat(v.w << 16), uintBitsToFloat(v.w & 0xffff0000u)), x[xv + 2u * k + 1u]);
+                           uintBitsToFloat(v.w << 16), uintBitsToFloat(v.w & 0xffff0000u)), XV(xv + 2u * k + 1u));
         }
         return sum;
     case K_Q8_0:
-        for (uint k = 0u; k < 8u; k++) sum += dot(sbytes4(u32at(wb, 2u + 4u * k)), x[xv + k]);
+        for (uint k = 0u; k < 8u; k++) sum += dot(sbytes4(u32at(wb, 2u + 4u * k)), XV(xv + k));
         return sum * h16(wb, 0u);
     case K_Q4_0:
     case K_IQ4_NL: {
@@ -128,15 +132,15 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
                 a -= 8.0;
                 b -= 8.0;
             }
-            lo += dot(a, x[xv + k]);
-            hi += dot(b, x[xv + 4u + k]);
+            lo += dot(a, XV(xv + k));
+            hi += dot(b, XV(xv + 4u + k));
         }
         return (lo + hi) * h16(wb, 0u);
     }
     case K_Q4_1: {
         for (uint k = 0u; k < 4u; k++) {
             uint v = w[wb + 1u + k];
-            sum += dot(nib_lo(v), x[xv + k]) + dot(nib_hi(v), x[xv + 4u + k]);
+            sum += dot(nib_lo(v), XV(xv + k)) + dot(nib_hi(v), XV(xv + 4u + k));
         }
         return sum * h16(wb, 0u) + h16(wb, 2u) * xsum(xv);
     }
@@ -152,7 +156,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
                            (qh >> (18u + 4u * k)) & 1u, (qh >> (19u + 4u * k)) & 1u);
             vec4 a = nib_lo(v) + 16.0 * hl, b = nib_hi(v) + 16.0 * hh;
             if (!one) { a -= 16.0; b -= 16.0; }
-            sum += dot(a, x[xv + k]) + dot(b, x[xv + 4u + k]);
+            sum += dot(a, XV(xv + k)) + dot(b, XV(xv + 4u + k));
         }
         if (one) return sum * h16(wb, 0u) + h16(wb, 2u) * xsum(xv);
         return sum * h16(wb, 0u);
@@ -164,7 +168,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
             for (uint b = 0u; b < 4u; b++) {
                 uint c = byte_of(v, b);
                 vec4 q = vec4(c & 3u, (c >> 2) & 3u, (c >> 4) & 3u, c >> 6) - 1.0;
-                sum += dot(q, x[xv + 4u * k + b]);
+                sum += dot(q, XV(xv + 4u * k + b));
             }
         }
         return sum * h16(wb, 0u);
@@ -180,10 +184,10 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
                 uint v = w[wb + 4u + half_ * 8u + part * 4u + k];
                 vec4 q = vec4((v >> (2u * j)) & 3u, (v >> (8u + 2u * j)) & 3u,
                               (v >> (16u + 2u * j)) & 3u, (v >> (24u + 2u * j)) & 3u);
-                s += dot(q, x[xv + part * 4u + k]);
+                s += dot(q, XV(xv + part * 4u + k));
             }
-            float xs = dot(x[xv + part * 4u] + x[xv + part * 4u + 1u] + x[xv + part * 4u + 2u]
-                           + x[xv + part * 4u + 3u], vec4(1.0));
+            float xs = dot(XV(xv + part * 4u) + XV(xv + part * 4u + 1u) + XV(xv + part * 4u + 2u)
+                           + XV(xv + part * 4u + 3u), vec4(1.0));
             total += d * float(sc & 15u) * s - dmin * float(sc >> 4) * xs;
         }
         return total;
@@ -204,7 +208,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
                 vec4 q = vec4((v >> (2u * j)) & 3u, (v >> (8u + 2u * j)) & 3u,
                               (v >> (16u + 2u * j)) & 3u, (v >> (24u + 2u * j)) & 3u);
                 q -= 4.0 * (1.0 - bit4(hm, m));
-                s += dot(q, x[xv + part * 4u + k]);
+                s += dot(q, XV(xv + part * 4u + k));
             }
             total += sc * s;
         }
@@ -215,7 +219,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
         uvec2 sm = scale_min(wb, ib);
         for (uint k = 0u; k < 8u; k++) {
             uint v = w[wb + 4u + group * 8u + k] >> shift;
-            sum += dot(nib_lo(v), x[xv + k]);
+            sum += dot(nib_lo(v), XV(xv + k));
         }
         return h16(wb, 0u) * float(sm.x) * sum - h16(wb, 2u) * float(sm.y) * xsum(xv);
     }
@@ -225,7 +229,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
         for (uint k = 0u; k < 8u; k++) {
             uint v = w[wb + 12u + group * 8u + k] >> (4u * nib);
             uint h = w[wb + 4u + k];
-            sum += dot(nib_lo(v) + 16.0 * bit4(h, hb), x[xv + k]);
+            sum += dot(nib_lo(v) + 16.0 * bit4(h, hb), XV(xv + k));
         }
         return h16(wb, 0u) * float(sm.x) * sum - h16(wb, 2u) * float(sm.y) * xsum(xv);
     }
@@ -237,7 +241,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
             uint lo = w[wb + half_ * 16u + (quarter & 1u) * 8u + k] >> (4u * (quarter >> 1));
             uint hi = w[wb + 32u + half_ * 8u + k] >> (2u * quarter);
             vec4 q = nib_lo(lo) + 16.0 * vec4(hi & 3u, (hi >> 8) & 3u, (hi >> 16) & 3u, (hi >> 24) & 3u) - 32.0;
-            float v = dot(q, x[xv + k]);
+            float v = dot(q, XV(xv + k));
             if (k < 4u) s0 += v; else s1 += v;
         }
         uint sc = u16at(wb, 192u + half_ * 8u + quarter * 2u);
@@ -252,7 +256,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
             uint v = w[wb + 2u + ib * 4u + q];
             vec4 lo = vec4(IQ4NL[v & 15u], IQ4NL[(v >> 8) & 15u], IQ4NL[(v >> 16) & 15u], IQ4NL[(v >> 24) & 15u]);
             vec4 hi = vec4(IQ4NL[(v >> 4) & 15u], IQ4NL[(v >> 12) & 15u], IQ4NL[(v >> 20) & 15u], IQ4NL[v >> 28]);
-            sum += dot(lo, x[xv + q]) + dot(hi, x[xv + 4u + q]);
+            sum += dot(lo, XV(xv + q)) + dot(hi, XV(xv + 4u + q));
         }
         return sum * h16(wb, 0u) * float(ls);
     }
@@ -264,7 +268,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
             uint sg = code | ((bitCount(code) & 1u) << 7);
             uint g0 = grid3x[u8at(wb, 2u + ib * 8u + 2u * l)];
             uint g1 = grid3x[u8at(wb, 3u + ib * 8u + 2u * l)];
-            sum += dot(bytes4(g0) * signs4(sg), x[xv + 2u * l]) + dot(bytes4(g1) * signs4(sg >> 4), x[xv + 2u * l + 1u]);
+            sum += dot(bytes4(g0) * signs4(sg), XV(xv + 2u * l)) + dot(bytes4(g1) * signs4(sg >> 4), XV(xv + 2u * l + 1u));
         }
         return sum * h16(wb, 0u) * (0.5 + float(word >> 28)) * 0.5;
     }
@@ -277,7 +281,7 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
             uint a = grid3s[u8at(wb, first) | ((high << (8u - 2u * o)) & 256u)];
             uint b = grid3s[u8at(wb, first + 1u) | ((high << (7u - 2u * o)) & 256u)];
             uint sg = u8at(wb, 74u + ib * 4u + o);
-            sum += dot(bytes4(a) * signs4(sg), x[xv + 2u * o]) + dot(bytes4(b) * signs4(sg >> 4), x[xv + 2u * o + 1u]);
+            sum += dot(bytes4(a) * signs4(sg), XV(xv + 2u * o)) + dot(bytes4(b) * signs4(sg >> 4), XV(xv + 2u * o + 1u));
         }
         return sum * h16(wb, 0u) * float(1u + 2u * sub);
     }
@@ -288,8 +292,8 @@ float dot32(uint kind, uint wb, uint ib, uint xv) {
         for (uint o = 0u; o < 4u; o++) {
             uint idx = u8at(wb, 2u + ib * 4u + o) | ((qh << (8u - 2u * o)) & 0x300u);
             uint sg = u8at(wb, 34u + ib * 4u + o);
-            float v = dot(bytes4(grid2[2u * idx]) * signs4(sg), x[xv + 2u * o])
-                + dot(bytes4(grid2[2u * idx + 1u]) * signs4(sg >> 4), x[xv + 2u * o + 1u]);
+            float v = dot(bytes4(grid2[2u * idx]) * signs4(sg), XV(xv + 2u * o))
+                + dot(bytes4(grid2[2u * idx + 1u]) * signs4(sg >> 4), XV(xv + 2u * o + 1u));
             if (o < 2u) s0 += v; else s1 += v;
         }
         return h16(wb, 0u) * 0.25 * ((0.5 + float(sc & 15u)) * s0 + (0.5 + float(sc >> 4)) * s1);

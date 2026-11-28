@@ -1,7 +1,9 @@
 // y[y_off + r] (+)= W[r] . x[x_off..] for rows r < rows of one weight (any GGUF format,
 // quant.glsl), one token: one subgroup per row, several rows per workgroup.
 // w_word0: the weight's first word in the buffer (an expert's rows within a stacked tensor).
-// flags: 1 adds into y; 2 gives each row a whole workgroup (matrices of few rows). Rows past 65535 workgroups continue on the grid's second axis.
+// flags: 1 adds into y; 2 gives each row a whole workgroup (matrices of few rows); 4: rows
+// below act_rows write silu(v * act_scale); 8: the input is SwiGLU of x (silu(x[i]) *
+// x[i + cols], x_off at the gate half). Rows past 65535 workgroups continue on the grid's second axis.
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
@@ -14,7 +16,14 @@ layout(set = 0, binding = 2) buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };
 layout(push_constant) uniform Constants {
     uint rows; uint cols; uint kind; uint x_off; uint y_off; uint w_word0; uint flags;
+    uint act_rows; float act_scale;
 } p;
+vec4 glu_in(uint i) {
+    if ((p.flags & 8u) == 0u) return x[i];
+    vec4 g = x[i], u = x[i + p.cols / 4u];
+    return g / (1.0 + exp(-g)) * u;
+}
+#define XV(i) glu_in(i)
 #include "quant.glsl"
 
 shared float wide_part[32];
@@ -58,6 +67,7 @@ void main() {
     }
     if (live && (wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID % lpr) == 0u) {
         uint ya = p.y_off + r;
+        if ((p.flags & 4u) != 0u && r < p.act_rows) { float a = v * p.act_scale; v = a / (1.0 + exp(-a)); }
         y[ya] = (p.flags & 1u) != 0u ? y[ya] + v : v;
     }
 }

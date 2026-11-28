@@ -43,6 +43,20 @@ fn main() {
         let scale = want.iter().map(|v| v.abs()).fold(0.0, f64::max);
         let d = |v: &[f32]| v.iter().zip(&want).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0.0, f64::max);
         let ab = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        for n in [1usize, 3, 5] {
+            let ch: Vec<(usize, f32)> = (0..n).map(|k| (k * 37 + 5, 0.1)).collect();
+            for _ in 0..3 {
+                bank.host_sum(&ch, &x);
+            }
+            let reps = 50;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                std::hint::black_box(bank.host_sum(&ch, &x));
+            }
+            let per = t.elapsed().as_secs_f64() / reps as f64;
+            let bytes: usize = ch.iter().map(|(e, _)| { let h = bank.host[*e].as_ref().unwrap(); h.gate.bytes.len() + h.up.bytes.len() + h.down.bytes.len() }).sum();
+            println!("block {l}: {n} experts in {:.3} ms ({:.1} GB/s)", per * 1e3, bytes as f64 / per / 1e9);
+        }
         println!("block {l} ({:?}/{:?}): sum vs batch {ab:.2e}; vs f64: sum {:.2e}, batch {:.2e} (of {scale:.3})", bank.gkind, bank.dkind, d(&a), d(&b));
     }
 }

@@ -1,0 +1,22 @@
+// A block's FFN output joined to the streams (qwen4exp), per token t:
+// out[d] = eh[t][d] + eg[t][d] + shared[t][d] * sigmoid(scal[t]);
+// res[t][c][d] += out[d] * 2*sigmoid(inj[t*i_stride + i_off + c] / streams).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer R { float res[]; };
+layout(set = 0, binding = 1) readonly buffer EH { float eh[]; };
+layout(set = 0, binding = 2) readonly buffer EG { float eg[]; };
+layout(set = 0, binding = 3) readonly buffer SH { float sh[]; };
+layout(set = 0, binding = 4) readonly buffer SC { float scal[]; };
+layout(set = 0, binding = 5) readonly buffer I { float inj[]; };
+layout(push_constant) uniform Constants { uint width; uint streams; uint tokens; uint i_off; uint i_stride; } p;
+float sigm(float v) { return 1.0 / (1.0 + exp(-v)); }
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint per = p.width * p.streams;
+    if (i >= per * p.tokens) return;
+    uint t = i / per, c = (i % per) / p.width, d = i % p.width;
+    uint o = t * p.width + d;
+    float out_ = eh[o] + eg[o] + sh[o] * sigm(scal[t]);
+    res[i] += out_ * 2.0 * sigm(inj[p.i_off + t * p.i_stride + c] / float(p.streams));
+}

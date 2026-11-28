@@ -24,6 +24,8 @@ pub struct Ops {
     pub ksum: Kernel,
     pub glu: Kernel,
     pub topk: Kernel,
+    pub hcup: Kernel,
+    pub ffncomb: Kernel,
 }
 
 impl Ops {
@@ -49,6 +51,8 @@ impl Ops {
             ksum: k(include_bytes!("../shaders/ksum.spv"), 4, 4)?,
             glu: k(include_bytes!("../shaders/glu.spv"), 2, 2)?,
             topk: k(include_bytes!("../shaders/topk.spv"), 2, 5)?,
+            hcup: gpu.kernel(include_bytes!("../shaders/hcup.spv"), 5, 6, lanes)?,
+            ffncomb: k(include_bytes!("../shaders/ffncomb.spv"), 6, 5)?,
         })
     }
 }
@@ -99,7 +103,8 @@ impl<'a> Pass<'a> {
                 groups: o.groups,
             })
             .collect();
-        (steps, self.ops.iter().map(|o| o.independent).collect())
+        let all = std::env::var("KUNO_LLM_NO_BARRIERS").is_ok();
+        (steps, self.ops.iter().map(|o| o.independent || all).collect())
     }
     /// Runs the pass and waits for it (profiled, when profiling).
     pub fn run(&self, gpu: &Gpu) -> Result<()> {
@@ -151,6 +156,45 @@ impl<'a> Pass<'a> {
         let c = m.constants(e, x_off, y_off, add);
         let per = self.o.q.rows_per_group(&c);
         self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
+    }
+    /// `mv` with an epilogue: rows below `act_rows` become silu(v * act_scale) (`act_rows`
+    /// > 0), and/or the input is the SwiGLU of x (`glu`: gate at x_off, up `cols` after).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mv_ex(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize, act_rows: usize, act_scale: f32, glu: bool) {
+        let mut c = m.constants(0, x_off, y_off, false);
+        if act_rows > 0 {
+            c[6] |= 4;
+            c[7] = act_rows as u32;
+            c[8] = f(act_scale);
+        }
+        if glu {
+            c[6] |= 8;
+        }
+        let per = self.o.q.rows_per_group(&c);
+        self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
+    }
+    /// The hyper-connections' up-projection fused with their read (hcup.comp): x rows of
+    /// `low` (`xs` apart) through `up` ([streams*width][low rank]) and `norm` into `y`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hcup(&mut self, up: &'a QMat, low: &'a Buffer, xs: usize, norm: &'a Buffer, y: &'a Buffer, width: usize, streams: usize, tokens: usize) {
+        let per = (128 / self.o.q.lanes) as usize;
+        self.push(
+            &self.o.hcup,
+            vec![&up.buffer, low, y, &self.o.q.tables, norm],
+            vec![width as u32, up.cols as u32, up.kind, streams as u32, tokens as u32, xs as u32],
+            [width.div_ceil(per) as u32, tokens as u32, 1],
+        );
+    }
+    /// A block's FFN output (host + device experts + gated shared expert) joined to the
+    /// streams (ffncomb.comp), injection weights at inj[t*i_stride + i_off].
+    #[allow(clippy::too_many_arguments)]
+    pub fn ffncomb(&mut self, res: &'a Buffer, eh: &'a Buffer, eg: &'a Buffer, shared: &'a Buffer, scal: &'a Buffer, inj: &'a Buffer, i_off: usize, i_stride: usize, width: usize, streams: usize, tokens: usize) {
+        self.push(
+            &self.o.ffncomb,
+            vec![res, eh, eg, shared, scal, inj],
+            vec![width as u32, streams as u32, tokens as u32, i_off as u32, i_stride as u32],
+            groups(width * streams * tokens, 256),
+        );
     }
     /// `mv` for `tokens` inputs (rows `xs` floats apart) into rows `ys` apart.
     #[allow(clippy::too_many_arguments)]
@@ -343,11 +387,11 @@ impl<'a> Pass<'a> {
     /// The router's choice for `tokens` (logits rows n apart) into `out`: per token `stride`
     /// words (ids, weights).
     #[allow(clippy::too_many_arguments)]
-    pub fn router(&mut self, logits: &'a Buffer, out: &'a Buffer, n: usize, k: usize, normalize: bool, tokens: usize, stride: usize) {
+    pub fn router(&mut self, logits: &'a Buffer, out: &'a Buffer, n: usize, k: usize, normalize: bool, tokens: usize, stride: usize, seq: u32) {
         self.push(
             &self.o.router,
             vec![logits, out],
-            vec![n as u32, k as u32, normalize as u32, 0, 0, 0, stride as u32],
+            vec![n as u32, k as u32, normalize as u32, 0, 0, if tokens == 1 { seq } else { 0 }, stride as u32],
             [tokens as u32, 1, 1],
         );
     }
