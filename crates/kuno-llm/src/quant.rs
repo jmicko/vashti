@@ -94,10 +94,13 @@ impl QMat {
             x_off as u32,
             y_off as u32,
             (expert * self.rows * self.row_words()) as u32,
-            add as u32,
+            add as u32 | if self.rows < WIDE_ROWS { 2 } else { 0 },
         ]
     }
 }
+
+/// Matrices of fewer rows give each row a whole workgroup.
+pub const WIDE_ROWS: usize = 256;
 
 /// The product kernels.
 pub struct Kernels {
@@ -117,7 +120,7 @@ impl Kernels {
     }
     /// A qmv step over `constants` (from `QMat::constants`).
     pub fn qmv<'a>(&'a self, buffers: &'a [&'a Buffer; 4], constants: &'a [u32; 7]) -> Step<'a> {
-        let rows_per_group = 128 / self.lanes;
+        let rows_per_group = if constants[6] & 2 != 0 { 1 } else { 128 / self.lanes };
         let groups = constants[0].div_ceil(rows_per_group);
         Step {
             kernel: &self.qmv,

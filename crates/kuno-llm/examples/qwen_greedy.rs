@@ -22,6 +22,12 @@ fn main() {
     }
     eprintln!("prompt {:.1}s", t1.elapsed().as_secs_f64());
     let mut out = Vec::new();
+    m.timing = [0.0; 2];
+    m.host_count.store(0, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("slots per block {}", m.capacity);
+    if std::env::var("PROFILE").is_ok() {
+        *kuno_llm::ops::PROFILE.lock().unwrap() = Some(Default::default());
+    }
     let t2 = std::time::Instant::now();
     for _ in 0..n {
         let logits = m.logits().expect("logits");
@@ -38,6 +44,13 @@ fn main() {
         }
         m.step(best as u32).expect("step");
     }
-    eprintln!("\n{} tokens in {:.1}s", out.len(), t2.elapsed().as_secs_f64());
+    eprintln!("\n{} tokens in {:.1}s; device {:.2}s, host experts {:.2}s ({} runs)", out.len(), t2.elapsed().as_secs_f64(), m.timing[0], m.timing[1], m.host_count.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some(map) = kuno_llm::ops::PROFILE.lock().unwrap().as_ref() {
+        let total: f64 = map.values().map(|v| v.0).sum();
+        for (k, (t, c)) in map {
+            eprintln!("{k:12} {:8.2} ms/token  ({c} steps)", t / 1e6 / out.len() as f64);
+        }
+        eprintln!("total {:.2} ms/token", total / 1e6 / out.len() as f64);
+    }
     println!("{}", tok.decode(&out).unwrap_or_default());
 }

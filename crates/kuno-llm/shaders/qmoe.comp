@@ -1,0 +1,56 @@
+// The routed experts held on the device, one token (any GGUF formats, quant.glsl).
+// Each slot of the bank is one expert's record: gate rows [ff][d], up rows [ff][d] (from
+// up_off words), down rows [d][ff] (from down_off words), each in its padded GGUF layout.
+// route: ids [used], weights [used] (router.comp's); slot [experts]: the expert's slot, or
+// 0xffffffff when it is not on the device.
+// mode 0: workgroup y = choice k; row r < 2ff (gate rows, then up) . x into y[k*2ff + r].
+// mode 1: row r < d: sum over the chosen experts on the device of weight_k *
+//   (down row r . x[k*ff ..]) into y[r].
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };
+layout(set = 0, binding = 4) readonly buffer Route { uint route[]; };
+layout(set = 0, binding = 5) readonly buffer Slot { uint slot[]; };
+layout(push_constant) uniform Constants {
+    uint mode; uint gkind; uint dkind; uint ff; uint d; uint used; uint rec_words;
+    uint up_off; uint down_off;
+} p;
+#include "quant.glsl"
+
+float row_dot(uint kind, uint row, uint cols, uint xv) {
+    uint bv = block_values(kind), bw = block_words(kind), parts = bv / 32u;
+    uint tasks = cols / 32u;
+    float acc = 0.0;
+    for (uint t = gl_SubgroupInvocationID; t < tasks; t += gl_SubgroupSize)
+        acc += dot32(kind, row + (t / parts) * bw, t % parts, xv + t * 8u);
+    return subgroupAdd(acc);
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (p.mode == 0u) {
+        if (r >= 2u * p.ff) return;
+        uint k = gl_WorkGroupID.y, sl = slot[route[k]];
+        if (sl == 0xffffffffu) return;
+        uint grw = p.d / block_values(p.gkind) * block_words(p.gkind);
+        uint row = sl * p.rec_words + (r < p.ff ? r * grw : p.up_off + (r - p.ff) * grw);
+        float v = row_dot(p.gkind, row, p.d, 0u);
+        if (gl_SubgroupInvocationID == 0u) y[k * 2u * p.ff + r] = v;
+    } else {
+        if (r >= p.d) return;
+        uint drw = p.ff / block_values(p.dkind) * block_words(p.dkind);
+        float total = 0.0;
+        for (uint k = 0u; k < p.used; k++) {
+            uint sl = slot[route[k]];
+            if (sl == 0xffffffffu) continue;
+            total += uintBitsToFloat(route[p.used + k])
+                * row_dot(p.dkind, sl * p.rec_words + p.down_off + r * drw, p.ff, k * p.ff / 4u);
+        }
+        if (gl_SubgroupInvocationID == 0u) y[r] = total;
+    }
+}

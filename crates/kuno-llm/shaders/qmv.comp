@@ -1,7 +1,7 @@
 // y[y_off + r] (+)= W[r] . x[x_off..] for rows r < rows of one weight (any GGUF format,
 // quant.glsl), one token: one subgroup per row, several rows per workgroup.
 // w_word0: the weight's first word in the buffer (an expert's rows within a stacked tensor).
-// flags: 1 adds into y. Rows past 65535 workgroups continue on the grid's second axis.
+// flags: 1 adds into y; 2 gives each row a whole workgroup (matrices of few rows). Rows past 65535 workgroups continue on the grid's second axis.
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
@@ -15,15 +15,19 @@ layout(push_constant) uniform Constants {
 } p;
 #include "quant.glsl"
 
+shared float wide_part[32];
+
 void main() {
     uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    uint r = group * gl_NumSubgroups + gl_SubgroupID;
+    bool wide = (p.flags & 2u) != 0u;
+    uint r = wide ? group : group * gl_NumSubgroups + gl_SubgroupID;
     if (r >= p.rows) return;
     uint bv = block_values(p.kind), bw = block_words(p.kind), parts = bv / 32u;
     uint row = p.w_word0 + r * (p.cols / bv) * bw;
     uint tasks = p.cols / 32u, xv = p.x_off / 4u;
     float acc = 0.0, acc2 = 0.0;
-    uint t = gl_SubgroupInvocationID, width = gl_SubgroupSize;
+    uint t = wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID;
+    uint width = wide ? gl_WorkGroupSize.x : gl_SubgroupSize;
     for (; t + width < tasks; t += 2u * width) {
         acc += dot32(p.kind, row + (t / parts) * bw, t % parts, xv + t * 8u);
         uint u = t + width;
@@ -31,7 +35,13 @@ void main() {
     }
     if (t < tasks) acc += dot32(p.kind, row + (t / parts) * bw, t % parts, xv + t * 8u);
     float v = subgroupAdd(acc + acc2);
-    if (gl_SubgroupInvocationID == 0u) {
+    if (wide) {
+        if (gl_SubgroupInvocationID == 0u) wide_part[gl_SubgroupID] = v;
+        barrier();
+        v = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; g++) v += wide_part[g];
+    }
+    if ((wide ? gl_LocalInvocationIndex : gl_SubgroupInvocationID) == 0u) {
         uint ya = p.y_off + r;
         y[ya] = (p.flags & 1u) != 0u ? y[ya] + v : v;
     }

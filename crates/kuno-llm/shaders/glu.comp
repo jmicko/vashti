@@ -1,0 +1,13 @@
+// SwiGLU of `count` gate|up rows: y[k*ff + i] = silu(x[k*2ff + i]) * x[k*2ff + ff + i].
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Y { float y[]; };
+layout(push_constant) uniform Constants { uint ff; uint count; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.ff * p.count) return;
+    uint k = i / p.ff, j = i % p.ff;
+    float g = x[k * 2u * p.ff + j];
+    y[i] = g / (1.0 + exp(-g)) * x[k * 2u * p.ff + p.ff + j];
+}

@@ -8,6 +8,8 @@ use kuno_text::{GgufFile, GgufLimits, MetadataValue, TensorType};
 pub mod arch {
     pub mod qwen4exp;
 }
+pub mod cpu;
+pub mod experts;
 pub mod ops;
 pub mod quant;
 
@@ -101,6 +103,19 @@ impl Gguf {
             row_bytes,
             bytes,
         })
+    }
+    /// Weights of one type and width stacked (their rows one after another).
+    pub fn concat(&self, names: &[&str]) -> Result<Matrix> {
+        let mut m = self.matrix(names[0])?;
+        for n in &names[1..] {
+            let o = self.matrix(n)?;
+            if o.dtype != m.dtype || o.cols != m.cols {
+                return Err("model_file_invalid");
+            }
+            m.rows += o.rows;
+            m.bytes.extend_from_slice(&o.bytes);
+        }
+        Ok(m)
     }
     /// A small weight decoded to f32 (norms, biases).
     pub fn vector(&self, name: &str) -> Result<Vec<f32>> {

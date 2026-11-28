@@ -196,6 +196,20 @@ pub struct Timeline {
     semaphore: vk::Semaphore,
 }
 impl Timeline {
+    /// Sets it to `value` from the host (passes waiting for it start).
+    pub fn signal(&self, value: u64) -> Result<(), &'static str> {
+        // SAFETY: the semaphore is alive; signalling a timeline from the host is allowed.
+        unsafe {
+            check(
+                self.core.device.signal_semaphore(
+                    &vk::SemaphoreSignalInfo::default()
+                        .semaphore(self.semaphore)
+                        .value(value),
+                ),
+                "gpu_failed",
+            )
+        }
+    }
     /// Its current value.
     pub fn value(&self) -> Result<u64, &'static str> {
         // SAFETY: the semaphore is alive.

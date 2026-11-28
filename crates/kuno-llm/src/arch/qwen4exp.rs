@@ -8,7 +8,8 @@ use kuno_text::ops::{PleHashConfig, PleTokenHistory};
 
 use crate::ops::{Ops, Pass};
 use crate::quant::{QMat, upload};
-use crate::{Gguf, Matrix, Result};
+use crate::experts::{Bank, Names, record_bytes};
+use crate::{Gguf, Result};
 
 const HC: usize = 4;
 const D: usize = 2560;
@@ -33,20 +34,22 @@ const BUDGET: usize = 2048;
 // PLE
 const PLE_DIM: usize = 160;
 const PLE_DILATION: usize = 3;
+/// Device memory kept free after the expert banks.
+const RESERVE: u64 = 1536 << 20;
 
 struct Hc {
     norm: Buffer,
+    /// down rows [LR], then (with injection) the injection's [HC]
     down: QMat,
     up: QMat,
-    inject: Option<QMat>,
 }
 
 enum Mixer {
     Gdn {
         qkv: QMat,
         gate: QMat,
-        alpha: QMat,
-        beta: QMat,
+        /// alpha rows [48], beta rows [48]
+        ab: QMat,
         conv: Buffer,
         /// a [48], dt [48], norm [128]
         prm: Buffer,
@@ -77,13 +80,6 @@ struct Layer {
     sh_up: QMat,
     sh_down: QMat,
     sh_inp: QMat,
-}
-
-/// A routed expert's three weights in host memory: gate and up [ff][d], down [d][ff].
-struct HostExpert {
-    gate: Matrix,
-    up: Matrix,
-    down: Matrix,
 }
 
 struct Ple {
@@ -118,6 +114,9 @@ struct Scratch {
     shared: Buffer,
     scal: Buffer,
     ffn: Buffer,
+    gu: Buffer,
+    act: Buffer,
+    eg: Buffer,
     pk: Buffer,
     pv: Buffer,
     logits_attn: Buffer,
@@ -148,8 +147,17 @@ pub struct Qwen4Exp<'g> {
     vocab: usize,
     max_positions: usize,
     pos: usize,
-    /// Per block the routed experts, read on first use (host memory).
-    experts: Vec<Vec<std::sync::OnceLock<HostExpert>>>,
+    /// Per block its routed experts (device bank and host).
+    banks: Vec<Bank>,
+    /// Seconds in device passes and in the host's experts, and host experts run.
+    pub timing: [f64; 2],
+    pub host_count: std::sync::atomic::AtomicUsize,
+    /// The passes' timeline (the host releases each block's pass) and its value; the
+    /// router's last sequence word.
+    timeline: kuno_image::engine::gpu::Timeline,
+    released: u64,
+    seq: u32,
+    pub capacity: usize,
 }
 
 fn floats(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
@@ -169,11 +177,13 @@ impl<'g> Qwen4Exp<'g> {
         let mat = |name: &str| -> Result<QMat> { QMat::upload(&gpu, &g.matrix(name)?, 1) };
         let vecb = |name: &str| -> Result<Buffer> { floats(&gpu, &g.vector(name)?) };
         let hc = |base: &str, inject: bool| -> Result<Hc> {
+            let down = format!("{base}_down.weight");
+            let inj = format!("{base}_inject.weight");
+            let names: Vec<&str> = if inject { vec![&down, &inj] } else { vec![&down] };
             Ok(Hc {
                 norm: vecb(&format!("{base}_norm.weight"))?,
-                down: mat(&format!("{base}_down.weight"))?,
+                down: QMat::upload(&gpu, &g.concat(&names)?, 1)?,
                 up: mat(&format!("{base}_up.weight"))?,
-                inject: if inject { Some(mat(&format!("{base}_inject.weight"))?) } else { None },
             })
         };
         let blocks = g.uint(".block_count")?;
@@ -201,8 +211,7 @@ impl<'g> Qwen4Exp<'g> {
                 Mixer::Gdn {
                     qkv: mat(&format!("{b}attn_qkv.weight"))?,
                     gate: mat(&format!("{b}attn_gate.weight"))?,
-                    alpha: mat(&format!("{b}ssm_alpha.weight"))?,
-                    beta: mat(&format!("{b}ssm_beta.weight"))?,
+                    ab: QMat::upload(&gpu, &g.concat(&[&format!("{b}ssm_alpha.weight"), &format!("{b}ssm_beta.weight")])?, 1)?,
                     conv: vecb(&format!("{b}ssm_conv1d.weight"))?,
                     prm: floats(&gpu, &prm)?,
                     out: mat(&format!("{b}ssm_out.weight"))?,
@@ -262,7 +271,7 @@ impl<'g> Qwen4Exp<'g> {
         let s = Scratch {
             res: zeros(&gpu, HC * D)?,
             norm: zeros(&gpu, HC * D)?,
-            low: zeros(&gpu, LR)?,
+            low: zeros(&gpu, LR + HC)?,
             low2: zeros(&gpu, LR)?,
             up: zeros(&gpu, HC * D)?,
             x: zeros(&gpu, D)?,
@@ -280,6 +289,9 @@ impl<'g> Qwen4Exp<'g> {
             shared: zeros(&gpu, D)?,
             scal: zeros(&gpu, 4)?,
             ffn: zeros(&gpu, D)?,
+            gu: zeros(&gpu, TOP_K * 2 * FF)?,
+            act: zeros(&gpu, TOP_K * FF)?,
+            eg: zeros(&gpu, D)?,
             pk: zeros(&gpu, HC * D)?,
             pv: zeros(&gpu, D)?,
             logits_attn: zeros(&gpu, QH * max_positions)?,
@@ -288,16 +300,35 @@ impl<'g> Qwen4Exp<'g> {
             emb: gpu.mapped((HC * D * 4) as u64)?,
             ple: gpu.mapped((D * 4) as u64)?,
             xh: gpu.mapped((D * 4) as u64)?,
-            route: gpu.mapped((2 * TOP_K * 4) as u64)?,
+            route: gpu.mapped(((2 * TOP_K + 1) * 4) as u64)?,
             eh: gpu.mapped((D * 4) as u64)?,
             logits: gpu.mapped((vocab * 4) as u64)?,
         };
-        let experts = (0..blocks)
-            .map(|_| (0..EXPERTS).map(|_| std::sync::OnceLock::new()).collect())
+        let timeline = gpu.timeline()?;
+        let out_hc = hc("output_hc", false)?;
+        let output = mat("output.weight")?;
+        // The device's memory left (less a reserve) holds the same number of experts per block.
+        let names: Vec<Names> = (0..blocks)
+            .map(|l| Names {
+                gate: format!("blk.{l}.ffn_gate_exps.weight"),
+                up: format!("blk.{l}.ffn_up_exps.weight"),
+                down: format!("blk.{l}.ffn_down_exps.weight"),
+            })
             .collect();
+        let per_set: usize = names.iter().map(|n| record_bytes(g, n)).sum::<Result<usize>>()?;
+        let free = gpu.free_memory().unwrap_or(0).saturating_sub(RESERVE) as usize;
+        let capacity = std::env::var("KUNO_LLM_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(free / per_set)
+            .min(EXPERTS);
+        let banks = names
+            .iter()
+            .map(|n| Bank::load(&gpu, g, n, capacity))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            out_hc: hc("output_hc", false)?,
-            output: mat("output.weight")?,
+            out_hc,
+            output,
             g,
             gpu,
             o,
@@ -309,7 +340,13 @@ impl<'g> Qwen4Exp<'g> {
             vocab,
             max_positions,
             pos: 0,
-            experts,
+            banks,
+            timing: [0.0; 2],
+            host_count: Default::default(),
+            timeline,
+            released: 0,
+            seq: 0,
+            capacity,
         })
     }
 
@@ -317,71 +354,159 @@ impl<'g> Qwen4Exp<'g> {
         self.pos
     }
 
-    fn expert(&self, l: usize, e: usize) -> Result<&HostExpert> {
-        let cell = &self.experts[l][e];
-        if let Some(x) = cell.get() {
-            return Ok(x);
-        }
-        let b = format!("blk.{l}.");
-        let ex = HostExpert {
-            gate: self.g.rows(&format!("{b}ffn_gate_exps.weight"), e * FF, FF)?,
-            up: self.g.rows(&format!("{b}ffn_up_exps.weight"), e * FF, FF)?,
-            down: self.g.rows(&format!("{b}ffn_down_exps.weight"), e * D, D)?,
-        };
-        Ok(cell.get_or_init(|| ex))
-    }
-
-    /// The host's routed experts of block `l` for the FFN input in `xh`, into `eh`.
+    /// The host's routed experts of block `l` (those not on the device) for the FFN input
+    /// in `xh`, into `eh`.
     fn host_experts(&self, l: usize) -> Result<()> {
-        use rayon::prelude::*;
-        let mut x = vec![0f32; D];
-        self.gpu.read_mapped(&self.h.xh, 0, &mut x)?;
         let mut route = vec![0f32; 2 * TOP_K];
         self.gpu.read_mapped(&self.h.route, 0, &mut route)?;
+        let bank = &self.banks[l];
         let chosen: Vec<(usize, f32)> = (0..TOP_K)
             .map(|k| (route[k].to_bits() as usize, route[TOP_K + k]))
+            .filter(|(e, _)| *e < EXPERTS && bank.slot[*e] == u32::MAX)
             .collect();
-        if chosen.iter().any(|(e, _)| *e >= EXPERTS) {
+        if route[..TOP_K].iter().any(|e| e.to_bits() as usize >= EXPERTS) {
             return Err("router_failed");
         }
-        let ex: Vec<&HostExpert> = chosen
-            .iter()
-            .map(|(e, _)| self.expert(l, *e))
-            .collect::<Result<_>>()?;
-        let outs: Vec<Vec<f32>> = ex
-            .par_iter()
-            .map(|ex| {
-                let g = ex.gate.matvec(&x);
-                let u = ex.up.matvec(&x);
-                let act: Vec<f32> = g
-                    .iter()
-                    .zip(&u)
-                    .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
-                    .collect();
-                ex.down.matvec(&act)
-            })
-            .collect();
-        let mut sum = vec![0f32; D];
-        for ((_, w), o) in chosen.iter().zip(&outs) {
-            for (s, v) in sum.iter_mut().zip(o) {
-                *s += w * v;
-            }
+        self.host_count.fetch_add(chosen.len(), std::sync::atomic::Ordering::Relaxed);
+        if chosen.is_empty() {
+            return self.gpu.write_mapped(&self.h.eh, 0, &[0f32; D]);
         }
-        self.gpu.write_mapped(&self.h.eh, 0, &sum)
+        let mut x = vec![0f32; D];
+        self.gpu.read_mapped(&self.h.xh, 0, &mut x)?;
+        self.gpu.write_mapped(&self.h.eh, 0, &bank.host_sum(&chosen, &x))
     }
 
-    /// Records hyper-connection `hc`'s read of the streams into `s.x` (and its injection
-    /// weights at `inj[i_off..]`).
+    /// Records hyper-connection `hc`'s read of the streams into `s.x`; its injection
+    /// weights (if any) are left in `inj` at `i_off`.
     fn hc_read<'a>(&'a self, p: &mut Pass<'a>, hc: &'a Hc, i_off: usize) {
         let s = &self.s;
+        p.label("hc");
         p.rmsnorm(&s.res, 0, D, &s.norm, 0, D, &hc.norm, D, HC, 1, EPS, 1.0);
         p.mv(&hc.down, 0, &s.norm, 0, &s.low, 0, false);
         p.ew(0, LR, &s.low, 0, &s.low, 0, &s.low2, 0, 1.0 / HC as f32);
+        if hc.down.rows > LR {
+            p.indep();
+            p.copy(HC, &s.low, LR, &s.inj, i_off);
+        }
         p.mv(&hc.up, 0, &s.low2, 0, &s.up, 0, false);
         p.hcmix(&s.norm, &s.up, &s.x, D, HC);
-        if let Some(inj) = &hc.inject {
-            p.mv(inj, 0, &s.norm, 0, &s.inj, i_off, false);
+    }
+
+    /// Records block `l`'s pass (`l == blocks`: the output head's), starting with the
+    /// previous block's FFN sum. The router's choice is published with word `seq`.
+    fn record(&self, l: usize, pos: usize, seq: u32) -> Result<Pass<'_>> {
+        let s = &self.s;
+        let blocks = self.layers.len();
+        let mut p = Pass::new(&self.o);
+        p.label("misc");
+        if l == 0 {
+            p.copy(HC * D, self.h.emb.buffer(), 0, &s.res, 0);
+        } else {
+            // The previous block's FFN: host + device experts, the gated shared expert.
+            p.ew(4, D, self.h.eh.buffer(), 0, &s.eg, 0, &s.ffn, 0, 0.0);
+            p.ew(3, D, &s.shared, 0, &s.scal, 0, &s.ffn, 0, 0.0);
+            p.hccomb(&s.res, &s.ffn, &s.inj, HC, D, HC);
         }
+        if l == blocks {
+            self.hc_read(&mut p, &self.out_hc, 0);
+            p.label("output");
+            p.mv(&self.output, 0, &s.x, 0, self.h.logits.buffer(), 0, false);
+            return Ok(p);
+        }
+        let layer = &self.layers[l];
+        if l == 1 {
+            let pl = &self.ple;
+            p.label("ple");
+            p.mv(&pl.key, 0, self.h.ple.buffer(), 0, &s.pk, 0, false);
+            p.indep();
+            p.mv(&pl.value, 0, self.h.ple.buffer(), 0, &s.pv, 0, false);
+            p.ple(&s.res, &s.pk, &s.pv, &pl.prm, &pl.conv, &pl.hist, D, HC, CONV, PLE_DILATION, EPS);
+        }
+        self.hc_read(&mut p, &layer.attn, 0);
+        match &layer.mixer {
+            Mixer::Gdn { qkv, gate, ab, conv, prm, out, hist, state } => {
+                p.label("gdn mv");
+                p.mv(qkv, 0, &s.x, 0, &s.a, 0, false);
+                p.indep();
+                p.mv(gate, 0, &s.x, 0, &s.c, 0, false);
+                p.indep();
+                p.mv(ab, 0, &s.x, 0, &s.ab, 0, false);
+                p.label("gdn conv");
+                p.conv(&s.a, &s.b, conv, hist, 2 * GK * GD + GV * GD, CONV, 1, true);
+                p.label("gdn rule");
+                p.gdn(&s.b, &s.ab, prm, &s.c, state, &s.d, GV, GK, EPS);
+                p.label("gdn mv");
+                p.mv(out, 0, &s.d, 0, &s.blk, 0, false);
+            }
+            Mixer::Qsa { q, k, v, qn, kn, ik, out, kc, vc, ikeys } => {
+                let n = pos + 1;
+                if n > BUDGET {
+                    return Err("native_context_exceeded");
+                }
+                p.label("qsa");
+                p.mv(q, 0, &s.x, 0, &s.a, 0, false);
+                p.indep();
+                p.mv(k, 0, &s.x, 0, &s.c, 0, false);
+                p.indep();
+                p.mv(v, 0, &s.x, 0, vc, pos * KVH * HD, false);
+                p.indep();
+                p.mv(ik, 0, &s.x, 0, ikeys, pos * ID, false);
+                p.rmsnorm(&s.a, 0, 2 * HD, &s.b, 0, HD, qn, HD, QH, 0, EPS, 1.0);
+                p.indep();
+                p.rmsnorm(&s.c, 0, HD, kc, pos * KVH * HD, HD, kn, HD, KVH, 0, EPS, 1.0);
+                p.rope(&s.b, 0, &self.rope, QH, HD, ROT, pos);
+                p.indep();
+                p.rope(kc, pos * KVH * HD, &self.rope, KVH, HD, ROT, pos);
+                p.attention(&s.b, kc, vc, &s.logits_attn, self.max_positions, &s.d, &s.a, HD, 2 * HD, None, QH, KVH, HD, n);
+                p.mv(out, 0, &s.d, 0, &s.blk, 0, false);
+                let _ = (IH, ID);
+            }
+        }
+        p.label("hc");
+        p.hccomb(&s.res, &s.blk, &s.inj, 0, D, HC);
+        self.hc_read(&mut p, &layer.ffn, HC);
+        p.label("router");
+        p.copy(D, &s.x, 0, self.h.xh.buffer(), 0);
+        p.indep();
+        p.mv(&layer.router, 0, &s.x, 0, &s.rl, 0, false);
+        p.indep();
+        p.label("shared");
+        p.mv(&layer.sh_gate, 0, &s.x, 0, &s.sg, 0, false);
+        p.indep();
+        p.mv(&layer.sh_up, 0, &s.x, 0, &s.su, 0, false);
+        p.indep();
+        p.mv(&layer.sh_inp, 0, &s.x, 0, &s.scal, 0, false);
+        p.label("router");
+        p.router(&s.rl, self.h.route.buffer(), EXPERTS, TOP_K, true, seq);
+        p.indep();
+        p.label("shared");
+        p.ew(1, FF, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
+        p.mv(&layer.sh_down, 0, &s.sa, 0, &s.shared, 0, false);
+        p.indep();
+        p.label("experts");
+        p.moe(&self.banks[l], &s.x, self.h.route.buffer(), &s.gu, &s.act, &s.eg, TOP_K);
+        Ok(p)
+    }
+
+    /// Waits for the router's word `seq`.
+    fn await_route(&self, seq: u32) -> Result<()> {
+        let started = std::time::Instant::now();
+        let mut word = [0f32; 1];
+        loop {
+            self.gpu.read_mapped(&self.h.route, (2 * TOP_K * 4) as u64, &mut word)?;
+            if word[0].to_bits() == seq {
+                return Ok(());
+            }
+            if started.elapsed().as_secs() >= 10 {
+                return Err("gpu_failed");
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn next_seq(&mut self) -> u32 {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.seq
     }
 
     /// Runs `token` at the next position; the logits are then in `logits()`.
@@ -407,73 +532,62 @@ impl<'g> Qwen4Exp<'g> {
         }
         self.gpu.write_mapped(&self.h.ple, 0, &pe)?;
         let pos = self.pos;
-        let s = &self.s;
         let blocks = self.layers.len();
-        for l in 0..=blocks {
-            let mut p = Pass::new(&self.o);
-            if l == 0 {
-                p.copy(HC * D, self.h.emb.buffer(), 0, &s.res, 0);
-            } else {
-                // The previous block's FFN: host experts + gated shared expert.
-                p.copy(D, self.h.eh.buffer(), 0, &s.ffn, 0);
-                p.ew(3, D, &s.shared, 0, &s.scal, 0, &s.ffn, 0, 0.0);
-                p.hccomb(&s.res, &s.ffn, &s.inj, HC, D, HC);
-            }
-            if l == blocks {
-                self.hc_read(&mut p, &self.out_hc, 0);
-                p.mv(&self.output, 0, &s.x, 0, self.h.logits.buffer(), 0, false);
-                p.run(&self.gpu)?;
-                break;
-            }
-            let layer = &self.layers[l];
-            if l == 1 {
-                let pl = &self.ple;
-                p.mv(&pl.key, 0, self.h.ple.buffer(), 0, &s.pk, 0, false);
-                p.mv(&pl.value, 0, self.h.ple.buffer(), 0, &s.pv, 0, false);
-                p.ple(&s.res, &s.pk, &s.pv, &pl.prm, &pl.conv, &pl.hist, D, HC, CONV, PLE_DILATION, EPS);
-            }
-            self.hc_read(&mut p, &layer.attn, 0);
-            match &layer.mixer {
-                Mixer::Gdn { qkv, gate, alpha, beta, conv, prm, out, hist, state } => {
-                    p.mv(qkv, 0, &s.x, 0, &s.a, 0, false);
-                    p.mv(gate, 0, &s.x, 0, &s.c, 0, false);
-                    p.mv(alpha, 0, &s.x, 0, &s.ab, 0, false);
-                    p.mv(beta, 0, &s.x, 0, &s.ab, GV, false);
-                    p.conv(&s.a, &s.b, conv, hist, 2 * GK * GD + GV * GD, CONV, 1, true);
-                    p.gdn(&s.b, &s.ab, prm, &s.c, state, &s.d, GV, GK, EPS);
-                    p.mv(out, 0, &s.d, 0, &s.blk, 0, false);
+        let seqs: Vec<u32> = (0..blocks).map(|_| self.next_seq()).collect();
+        if Pass::profiling() {
+            for l in 0..=blocks {
+                let t = std::time::Instant::now();
+                self.record(l, pos, seqs.get(l).copied().unwrap_or(0))?.run(&self.gpu)?;
+                let t2 = std::time::Instant::now();
+                if l < blocks {
+                    self.host_experts(l)?;
                 }
-                Mixer::Qsa { q, k, v, qn, kn, ik, out, kc, vc, ikeys } => {
-                    let n = pos + 1;
-                    if n > BUDGET {
-                        return Err("native_context_exceeded");
-                    }
-                    p.mv(q, 0, &s.x, 0, &s.a, 0, false);
-                    p.rmsnorm(&s.a, 0, 2 * HD, &s.b, 0, HD, qn, HD, QH, 0, EPS, 1.0);
-                    p.mv(k, 0, &s.x, 0, &s.c, 0, false);
-                    p.rmsnorm(&s.c, 0, HD, kc, pos * KVH * HD, HD, kn, HD, KVH, 0, EPS, 1.0);
-                    p.mv(v, 0, &s.x, 0, vc, pos * KVH * HD, false);
-                    p.mv(ik, 0, &s.x, 0, ikeys, pos * ID, false);
-                    p.rope(&s.b, 0, &self.rope, QH, HD, ROT, pos);
-                    p.rope(kc, pos * KVH * HD, &self.rope, KVH, HD, ROT, pos);
-                    p.attention(&s.b, kc, vc, &s.logits_attn, self.max_positions, &s.d, &s.a, HD, 2 * HD, None, QH, KVH, HD, n);
-                    p.mv(out, 0, &s.d, 0, &s.blk, 0, false);
-                    let _ = (IH, ID);
-                }
+                self.timing[0] += (t2 - t).as_secs_f64();
+                self.timing[1] += t2.elapsed().as_secs_f64();
             }
-            p.hccomb(&s.res, &s.blk, &s.inj, 0, D, HC);
-            self.hc_read(&mut p, &layer.ffn, HC);
-            p.mv(&layer.router, 0, &s.x, 0, &s.rl, 0, false);
-            p.router(&s.rl, self.h.route.buffer(), EXPERTS, TOP_K, true);
-            p.mv(&layer.sh_gate, 0, &s.x, 0, &s.sg, 0, false);
-            p.mv(&layer.sh_up, 0, &s.x, 0, &s.su, 0, false);
-            p.ew(1, FF, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
-            p.mv(&layer.sh_down, 0, &s.sa, 0, &s.shared, 0, false);
-            p.mv(&layer.sh_inp, 0, &s.x, 0, &s.scal, 0, false);
-            p.copy(D, &s.x, 0, self.h.xh.buffer(), 0);
-            p.run(&self.gpu)?;
-            self.host_experts(l)?;
+            self.pos += 1;
+            return Ok(());
         }
+        // Every pass is queued at once, pass l waiting for the host's release of l; the host
+        // takes each router's choice as it is published, runs its experts and releases the
+        // next pass.
+        let base = self.released;
+        let passes = (0..=blocks)
+            .map(|l| self.record(l, pos, seqs.get(l).copied().unwrap_or(0)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut pending = Vec::with_capacity(passes.len());
+        let mut result = Ok(());
+        for (l, p) in passes.iter().enumerate() {
+            let waits = [(&self.timeline, base + l as u64)];
+            // SAFETY: the buffers are the engine's; every pass is waited for below, after
+            // the timeline is released to its end (also on failure).
+            match unsafe { p.submit(&self.gpu, if l == 0 { &[] } else { &waits }) } {
+                Ok(x) => pending.push(x),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        let t = std::time::Instant::now();
+        if result.is_ok() {
+            for (l, seq) in seqs.iter().enumerate() {
+                let r = self.await_route(*seq).and_then(|()| self.host_experts(l));
+                if let Err(e) = r {
+                    result = Err(e);
+                    break;
+                }
+                self.timeline.signal(base + l as u64 + 1)?;
+            }
+        }
+        self.timing[1] += t.elapsed().as_secs_f64();
+        self.released = base + blocks as u64;
+        let release = self.timeline.signal(self.released);
+        for x in pending {
+            x.wait()?;
+        }
+        release?;
+        result?;
         self.pos += 1;
         Ok(())
     }
