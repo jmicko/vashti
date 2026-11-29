@@ -28,3 +28,7 @@ SOFTWARE.
 
 The profile ranks (block, expert) pairs by routing frequency over Strata's public traces (no
 request data of ours). The draft vocabulary lists the token ids the draft head scores.
+
+`glm5next-expert-profile.bin` is ours: the same format, counts of GLM 5.3 Flash's routed choices
+while it answered a fixed corpus of 16 synthetic prompts (stories, code, maths, translation,
+summaries; `glm_greedy` with PROMPTS_FILE and KUNO_LLM_PROFILE_OUT), no request data.
