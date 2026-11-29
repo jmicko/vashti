@@ -154,21 +154,64 @@ pub fn prepare(path: &str, value: &Value) -> Result<Prepared> {
 /// A chat rendered with the model's own template: its assistant turn opened unless the last
 /// message is the assistant's (then continued as the template writes it). Roles beyond
 /// system, user and assistant, images and tool calls are `native_forward` (not served yet).
-pub fn render_template(template: &crate::chat_template::ChatTemplate, messages: &[Value]) -> Result<Zeroizing<Vec<u8>>> {
+pub fn render_template(
+    template: &crate::chat_template::ChatTemplate,
+    messages: &[Value],
+    tools: &[Value],
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut list = Vec::with_capacity(messages.len());
     for m in messages {
-        let role = m.get("role").and_then(Value::as_str).ok_or("native_messages_invalid")?;
-        if !matches!(role, "system" | "user" | "assistant") || m.get("images").is_some_and(|v| !v.is_null()) || m.get("tool_calls").is_some_and(|v| !v.is_null()) {
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or("native_messages_invalid")?;
+        if !matches!(role, "system" | "user" | "assistant" | "tool")
+            || m.get("images").is_some_and(|v| !v.is_null())
+        {
             return Err("native_forward");
         }
         let content = match m.get("content").filter(|v| !v.is_null()) {
             None => "",
             Some(v) => v.as_str().ok_or("native_messages_invalid")?,
         };
-        list.push(json!({"role": role, "content": content}));
+        let mut entry = json!({"role": role, "content": content});
+        // An assistant's tool calls as Ollama sends them ({"function": {"name", "arguments"}}),
+        // which is transformers' form too; a tool result's function name.
+        match m.get("tool_calls").filter(|v| !v.is_null()) {
+            Some(Value::Array(calls)) if role == "assistant" => {
+                let mut out = Vec::with_capacity(calls.len());
+                for c in calls {
+                    let f = c.get("function").ok_or("native_messages_invalid")?;
+                    let name = f
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or("native_messages_invalid")?;
+                    let args = match f.get("arguments") {
+                        Some(Value::String(s)) => {
+                            serde_json::from_str(s).map_err(|_| "native_messages_invalid")?
+                        }
+                        Some(v @ Value::Object(_)) => v.clone(),
+                        None | Some(Value::Null) => json!({}),
+                        _ => return Err("native_messages_invalid"),
+                    };
+                    out.push(
+                        json!({"type": "function", "function": {"name": name, "arguments": args}}),
+                    );
+                }
+                entry["tool_calls"] = Value::Array(out);
+            }
+            None => {}
+            _ => return Err("native_messages_invalid"),
+        }
+        if role == "tool"
+            && let Some(name) = m.get("tool_name").and_then(Value::as_str)
+        {
+            entry["name"] = name.into();
+        }
+        list.push(entry);
     }
     let generation = list.last().is_none_or(|m| m["role"] != "assistant");
-    let rendered = template.render(&list, generation);
+    let rendered = template.render_tools(&list, tools, generation);
     list.iter_mut().for_each(scrub_json);
     let mut out = Zeroizing::new(Vec::new());
     append(&mut out, &rendered?)?;
@@ -185,7 +228,7 @@ pub fn prepare_for(
 ) -> Result<Prepared> {
     use crate::native_chat::Format;
     let render = |messages: &[Value], tools: &[Value], thinking, open| match (template, format) {
-        (Some(t), _) => render_template(t, messages),
+        (Some(t), _) => render_template(t, messages, tools),
         (None, Format::Qwen) => crate::native_chat::render_open(messages, tools, thinking, open),
         (None, Format::Glm) => crate::native_chat::render_glm_open(messages, tools, thinking, open),
     };
@@ -245,8 +288,15 @@ pub fn prepare_for(
         }
     }
     let thinking = crate::native_chat::Thinking::parse(value.get("think"))?;
-    if template.is_some() && (thinking.enabled() || value.get("tools").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))) {
+    let tools_given = value
+        .get("tools")
+        .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+    if template.is_some() && thinking.enabled() {
         return Err("native_forward");
+    }
+    // (A template without tools: the model does not take them, as Ollama answers.)
+    if tools_given && template.is_some_and(|t| !t.supports_tools()) {
+        return Err("native_tools_unsupported");
     }
     let raw = value.get("raw").and_then(Value::as_bool) == Some(true);
     if raw && thinking.enabled() {
@@ -259,12 +309,16 @@ pub fn prepare_for(
         (true, Some(messages)) if template.is_none() => crate::native_chat::continuation(messages, thinking)?,
         _ => None,
     };
-    let output = crate::native_chat::Output::with_format(
+    let mut output = crate::native_chat::Output::with_format(
         format,
         open.map_or(thinking.enabled() && !raw, |c| c.in_thinking),
         crate::native_chat::tools(value.get("tools"))?,
         raw || template.is_some(),
     );
+    // A template model's tool calls: JSON replies (Llama 3's, Mistral's) read as calls.
+    if template.is_some() && tools_given && !raw {
+        output.read_json_calls();
+    }
     let stream = match value.get("stream").filter(|v| !v.is_null()) {
         None => true,
         Some(v) => v.as_bool().ok_or("native_request_invalid")?,

@@ -151,7 +151,12 @@ impl Model {
             "details": {"format": "gguf", "family": "llama", "families": ["llama"]}, "kuno_backend": "rust-intel"})
     }
     pub fn show(&self) -> Value {
-        json!({"parameters": "", "capabilities": ["completion"],
+        let capabilities = if self.template.supports_tools() {
+            json!(["completion", "tools"])
+        } else {
+            json!(["completion"])
+        };
+        json!({"parameters": "", "capabilities": capabilities,
             "details": self.metadata()["details"], "kuno_backend": "rust-intel"})
     }
 }

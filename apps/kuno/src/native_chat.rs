@@ -377,6 +377,10 @@ pub struct Delta {
     pub calls: Vec<Value>,
 }
 impl Delta {
+    /// Whether it carries nothing (no text, reasoning or calls).
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty() && self.thinking.is_empty() && self.calls.is_empty()
+    }
     fn empty() -> Self {
         Self {
             thinking: Zeroizing::new(String::new()),
@@ -394,6 +398,9 @@ pub struct Output {
     literal: bool,
     count: usize,
     call_index: usize,
+    /// Literal output read as JSON tool calls when it starts as one (None: not yet known).
+    json_calls: bool,
+    json_mode: Option<bool>,
 }
 impl Drop for Output {
     fn drop(&mut self) {
@@ -417,7 +424,15 @@ impl Output {
             literal,
             count: 0,
             call_index: 0,
+            json_calls: false,
+            json_mode: None,
         }
+    }
+    /// Reads a reply that starts as a JSON tool call (`{`, `[`, `<|python_tag|>`,
+    /// `[TOOL_CALLS]`: Llama 3's and Mistral's forms) as calls: held to its end, then parsed
+    /// (text when it does not parse as calls of the defined tools).
+    pub fn read_json_calls(&mut self) {
+        self.json_calls = !self.tools.is_empty();
     }
     pub fn definitions(&self) -> &[Value] {
         &self.tools
@@ -432,6 +447,39 @@ impl Output {
         }
         self.pending.push_str(s);
         let mut d = Delta::empty();
+        if self.literal && self.json_calls && self.json_mode != Some(false) {
+            const MARKERS: [&str; 4] = ["{", "[", "<|python_tag|>", "[TOOL_CALLS]"];
+            if self.json_mode.is_none() {
+                let t = self.pending.trim_start();
+                if t.is_empty() && !end {
+                    return Ok(d);
+                }
+                if MARKERS.iter().any(|m| t.starts_with(m)) {
+                    self.json_mode = Some(true);
+                } else if !end && MARKERS.iter().any(|m| m.starts_with(t)) {
+                    return Ok(d);
+                } else {
+                    self.json_mode = Some(false);
+                }
+            }
+            if self.json_mode == Some(true) {
+                if !end {
+                    return Ok(d);
+                }
+                match parse_json_calls(&self.pending, &self.tools) {
+                    Ok(calls) => {
+                        for mut c in calls {
+                            c["function"]["index"] = self.call_index.into();
+                            self.call_index += 1;
+                            d.calls.push(c);
+                        }
+                    }
+                    Err(_) => d.content.push_str(&self.pending),
+                }
+                self.pending.zeroize();
+                return Ok(d);
+            }
+        }
         loop {
             if self.literal {
                 d.content.push_str(&self.pending);
@@ -522,6 +570,62 @@ impl Output {
         }
     }
 }
+/// JSON tool calls (Llama 3's `{"name": f, "parameters": {...}}`, `;`-separated or not;
+/// Mistral's `[TOOL_CALLS][{"name": f, "arguments": {...}}, ...]`), of the defined tools only.
+fn parse_json_calls(text: &str, tools: &[Value]) -> Result<Vec<Value>> {
+    let mut s = text.trim();
+    for m in ["<|python_tag|>", "[TOOL_CALLS]"] {
+        s = s.strip_prefix(m).unwrap_or(s).trim_start();
+    }
+    let mut calls = Vec::new();
+    let mut add = |v: &Value| -> Result<()> {
+        let o = v.as_object().ok_or("native_tool_call_invalid")?;
+        let function = o
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("native_tool_call_invalid")?;
+        if !name(function)
+            || !tools
+                .iter()
+                .filter_map(|t| tool_function(t).ok())
+                .any(|f| f["name"] == function)
+        {
+            return Err("native_tool_call_unknown");
+        }
+        let args = match o.get("parameters").or_else(|| o.get("arguments")) {
+            None | Some(Value::Null) => json!({}),
+            Some(Value::String(a)) => serde_json::from_str::<Value>(a)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or("native_tool_call_invalid")?,
+            Some(a @ Value::Object(_)) => a.clone(),
+            _ => return Err("native_tool_call_invalid"),
+        };
+        if calls.len() >= 128 {
+            return Err("native_tool_call_invalid");
+        }
+        calls.push(json!({"function":{"name":function,"arguments":args}}));
+        Ok(())
+    };
+    while !s.is_empty() {
+        let mut it = serde_json::Deserializer::from_str(s).into_iter::<Value>();
+        let v = it
+            .next()
+            .ok_or("native_tool_call_invalid")?
+            .map_err(|_| "native_tool_call_invalid")?;
+        match &v {
+            Value::Array(a) => a.iter().try_for_each(&mut add)?,
+            _ => add(&v)?,
+        }
+        s = s[it.byte_offset()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == ';' || c == ',');
+    }
+    if calls.is_empty() {
+        return Err("native_tool_call_invalid");
+    }
+    Ok(calls)
+}
+
 fn parse_call(block: &str, tools: &[Value]) -> Result<Value> {
     let mut s = block.trim();
     s = s
@@ -1075,5 +1179,49 @@ mod tests {
             json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"weather","arguments":{}}}]}),
         ];
         assert!(continuation(&call, Thinking::Off).is_err());
+    }
+    #[test]
+    fn json_tool_calls_read_as_calls() {
+        let tools = vec![
+            json!({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}),
+        ];
+        // Llama 3's form, streamed in pieces.
+        let mut o = Output::with_format(Format::Qwen, false, tools.clone(), true);
+        o.read_json_calls();
+        let mut calls = Vec::new();
+        let mut text = String::new();
+        for (piece, end) in [
+            ("{\"name\": \"get_", false),
+            ("weather\", \"parameters\": {\"city\": \"Paris\"}}", false),
+            ("", true),
+        ] {
+            let d = o.feed(piece, end).unwrap();
+            calls.extend(d.calls.iter().cloned());
+            text.push_str(&d.content);
+        }
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0]["function"]["arguments"]["city"], "Paris");
+        // Mistral's, two calls.
+        let mut o = Output::with_format(Format::Qwen, false, tools.clone(), true);
+        o.read_json_calls();
+        let d = o.feed("[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}, {\"name\": \"get_weather\", \"arguments\": \"{\\\"city\\\": \\\"Oslo\\\"}\"}]", true).unwrap();
+        assert_eq!(d.calls.len(), 2);
+        assert_eq!(d.calls[1]["function"]["arguments"]["city"], "Oslo");
+        assert_eq!(d.calls[1]["function"]["index"], 1);
+        // Plain text streams as it comes; an unknown function stays text.
+        let mut o = Output::with_format(Format::Qwen, false, tools.clone(), true);
+        o.read_json_calls();
+        assert_eq!(
+            &*o.feed("It is sunny", false).unwrap().content,
+            "It is sunny"
+        );
+        let mut o = Output::with_format(Format::Qwen, false, tools, true);
+        o.read_json_calls();
+        let d = o
+            .feed("{\"name\": \"rm\", \"parameters\": {}}", true)
+            .unwrap();
+        assert!(d.calls.is_empty() && d.content.contains("rm"));
     }
 }

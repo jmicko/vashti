@@ -1035,7 +1035,9 @@ async fn proxy(State(gateway): State<Arc<Gateway>>, request: Request) -> Respons
     if request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE) {
         return error(StatusCode::NOT_IMPLEMENTED, "protocol_upgrade_unsupported");
     }
-    if (gateway.config.native_text.is_some() || gateway.config.glm.is_some())
+    if (gateway.config.native_text.is_some()
+        || gateway.config.glm.is_some()
+        || !gateway.takeover.is_empty())
         && request.method() == Method::GET
         && matches!(request.uri().path(), "/api/tags" | "/v1/models")
     {
@@ -1094,7 +1096,11 @@ async fn forward(
     mut lease: Option<Lease>,
 ) -> Response {
     let (mut parts, mut body) = request.into_parts();
-    if gateway.config.native_text.is_some() || gateway.config.glm.is_some() {
+    // (Any native model: Kuno's own, or one taken over from Ollama.)
+    if gateway.config.native_text.is_some()
+        || gateway.config.glm.is_some()
+        || !gateway.takeover.is_empty()
+    {
         if matches!(
             parts.uri.path(),
             "/api/chat"
@@ -1782,52 +1788,56 @@ async fn native_inference(
             if terminal {
                 return None;
             }
-            let event = match first.take() {
-                Some(event) => event,
-                None => receiver.recv().await?,
-            };
-            let mut value = match event {
-                crate::native_text::Event::Text(bytes) => match std::str::from_utf8(&bytes) {
-                    Ok(text) => match output.feed(text, false) {
-                        Ok(mut delta) => {
-                            let mut v =
-                                crate::native_text::chunk(&model, chat, &delta.content, None);
-                            delta.annotate(&mut v, chat);
-                            v
-                        }
-                        Err(code) => {
+            let mut value = loop {
+                let event = match first.take() {
+                    Some(event) => event,
+                    None => receiver.recv().await?,
+                };
+                break match event {
+                    crate::native_text::Event::Text(bytes) => match std::str::from_utf8(&bytes) {
+                        Ok(text) => match output.feed(text, false) {
+                            // (Nothing to show yet, e.g. a tool call being held: no empty chunk.)
+                            Ok(delta) if delta.is_empty() => continue,
+                            Ok(mut delta) => {
+                                let mut v =
+                                    crate::native_text::chunk(&model, chat, &delta.content, None);
+                                delta.annotate(&mut v, chat);
+                                v
+                            }
+                            Err(code) => {
+                                terminal = true;
+                                serde_json::json!({"error":code})
+                            }
+                        },
+                        Err(_) => {
                             terminal = true;
-                            serde_json::json!({"error":code})
+                            serde_json::json!({"error":"native_worker_utf8_invalid"})
                         }
                     },
-                    Err(_) => {
+                    crate::native_text::Event::Done(metrics) => {
                         terminal = true;
-                        serde_json::json!({"error":"native_worker_utf8_invalid"})
-                    }
-                },
-                crate::native_text::Event::Done(metrics) => {
-                    terminal = true;
-                    match output.feed("", true) {
-                        Ok(mut delta) => {
-                            let mut v = crate::native_text::chunk(
-                                &model,
-                                chat,
-                                &delta.content,
-                                Some(&metrics),
-                            );
-                            delta.annotate(&mut v, chat);
-                            if preload {
-                                v["done_reason"] = "load".into();
+                        match output.feed("", true) {
+                            Ok(mut delta) => {
+                                let mut v = crate::native_text::chunk(
+                                    &model,
+                                    chat,
+                                    &delta.content,
+                                    Some(&metrics),
+                                );
+                                delta.annotate(&mut v, chat);
+                                if preload {
+                                    v["done_reason"] = "load".into();
+                                }
+                                v
                             }
-                            v
+                            Err(code) => serde_json::json!({"error":code}),
                         }
-                        Err(code) => serde_json::json!({"error":code}),
                     }
-                }
-                crate::native_text::Event::Failed(code) => {
-                    terminal = true;
-                    serde_json::json!({"error":code})
-                }
+                    crate::native_text::Event::Failed(code) => {
+                        terminal = true;
+                        serde_json::json!({"error":code})
+                    }
+                };
             };
             let mut encoded = serde_json::to_vec(&value).unwrap();
             crate::native_text::scrub_json(&mut value);
