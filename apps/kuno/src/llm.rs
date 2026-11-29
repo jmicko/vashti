@@ -22,6 +22,11 @@ type Engine<'g> = Box<dyn Model + 'g>;
 /// directory of shards.
 fn sources(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str> {
     let p = std::path::Path::new(path);
+    // One GGUF file (an Ollama blob, for one).
+    let mut magic = [0u8; 4];
+    if p.is_file() && std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && &magic == b"GGUF" {
+        return Ok((vec![p.to_path_buf()], None));
+    }
     if p.is_dir() {
         let mut shards: Vec<PathBuf> = std::fs::read_dir(p)
             .map_err(|_| "native_load_failed")?
@@ -39,6 +44,7 @@ fn open_engine<'g>(model: &'g kuno_llm::Gguf, gpu: kuno_image::engine::gpu::Gpu,
     match model.arch.as_str() {
         "qwen4exp" => Qwen4Exp::with_mtp(model, gpu, positions, mtp, None).map(|e| Box::new(e) as Engine),
         "glm5-next" => Glm::new(model, gpu, positions).map(|e| Box::new(e) as Engine),
+        "llama" => kuno_llm::arch::llama::Llama::new(model, gpu, positions).map(|e| Box::new(e) as Engine),
         _ => Err("model_architecture_unsupported"),
     }
 }
@@ -135,7 +141,9 @@ pub fn run_worker() -> Result<(), &'static str> {
             Some(p) => Some(kuno_llm::Gguf::open(&[p]).map_err(|_| "native_load_failed")?),
             None => None,
         };
-        let tokenizer = kuno_text::Qwen35Tokenizer::from_gguf(&model.file, kuno_text::TokenizerLimits::default())
+        // (Mistral Nemo's tekken has ~1000 control tokens.)
+        let limits = kuno_text::TokenizerLimits { max_special_tokens: 4096, ..Default::default() };
+        let tokenizer = kuno_text::Qwen35Tokenizer::from_gguf(&model.file, limits)
             .map_err(|_| "native_load_failed")?;
         Ok::<_, &'static str>((model, mtp, tokenizer))
     })();
@@ -174,7 +182,7 @@ pub fn run_worker() -> Result<(), &'static str> {
     // The tokens that end a reply (those the vocabulary has): end of text, the end of a
     // turn or the next one, a tool result.
     let mut stops = vec![tokenizer.eos_token_id()];
-    for marker in ["<|im_end|>", "<|endoftext|>", "<|im_start|>", "<|user|>", "<|observation|>"] {
+    for marker in ["<|im_end|>", "<|endoftext|>", "<|im_start|>", "<|user|>", "<|observation|>", "<|eot_id|>", "<|eom_id|>"] {
         if let Ok(ids) = tokenizer.encode(marker, true)
             && ids.len() == 1
             && !stops.contains(&ids[0])
@@ -234,6 +242,10 @@ fn serve(
         Ok(t) => Zeroizing::new(t),
         Err(_) => return respond(output, wire::REJECTED, b"native_request_invalid"),
     };
+    // Models whose prompts start with BOS (Llama 3, Mistral) get it unless the text has it.
+    if tokenizer.adds_bos() && tokens.first() != Some(&tokenizer.bos_token_id()) {
+        tokens.insert(0, tokenizer.bos_token_id());
+    }
     // A continuation heals its last token (cut mid-word): dropped, and the first token decided
     // among those whose text starts with it; that much of its text is the client's already.
     let mut heal: Option<Vec<u8>> = None;
