@@ -8,6 +8,7 @@
 // op 10: y[i] += b[b_off + (i / (4*div)) * div + i % div], div = the bits of s (a row added to
 //        each of four streams)
 // op 11: y = max(a, 0)              op 12: y += max(a, 0)
+// op 13: y += b[b_off + i % w] (a row bias, w = bits of s)   op 14: y = gelu(a) (tanh form)
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
@@ -35,6 +36,8 @@ void main() {
         case 10u: { uint dv = floatBitsToUint(p.s); y[yi] += b[p.b_off + (i / (4u * dv)) * dv + i % dv]; break; }
         case 8u: y[yi] += va * sigm(b[p.b_off + i / floatBitsToUint(p.s)]); break;
         case 11u: y[yi] = max(va, 0.0); break;
+        case 13u: y[yi] += b[p.b_off + i % floatBitsToUint(p.s)]; break;
+        case 14u: { float x = va; y[yi] = 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x))); break; }
         case 12u: y[yi] += max(va, 0.0); break;
     }
 }

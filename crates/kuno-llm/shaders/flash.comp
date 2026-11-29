@@ -24,7 +24,8 @@ void main() {
     uint t = gl_WorkGroupID.y, h = gl_WorkGroupID.x, j = gl_LocalInvocationIndex;
     uint kh = h / (p.heads / p.kv_heads);
     bool sparse = p.sel_stride > 0u;
-    uint n = sparse ? cnt[t] : p.base + t + 1u;
+    // base with its top bit set: every token attends positions 0..base (non-causal: encoders).
+    uint n = sparse ? cnt[t] : ((p.base & 0x80000000u) != 0u ? (p.base & 0x7fffffffu) : p.base + t + 1u);
     uint so = t * p.sel_stride;
     if (j < p.dim) qs[j] = q[t * p.q_stride + h * p.dim + j];
     barrier();

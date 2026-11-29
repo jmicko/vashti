@@ -1,0 +1,23 @@
+// A vision encoder's 2-D rotary embedding in place (Qwen-VL, ggml's ROPE_TYPE_VISION): per token
+// and head, pairs (i, i + dim/2) for i < dim/2; i < dim/4 rotate by the token's row position,
+// the rest by its column, at frequency base^(-2 (i % (dim/4)) / (dim/2)). Token t (rows x_stride
+// apart from x_off) is at (row pos[2t], column pos[2t + 1]).
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer P { int pos[]; };
+layout(push_constant) uniform Constants { uint heads; uint dim; uint x_off; uint x_stride; uint tokens; float base; } p;
+void main() {
+    uint half_ = p.dim / 2u, quarter = p.dim / 4u;
+    uint id = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (id >= p.tokens * p.heads * half_) return;
+    uint t = id / (p.heads * half_), r = id % (p.heads * half_);
+    uint h = r / half_, i = r % half_;
+    float position = float(i < quarter ? pos[2u * t] : pos[2u * t + 1u]);
+    float angle = position * pow(p.base, -2.0 * float(i % quarter) / float(half_));
+    float c = cos(angle), s = sin(angle);
+    uint at = p.x_off + t * p.x_stride + h * p.dim + i;
+    float a = x[at], b = x[at + half_];
+    x[at] = a * c - b * s;
+    x[at + half_] = a * s + b * c;
+}

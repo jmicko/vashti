@@ -31,6 +31,8 @@ pub struct Ops {
     /// flashd's per-kv-head split counts (each pass's last workgroup resets them).
     pub counters: Buffer,
     pub tohalf: Kernel,
+    pub layernorm: Kernel,
+    pub ropev: Kernel,
     pub stage: Kernel,
     pub ecomb: Kernel,
     pub gdnout: Kernel,
@@ -200,6 +202,8 @@ impl Ops {
             flashd4: gpu.kernel(include_bytes!("../shaders/flashd4.spv"), 8, 15, Some(16))?,
             counters: quant::upload(gpu, &[0u8; 4096])?,
             tohalf: k(include_bytes!("../shaders/tohalf.spv"), 2, 6)?,
+            layernorm: k(include_bytes!("../shaders/layernorm.spv"), 4, 2)?,
+            ropev: k(include_bytes!("../shaders/ropev.spv"), 2, 6)?,
             gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
             group: k(include_bytes!("../shaders/group.spv"), 3, 5)?,
             qmec: if gpu.has_half8() && gpu.subgroup() == Some(16) {
@@ -942,6 +946,22 @@ impl<'a> Pass<'a> {
     pub fn flash_blocked(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, kv_heads: usize, dim: usize, base: usize, tokens: usize, kv16: bool) {
         let gate = &self.o.dummy;
         self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, kv_heads, dim, base, tokens, None, true, true, kv16)
+    }
+    /// Layer norm of `rows` rows of `width` (layernorm.comp; x and y rows contiguous).
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm(&mut self, x: &'a Buffer, y: &'a Buffer, gamma: &'a Buffer, beta: &'a Buffer, width: usize, rows: usize, eps: f32) {
+        self.push(&self.o.layernorm, vec![x, y, gamma, beta], vec![width as u32, f(eps)], [rows as u32, 1, 1]);
+    }
+    /// A vision encoder's 2-D rotary embedding (ropev.comp): token t at (pos[2t], pos[2t + 1]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_vision(&mut self, x: &'a Buffer, x_off: usize, xs: usize, pos: &'a Buffer, heads: usize, dim: usize, tokens: usize, base: f32) {
+        self.push(&self.o.ropev, vec![x, pos], vec![heads as u32, dim as u32, x_off as u32, xs as u32, tokens as u32, f(base)], groups(tokens * heads * dim / 2, 64));
+    }
+    /// Non-causal attention: every one of `tokens` queries attends all `tokens` positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_all(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, dim: usize, tokens: usize) {
+        let gate = &self.o.dummy;
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, heads, dim, tokens | 0x8000_0000, tokens, None, false, false, false)
     }
     /// f32 rows into f16 storage (tohalf.comp): `rows` rows of n values, offsets and strides
     /// in values (all even).

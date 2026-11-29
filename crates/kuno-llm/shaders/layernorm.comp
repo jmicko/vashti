@@ -1,0 +1,33 @@
+// Layer norm of `rows` rows of `width` values (row r at x_off + r*width): y = (x - mean) /
+// sqrt(var + eps) * gamma + beta, a workgroup per row.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Y { float y[]; };
+layout(set = 0, binding = 2) readonly buffer G { float gamma[]; };
+layout(set = 0, binding = 3) readonly buffer B { float beta[]; };
+layout(push_constant) uniform Constants { uint width; float eps; } p;
+shared float red[256];
+void main() {
+    uint r = gl_WorkGroupID.x, t = gl_LocalInvocationIndex, o = r * p.width;
+    float s = 0.0;
+    for (uint i = t; i < p.width; i += 256u) s += x[o + i];
+    red[t] = s;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1) {
+        if (t < h) red[t] += red[t + h];
+        barrier();
+    }
+    float mean = red[0] / float(p.width);
+    barrier();
+    float v = 0.0;
+    for (uint i = t; i < p.width; i += 256u) { float d = x[o + i] - mean; v += d * d; }
+    red[t] = v;
+    barrier();
+    for (uint h = 128u; h > 0u; h >>= 1) {
+        if (t < h) red[t] += red[t + h];
+        barrier();
+    }
+    float inv = inversesqrt(red[0] / float(p.width) + p.eps);
+    for (uint i = t; i < p.width; i += 256u) y[o + i] = (x[o + i] - mean) * inv * gamma[i] + beta[i];
+}
