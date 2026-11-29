@@ -55,7 +55,9 @@ pub const CPU_BATCH: usize = 512;
 /// Logits rows a pass produces at most (a verification's).
 pub const MAX_LOGITS: usize = 16;
 /// Floats per token of the hyper-connections' low-rank values (and the injection's).
-const LOW: usize = LR + HC;
+/// A hyper-connection's down rows (LR) and injection weights (HC), padded to 16 rows: one
+/// product on cooperative matrices takes them all.
+const LOW: usize = (LR + HC).next_multiple_of(16);
 /// Words per token of the router's output (ids, weights).
 const RS: usize = 2 * TOP_K;
 /// Words of the batch expert lists: groups (3 words each), entries, weights.
@@ -127,6 +129,8 @@ struct Ple {
 }
 
 struct Scratch {
+    /// The PLE's gates per token and stream (batches).
+    pg: Buffer,
     res: Buffer,
     norm: Buffer,
     up: Buffer,
@@ -316,6 +320,15 @@ fn floats(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
     upload(gpu, bytes_of(v))
 }
 
+/// A hyper-connection's down rows with zero rows up to LOW (zero bytes decode to zeros in
+/// every format).
+fn padded(mut m: crate::Matrix) -> crate::Matrix {
+    let pad = LOW.saturating_sub(m.rows);
+    m.bytes.extend(std::iter::repeat_n(0u8, pad * m.row_bytes));
+    m.rows += pad;
+    m
+}
+
 fn zeros(gpu: &Gpu, n: usize) -> Result<Buffer> {
     floats(gpu, &vec![0f32; n])
 }
@@ -347,7 +360,7 @@ impl<'g> Qwen4Exp<'g> {
             let names: Vec<&str> = if inject { vec![&down, &inj] } else { vec![&down] };
             Ok(Hc {
                 norm: vecb(&format!("{base}_norm.weight"))?,
-                down: QMat::upload(&gpu, &g.concat(&names)?, 1)?,
+                down: QMat::upload(&gpu, &padded(g.concat(&names)?), 1)?,
                 up: mat(&format!("{base}_up.weight"))?,
             })
         };
@@ -442,8 +455,8 @@ impl<'g> Qwen4Exp<'g> {
             res: zeros(&gpu, t * HC * D)?,
             norm: zeros(&gpu, t * HC * D)?,
             up: zeros(&gpu, t * HC * D)?,
-            low: zeros(&gpu, t * (LR + HC))?,
-            low2: zeros(&gpu, t * (LR + HC))?,
+            low: zeros(&gpu, t * LOW)?,
+            low2: zeros(&gpu, t * LOW)?,
             x: zeros(&gpu, t * D)?,
             a: zeros(&gpu, t * QH * 2 * HD)?,
             b: zeros(&gpu, t * (2 * GK * GD + GV * GD))?,
@@ -461,6 +474,7 @@ impl<'g> Qwen4Exp<'g> {
             act: zeros(&gpu, CPU_BATCH * TOP_K * FF)?,
             eg: zeros(&gpu, t * D)?,
             pk: zeros(&gpu, t * HC * D)?,
+            pg: zeros(&gpu, t * HC)?,
             logits: zeros(&gpu, MAX_LOGITS * vocab)?,
             top_a: zeros(&gpu, 2 * (vocab / 1024 + 1) * TOP_CANDIDATES)?,
             top_b: zeros(&gpu, 2 * (vocab / 1024 + 1) * TOP_CANDIDATES)?,
@@ -550,7 +564,7 @@ impl<'g> Qwen4Exp<'g> {
         let carry = (1..subs)
             .map(|_| -> Result<[Buffer; 5]> {
                 let t = MAX_BATCH;
-                Ok([zeros(&gpu, t * HC * D)?, zeros(&gpu, t * D)?, zeros(&gpu, t * D)?, zeros(&gpu, t.max(4))?, zeros(&gpu, t * (LR + HC))?])
+                Ok([zeros(&gpu, t * HC * D)?, zeros(&gpu, t * D)?, zeros(&gpu, t * D)?, zeros(&gpu, t.max(4))?, zeros(&gpu, t * LOW)?])
             })
             .collect::<Result<Vec<_>>>()?;
         let stage = match &o.qmec {
@@ -844,15 +858,20 @@ impl<'g> Qwen4Exp<'g> {
             p.mv_ex(&hc.down, &s.norm, 0, c.low, 0, LR, 1.0 / HC as f32, false);
             p.hcup(&hc.up, c.low, LOW, &s.norm, &s.x, D, HC, 1);
         } else if t > MAX_VERIFY {
-            // Long batches: the down rows and the injection's apart (cooperative matrices
-            // take multiples of 16 rows), the up-projection then the mix.
-            p.mvt_rows(&hc.down, 0, LR, &s.norm, 0, HC * D, c.low, 0, LOW, t);
-            if lw > LR {
-                p.indep();
-                p.mvt_rows(&hc.down, LR, lw - LR, &s.norm, 0, HC * D, c.low, LR, LOW, t);
+            // Long batches: the down rows and the injection's (padded to LOW) on cooperative
+            // matrices, the up-projection, then the mix.
+            if Pass::profiling() {
+                p.label("hc down");
+            }
+            p.mvt(&hc.down, &s.norm, 0, HC * D, c.low, 0, LOW, t);
+            if Pass::profiling() {
+                p.label("hc up");
             }
             p.ew(0, LOW * t, c.low, 0, c.low, 0, &s.low2, 0, 1.0 / HC as f32);
             p.mvt(&hc.up, &s.low2, 0, LOW, &s.up, 0, HC * D, t);
+            if Pass::profiling() {
+                p.label("hc mix");
+            }
             p.hcmix(&s.norm, &s.up, &s.x, D, HC, t);
         } else {
             p.mvt(&hc.down, &s.norm, 0, HC * D, c.low, 0, LOW, t);
@@ -898,10 +917,23 @@ impl<'g> Qwen4Exp<'g> {
         if l == 1 {
             let pl = &self.ple;
             p.label("ple");
-            p.mvt(&pl.key, self.h.ple.buffer(), sub * MAX_BATCH * D, D, &s.pk, 0, HC * D, t);
+            // The rows into device memory first (the products read their input once per tile
+            // of rows: across the bus that was 80 reads of it).
+            p.copy(D * t, 1, self.h.ple.buffer(), sub * MAX_BATCH * D, 0, &s.blk, 0, 0);
+            p.mvt(&pl.key, &s.blk, 0, D, &s.pk, 0, HC * D, t);
             p.indep();
-            p.mvt(&pl.value, self.h.ple.buffer(), sub * MAX_BATCH * D, D, &s.pv, 0, D, t);
-            p.ple(c.res, &s.pk, &s.pv, &pl.prm, &pl.conv, &pl.hist, D, HC, CONV, PLE_DILATION, EPS, t, if snap { Some(&self.ple_snap) } else { None });
+            if Pass::profiling() {
+                p.label("ple value");
+            }
+            p.mvt(&pl.value, &s.blk, 0, D, &s.pv, 0, D, t);
+            if Pass::profiling() {
+                p.label("ple op");
+            }
+            if t > MAX_VERIFY && !snap {
+                p.ple_batch(c.res, &s.pk, &s.pv, &pl.prm, &pl.conv, &pl.hist, &s.pg, D, HC, CONV, PLE_DILATION, EPS, t);
+            } else {
+                p.ple(c.res, &s.pk, &s.pv, &pl.prm, &pl.conv, &pl.hist, D, HC, CONV, PLE_DILATION, EPS, t, if snap { Some(&self.ple_snap) } else { None });
+            }
         }
         self.hc_read(&mut p, &layer.attn, t, sub);
         match &layer.mixer {
@@ -971,11 +1003,17 @@ impl<'g> Qwen4Exp<'g> {
             }
         }
         p.label("hc");
+        if Pass::profiling() {
+            p.label("hc comb");
+        }
         p.hccomb(c.res, &s.blk, D, c.low, LR, LOW, D, HC, t);
         self.hc_read(&mut p, &layer.ffn, t, sub);
         p.label("router");
-        p.copy(D * t, 1, &s.x, 0, 0, self.h.xh.buffer(), 0, 0);
-        p.indep();
+        // The FFN's input for the host's experts (none when the device runs them all).
+        if !self.gpu_experts(t) {
+            p.copy(D * t, 1, &s.x, 0, 0, self.h.xh.buffer(), 0, 0);
+            p.indep();
+        }
         p.mvt(&layer.router, &s.x, 0, D, &s.rl, 0, EXPERTS, t);
         p.indep();
         p.label("shared");
@@ -1815,7 +1853,7 @@ impl Mtp {
             let names: Vec<&str> = if inject { vec![&down, &inj] } else { vec![&down] };
             Ok(Hc {
                 norm: norm(&format!("{base}.hc_norm.weight"))?,
-                down: QMat::upload(gpu, &m.concat(&names)?, 1)?,
+                down: QMat::upload(gpu, &padded(m.concat(&names)?), 1)?,
                 up: mat(&format!("{base}.input_mix_weight_up.weight"))?,
             })
         };

@@ -32,6 +32,7 @@ pub struct Ops {
     pub routersig: Kernel,
     pub word: Kernel,
     pub ple: Kernel,
+    pub pleb: Kernel,
     pub qmoe: Kernel,
     pub qmoeb: Kernel,
     pub ksum: Kernel,
@@ -126,6 +127,7 @@ impl Ops {
             routersig: k(include_bytes!("../shaders/routersig.spv"), 3, 8)?,
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
             ple: k(include_bytes!("../shaders/ple.spv"), 7, 7)?,
+            pleb: k(include_bytes!("../shaders/pleb.spv"), 7, 7)?,
             qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 7, 18, lanes)?,
             qmoeb: gpu.kernel(include_bytes!("../shaders/qmoeb.spv"), 6, 14, lanes)?,
             ksum: k(include_bytes!("../shaders/ksum.spv"), 4, 4)?,
@@ -758,6 +760,17 @@ impl<'a> Pass<'a> {
     /// Writes `value` at word `at` of `out` after the steps before (the host polls it).
     pub fn word(&mut self, out: &'a Buffer, at: usize, value: u32) {
         self.push(&self.o.word, vec![out], vec![at as u32, value], [1, 1, 1]);
+    }
+    /// `ple` for a batch without snapshots, its tokens in parallel (pleb.comp's three phases;
+    /// the key rows are overwritten, `gates` holds tokens * streams).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_batch(&mut self, res: &'a Buffer, key: &'a Buffer, value: &'a Buffer, prm: &'a Buffer, cw: &'a Buffer, hist: &'a Buffer, gates: &'a Buffer, width: usize, streams: usize, kernel: usize, dilation: usize, eps: f32, tokens: usize) {
+        let n = width * streams;
+        let c = |phase: u32| vec![width as u32, streams as u32, kernel as u32, dilation as u32, f(eps), tokens as u32, phase];
+        let b = vec![res, key, value, prm, cw, hist, gates];
+        self.push(&self.o.pleb, b.clone(), c(1), [streams as u32, tokens as u32, 1]);
+        self.push(&self.o.pleb, b.clone(), c(2), [n.div_ceil(256) as u32, tokens as u32, 1]);
+        self.push(&self.o.pleb, b, c(3), [n.div_ceil(256) as u32, 1, 1]);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn ple(&mut self, res: &'a Buffer, key: &'a Buffer, value: &'a Buffer, prm: &'a Buffer, cw: &'a Buffer, hist: &'a Buffer, width: usize, streams: usize, kernel: usize, dilation: usize, eps: f32, tokens: usize, snap: Option<&'a Buffer>) {

@@ -1,0 +1,71 @@
+// ple.comp for a batch without snapshots, in three dispatches (phase in the constants):
+// 1. workgroup (stream c, token): the gate and nrm (as ple.comp), nrm written over the key row
+//    (nrm[tok][c*width + d], read by no other workgroup), the gate into gates[tok*streams + c];
+// 2. invocation (channel, token): the dilated causal conv of nrm (earlier tokens of the batch,
+//    else the history) and res += gate*value + silu(conv);
+// 3. invocation per channel: the history becomes the batch's last `past` nrm values.
+// The convolution has no recurrence (it reads nrm only), so tokens run in parallel.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer R { float res[]; };
+layout(set = 0, binding = 1) buffer K { float key[]; };
+layout(set = 0, binding = 2) readonly buffer V { float value[]; };
+layout(set = 0, binding = 3) readonly buffer P { float prm[]; };
+layout(set = 0, binding = 4) readonly buffer W { float cw[]; };
+layout(set = 0, binding = 5) buffer H { float hist[]; };
+layout(set = 0, binding = 6) buffer G { float gates[]; };
+layout(push_constant) uniform Constants { uint width; uint streams; uint kernel; uint dilation; float eps; uint tokens; uint phase; } p;
+shared float red[256];
+float total(float v) {
+    uint t = gl_LocalInvocationIndex;
+    red[t] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
+    float r = red[0];
+    barrier();
+    return r;
+}
+void main() {
+    uint W_ = p.width, n = p.streams * W_, past = (p.kernel - 1u) * p.dilation;
+    if (p.phase == 1u) {
+        uint c = gl_WorkGroupID.x, tok = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
+        uint b = tok * n + c * W_, vb = tok * W_, pb = c * W_;
+        float sk = 0.0, sq = 0.0;
+        for (uint d = t; d < W_; d += 256u) { sk += key[b + d] * key[b + d]; sq += res[b + d] * res[b + d]; }
+        float ik = inversesqrt(total(sk) / float(W_) + p.eps), iq = inversesqrt(total(sq) / float(W_) + p.eps);
+        float dt = 0.0;
+        for (uint d = t; d < W_; d += 256u)
+            dt += key[b + d] * ik * prm[pb + d] * res[b + d] * iq * prm[n + pb + d];
+        float dot_ = total(dt) / sqrt(float(W_));
+        float root = dot_ == 0.0 ? 0.0 : sign(dot_) * sqrt(max(abs(dot_), 1e-6));
+        float gate = 1.0 / (1.0 + exp(-root));
+        float sg = 0.0;
+        for (uint d = t; d < W_; d += 256u) { float g = gate * value[vb + d]; sg += g * g; }
+        float ig = inversesqrt(total(sg) / float(W_) + p.eps);
+        for (uint d = t; d < W_; d += 256u) key[b + d] = gate * value[vb + d] * ig * prm[2u * n + pb + d];
+        if (t == 0u) gates[tok * p.streams + c] = gate;
+        return;
+    }
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= n) return;
+    uint hb = ch * past;
+    if (p.phase == 2u) {
+        uint tok = gl_WorkGroupID.y, c = ch / W_, d = ch % W_;
+        float s = key[tok * n + ch] * cw[ch * p.kernel + p.kernel - 1u];
+        for (uint k = 0u; k + 1u < p.kernel; k++) {
+            uint at = tok + k * p.dilation;   // the input's token + past
+            float x = at >= past ? key[(at - past) * n + ch] : hist[hb + at];
+            s += x * cw[ch * p.kernel + k];
+        }
+        float g = gates[tok * p.streams + c] * value[tok * W_ + d];
+        res[tok * n + ch] += g + s / (1.0 + exp(-s));
+        return;
+    }
+    // Phase 3: hist[i] (token i - past relative to the batch's end).
+    float v[16];
+    for (uint i = 0u; i < past; i++) {
+        uint at = p.tokens + i;   // the value's token + past
+        v[i] = at >= past ? key[(at - past) * n + ch] : hist[hb + at];
+    }
+    for (uint i = 0u; i < past; i++) hist[hb + i] = v[i];
+}
