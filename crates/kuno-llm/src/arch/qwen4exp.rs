@@ -180,6 +180,8 @@ struct Host {
 
 pub struct Qwen4Exp<'g> {
     g: &'g Gguf,
+    /// Positional reads (no shared file lock) for the rows a batch reads from the file.
+    rows: kuno_text::gguf::PositionalReader<'g>,
     gpu: Gpu,
     o: Ops,
     layers: Vec<Layer>,
@@ -652,6 +654,7 @@ impl<'g> Qwen4Exp<'g> {
             let _ = o.qmec_kind(b.dkind.gguf_id());
         }
         Ok(Self {
+            rows: g.file.positional_reader().map_err(|_| "model_read_failed")?,
             out_hc,
             output,
             g,
@@ -1265,25 +1268,42 @@ impl<'g> Qwen4Exp<'g> {
                 (start, (k + 1) * t / nsub - start)
             })
             .collect();
-        // The embeddings, four times each, and the PLE rows (the history advances).
-        let mut emb = Vec::with_capacity(t * HC * D);
+        // The embeddings, four times each, and the PLE rows: the rows' ids in order (the
+        // history advances), then every row read and decoded in parallel.
+        let ids: Vec<Vec<u32>> = tokens
+            .iter()
+            .map(|&token| {
+                self.ple.hash.rows_and_advance(token as i32, &mut self.ple.history).map(|r| r.iter().map(|&v| v as u32).collect()).map_err(|_| "ple_failed")
+            })
+            .collect::<Result<_>>()?;
+        let mut emb = vec![0f32; t * HC * D];
         let mut pe = vec![0f32; t * D];
-        for (i, &token) in tokens.iter().enumerate() {
-            let e = self.g.rows("token_embd.weight", token as usize, 1)?;
-            let mut row = vec![0f32; D];
-            e.decode_row(0, &mut row)?;
-            for _ in 0..HC {
-                emb.extend_from_slice(&row);
-            }
-            let rows = self
-                .ple
-                .hash
-                .rows_and_advance(token as i32, &mut self.ple.history)
-                .map_err(|_| "ple_failed")?;
-            for (r, out) in rows.iter().zip(pe[i * D..][..D].chunks_exact_mut(PLE_DIM)) {
-                let m = self.g.rows("per_layer_token_embd.weight", *r as usize, 1)?;
-                m.decode_row(0, out)?;
-            }
+        {
+            use rayon::prelude::*;
+            let g = self.g;
+            // Rows of the embedding and of the PLE table (larger than memory): positional
+            // reads in parallel (the file's own read path takes a lock per read).
+            let reader = &self.rows;
+            let ev = g.file.tensor("token_embd.weight").ok_or("model_tensor_missing")?;
+            let pv = g.file.tensor("per_layer_token_embd.weight").ok_or("model_tensor_missing")?;
+            let (eb, pb) = (ev.info().row_bytes() as usize, pv.info().row_bytes() as usize);
+            let (ek, pk) = (ev.info().dtype(), pv.info().dtype());
+            emb.par_chunks_mut(HC * D).zip(pe.par_chunks_mut(D)).zip(tokens.par_iter().zip(&ids)).try_for_each_init(Vec::new, |buf: &mut Vec<u8>, ((e4, p), (&token, rows))| -> Result<()> {
+                let fail = |_| "model_read_failed";
+                buf.resize(eb, 0);
+                reader.read_range(ev, (token as usize * eb) as u64, buf).map_err(fail)?;
+                ek.decode(buf, &mut e4[..D]).map_err(|_| "model_decode_failed")?;
+                let (first, rest) = e4.split_at_mut(D);
+                for c in rest.chunks_exact_mut(D) {
+                    c.copy_from_slice(first);
+                }
+                buf.resize(pb, 0);
+                for (r, out) in rows.iter().zip(p.chunks_exact_mut(PLE_DIM)) {
+                    reader.read_range(pv, (*r as usize * pb) as u64, buf).map_err(fail)?;
+                    pk.decode(buf, out).map_err(|_| "model_decode_failed")?;
+                }
+                Ok(())
+            })?;
         }
         for &(st, n) in &subs {
             let k = subs.iter().position(|x| x.0 == st).unwrap_or(0);

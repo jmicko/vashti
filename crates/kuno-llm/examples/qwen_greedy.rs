@@ -24,13 +24,15 @@ fn main() {
     }
     eprintln!("loaded in {:.1}s; prompt {} tokens", t0.elapsed().as_secs_f64(), ids.len());
     let t1 = std::time::Instant::now();
-    let batch: usize = std::env::var("BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
-    if mtp_file.is_some() {
-        m.prompt(&ids).expect("prompt");
-    } else {
+    // As served: prompt() (passes of up to the engine's pass size); BATCH forces forwards of
+    // that many tokens instead.
+    let batch: Option<usize> = std::env::var("BATCH").ok().and_then(|v| v.parse().ok());
+    if let Some(batch) = batch {
         for chunk in ids.chunks(batch) {
             m.forward(chunk, false).expect("forward");
         }
+    } else {
+        m.prompt(&ids).expect("prompt");
     }
     eprintln!("prompt {:.1}s; route waits {:.2}s, host experts {:.2}s, trades {:.2}s, input {:.2}s", t1.elapsed().as_secs_f64(), m.split[0], m.split[1], m.split[2], m.prep[0]);
     if let Some(map) = kuno_llm::ops::PROFILE.lock().unwrap().as_ref() {
