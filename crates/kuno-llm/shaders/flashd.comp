@@ -5,32 +5,156 @@
 // exp(logit - m) v[d] (a thread per d), into part[(h*splits + s)*(dim + 2)]: m, l, acc.
 // Phase 2: workgroup h merges its splits into out[h*dim + d]. Caches [pos][kv_heads][dim];
 // q [heads][dim]; dim a multiple of 4, at most 256.
+// With q8 = 1 phase 2 also writes out's q8_1 copy (block_q8_1_x4) into oq (dim a multiple of 32).
+// With fuse = 1 the token's q, k and v are unrotated in one row (q at 0, k at k_off, v at v_off of
+// the Q buffer) and its position is n - 1: q and k get llama's rotary pairs (2i, 2i + 1, the first
+// `rot` dims; table [pos][rot/2][2]) here, the position's key and value are read from the row,
+// and one workgroup per kv head (its first head's, last split) writes them into the caches.
+// Phase 3 is phase 1 grouped: workgroup (kv head kh, split s) for all G = heads / kv_heads query
+// heads sharing it (G <= 8, dim a multiple of 64), a subgroup of 16 per position reading its key
+// in contiguous runs; partials as phase 1's (phase 2 merges them).
 #version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
-layout(set = 0, binding = 1) readonly buffer K { vec4 kc[]; };
-layout(set = 0, binding = 2) readonly buffer V { float vc[]; };
+layout(set = 0, binding = 1) buffer K { vec4 kc[]; };
+layout(set = 0, binding = 2) buffer V { float vc[]; };
 layout(set = 0, binding = 3) buffer P { float part[]; };
 layout(set = 0, binding = 4) buffer O { float o[]; };
+layout(set = 0, binding = 5) buffer OQ { uint oq[]; };
+layout(set = 0, binding = 6) readonly buffer T { float table[]; };
 layout(push_constant) uniform Constants {
-    uint phase; uint heads; uint kv_heads; uint dim; uint n; float scale; uint splits;
+    uint phase; uint heads; uint kv_heads; uint dim; uint n; float scale; uint splits; uint q8;
+    uint fuse; uint k_off; uint v_off; uint rot;
 } p;
 shared vec4 qs[64];
+shared vec4 qg[8 * 64];
+shared float lg[8 * 256];
+shared float gm[8];
+shared float qf[256];
+shared float kcur[256];
 shared float w[256];
 shared float red[256];
+void grouped() {
+    uint j = gl_LocalInvocationIndex, kh = gl_WorkGroupID.x, s = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID, sl = gl_SubgroupInvocationID;
+    uint G = p.heads / p.kv_heads, dim = p.dim, d4 = dim / 4u, row = p.kv_heads * dim;
+    uint start = s * 256u, count = min(256u, p.n - start), cur = p.n - 1u, half_ = p.rot / 2u;
+    bool fuse = p.fuse != 0u;
+    // The heads' queries (rotated with fuse) and the position's key (rotated) in shared memory.
+    for (uint i = j; i < G * d4; i += 256u) {
+        uint g = i / d4, c = i % d4, at = (kh * G + g) * dim + 4u * c;
+        qg[g * 64u + c] = vec4(q[at], q[at + 1u], q[at + 2u], q[at + 3u]);
+    }
+    if (fuse && j < dim) kcur[j] = q[p.k_off + kh * dim + j];
+    barrier();
+    if (fuse) {
+        // A vec4 (two pairs) per invocation: pairs 2k, 2k + 1 for k = 2c, 2c + 1.
+        uint quads = half_ / 2u;
+        for (uint i = j; i < G * quads; i += 256u) {
+            uint g = i / quads, c = i % quads;
+            vec4 v = qg[g * 64u + c];
+            uint k0 = 2u * c, k1 = k0 + 1u;
+            float c0 = table[(cur * half_ + k0) * 2u], s0 = table[(cur * half_ + k0) * 2u + 1u];
+            float c1 = table[(cur * half_ + k1) * 2u], s1 = table[(cur * half_ + k1) * 2u + 1u];
+            qg[g * 64u + c] = vec4(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0, v.z * c1 - v.w * s1, v.z * s1 + v.w * c1);
+        }
+        if (j < half_) {
+            float c = table[(cur * half_ + j) * 2u], sn = table[(cur * half_ + j) * 2u + 1u];
+            float a = kcur[2u * j], b = kcur[2u * j + 1u];
+            kcur[2u * j] = a * c - b * sn;
+            kcur[2u * j + 1u] = a * sn + b * c;
+        }
+        barrier();
+    }
+    // Logits: subgroup sg takes positions sg, sg + 16, ..
+    for (uint pp = sg; pp < count; pp += 16u) {
+        uint at = ((start + pp) * row + kh * dim) / 4u;
+        bool now = fuse && start + pp == cur;
+        float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for (uint c = sl; c < d4; c += 16u) {
+            vec4 k4 = now ? vec4(kcur[4u * c], kcur[4u * c + 1u], kcur[4u * c + 2u], kcur[4u * c + 3u]) : kc[at + c];
+            for (uint g = 0u; g < G; g++) acc[g] += dot(qg[g * 64u + c], k4);
+        }
+        for (uint g = 0u; g < G; g++) {
+            float d = subgroupAdd(acc[g]);
+            if (sl == 0u) lg[g * 256u + pp] = d * p.scale;
+        }
+    }
+    barrier();
+    // Per head (subgroup g): max, the weights exp(logit - max) in place, their sum.
+    if (sg < G) {
+        float m = -1e30;
+        for (uint pp = sl; pp < count; pp += 16u) m = max(m, lg[sg * 256u + pp]);
+        m = subgroupMax(m);
+        float l = 0.0;
+        for (uint pp = sl; pp < count; pp += 16u) {
+            float e = exp(lg[sg * 256u + pp] - m);
+            lg[sg * 256u + pp] = e;
+            l += e;
+        }
+        l = subgroupAdd(l);
+        if (sl == 0u) {
+            uint base = ((kh * G + sg) * p.splits + s) * (dim + 2u);
+            part[base] = m;
+            part[base + 1u] = l;
+        }
+    }
+    barrier();
+    uint plain = fuse && start + count == p.n ? count - 1u : count;
+    for (uint i = j; i < G * dim; i += 256u) {
+        uint g = i / dim, d = i % dim;
+        float acc = 0.0;
+        for (uint t = 0u; t < plain; t++) acc += lg[g * 256u + t] * vc[(start + t) * row + kh * dim + d];
+        if (plain < count) acc += lg[g * 256u + plain] * q[p.v_off + kh * dim + d];
+        part[((kh * G + g) * p.splits + s) * (dim + 2u) + 2u + d] = acc;
+    }
+    if (fuse && start + count == p.n && j < dim) {
+        vc[cur * row + kh * dim + j] = q[p.v_off + kh * dim + j];
+        if (j < d4) kc[(cur * row + kh * dim) / 4u + j] = vec4(kcur[4u * j], kcur[4u * j + 1u], kcur[4u * j + 2u], kcur[4u * j + 3u]);
+    }
+}
+
 void main() {
+    if (p.phase == 3u) {
+        grouped();
+        return;
+    }
     uint j = gl_LocalInvocationIndex, h = gl_WorkGroupID.x;
     uint kh = h / (p.heads / p.kv_heads), row = p.kv_heads * p.dim;
     if (p.phase == 1u) {
         uint s = gl_WorkGroupID.y, start = s * 256u;
         uint count = min(256u, p.n - start);
-        if (j < p.dim / 4u) qs[j] = vec4(q[h * p.dim + 4u * j], q[h * p.dim + 4u * j + 1u], q[h * p.dim + 4u * j + 2u], q[h * p.dim + 4u * j + 3u]);
+        uint cur = p.n - 1u, half_ = p.rot / 2u;
+        bool fuse = p.fuse != 0u;
+        if (j < p.dim) {
+            qf[j] = q[h * p.dim + j];
+            if (fuse) kcur[j] = q[p.k_off + kh * p.dim + j];
+        }
+        barrier();
+        if (fuse && j < half_) {
+            float c = table[(cur * half_ + j) * 2u], sn = table[(cur * half_ + j) * 2u + 1u];
+            float a = qf[2u * j], b = qf[2u * j + 1u];
+            qf[2u * j] = a * c - b * sn;
+            qf[2u * j + 1u] = a * sn + b * c;
+            a = kcur[2u * j];
+            b = kcur[2u * j + 1u];
+            kcur[2u * j] = a * c - b * sn;
+            kcur[2u * j + 1u] = a * sn + b * c;
+        }
+        barrier();
+        if (j < p.dim / 4u) qs[j] = vec4(qf[4u * j], qf[4u * j + 1u], qf[4u * j + 2u], qf[4u * j + 3u]);
         barrier();
         float logit = -1e30;
         if (j < count) {
-            uint at = ((start + j) * row + kh * p.dim) / 4u;
             float d = 0.0;
-            for (uint i = 0u; i < p.dim / 4u; i++) d += dot(qs[i], kc[at + i]);
+            if (fuse && start + j == cur) {
+                for (uint i = 0u; i < p.dim / 4u; i++) d += dot(qs[i], vec4(kcur[4u * i], kcur[4u * i + 1u], kcur[4u * i + 2u], kcur[4u * i + 3u]));
+            } else {
+                uint at = ((start + j) * row + kh * p.dim) / 4u;
+                for (uint i = 0u; i < p.dim / 4u; i++) d += dot(qs[i], kc[at + i]);
+            }
             logit = d * p.scale;
         }
         red[j] = logit;
@@ -52,8 +176,16 @@ void main() {
         uint base = (h * p.splits + s) * (p.dim + 2u);
         if (j < p.dim) {
             float acc = 0.0;
-            for (uint t = 0u; t < count; t++) acc += w[t] * vc[(start + t) * row + kh * p.dim + j];
+            uint plain = fuse && start + count == p.n ? count - 1u : count;
+            for (uint t = 0u; t < plain; t++) acc += w[t] * vc[(start + t) * row + kh * p.dim + j];
+            if (plain < count) acc += w[plain] * q[p.v_off + kh * p.dim + j];
             part[base + 2u + j] = acc;
+            // The kv head's writer: the position's key and value into the caches (no workgroup
+            // of this pass reads them there).
+            if (fuse && start + count == p.n && h % (p.heads / p.kv_heads) == 0u) {
+                vc[cur * row + kh * p.dim + j] = q[p.v_off + kh * p.dim + j];
+                if (j < p.dim / 4u) kc[(cur * row + kh * p.dim) / 4u + j] = vec4(kcur[4u * j], kcur[4u * j + 1u], kcur[4u * j + 2u], kcur[4u * j + 3u]);
+            }
         }
         if (j == 0u) {
             part[base] = m;
@@ -64,13 +196,35 @@ void main() {
     uint used = (p.n + 255u) / 256u;
     float m = -1e30;
     for (uint s = 0u; s < used; s++) m = max(m, part[(h * p.splits + s) * (p.dim + 2u)]);
-    if (j >= p.dim) return;
-    float l = 0.0, acc = 0.0;
-    for (uint s = 0u; s < used; s++) {
-        uint base = (h * p.splits + s) * (p.dim + 2u);
-        float f = exp(part[base] - m);
-        l += f * part[base + 1u];
-        acc += f * part[base + 2u + j];
+    if (j < p.dim) {
+        float l = 0.0, acc = 0.0;
+        for (uint s = 0u; s < used; s++) {
+            uint base = (h * p.splits + s) * (p.dim + 2u);
+            float f = exp(part[base] - m);
+            l += f * part[base + 1u];
+            acc += f * part[base + 2u + j];
+        }
+        o[h * p.dim + j] = acc / l;
+        w[j] = acc / l;
     }
-    o[h * p.dim + j] = acc / l;
+    if (p.q8 == 0u) return;
+    barrier();
+    // Invocation j < dim / 4 quantizes values 4j..4j+3 (clusters of 8 share a block of 32).
+    if (j < 64u) {
+        bool live = j < p.dim / 4u;
+        vec4 val = live ? vec4(w[4u * j], w[4u * j + 1u], w[4u * j + 2u], w[4u * j + 3u]) : vec4(0.0);
+        vec4 a = abs(val);
+        float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+        float d = amax / 127.0;
+        float di = d != 0.0 ? 1.0 / d : 0.0;
+        vec4 qv = round(val * di);
+        float sum = subgroupClusteredAdd(qv.x + qv.y + qv.z + qv.w, 8u);
+        if (live) {
+            ivec4 iv = ivec4(qv);
+            uint packed = (uint(iv.x) & 255u) | ((uint(iv.y) & 255u) << 8) | ((uint(iv.z) & 255u) << 16) | ((uint(iv.w) & 255u) << 24);
+            uint v4 = h * p.dim / 4u + j, b = v4 / 8u, outer = b / 4u, inner = b % 4u;
+            oq[outer * 36u + 4u + inner * 8u + v4 % 8u] = packed;
+            if (v4 % 8u == 0u) oq[outer * 36u + inner] = packHalf2x16(vec2(d, sum * d));
+        }
+    }
 }

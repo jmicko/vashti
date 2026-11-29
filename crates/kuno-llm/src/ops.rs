@@ -48,6 +48,12 @@ pub struct Ops {
     pub dummy: Buffer,
     /// llama.cpp kernels for few-token batches, by (type, columns), made on first use.
     ggml: std::sync::Mutex<std::collections::HashMap<(u32, u32), &'static Kernel>>,
+    /// llama.cpp's integer-dot mat-vec kernels (q8_1 inputs) by (format, wg, rows), and its
+    /// input quantizer (q8_1, blocks of four).
+    mvq: std::sync::Mutex<std::collections::HashMap<(u32, u32, u32), &'static Kernel>>,
+    pub quantize: Option<Kernel>,
+    /// RMS norm or SwiGLU with the result's q8_1 copy (normq.comp).
+    pub normq: Option<Kernel>,
     /// qmec per weight format (a specialization constant).
     qmec_kinds: std::sync::Mutex<std::collections::HashMap<u32, &'static Kernel>>,
     /// qmmc per weight format.
@@ -72,6 +78,27 @@ impl Ops {
         let k = self.gpu.kernel_spec(spv, 5, 15, None, &[wg, rows, cols]).ok()?;
         let k: &'static Kernel = Box::leak(Box::new(k));
         map.insert(key, k);
+        Some(k)
+    }
+    /// The integer-dot kernel for a format (Q8_0, Q4_0, Q4_K, Q5_K, Q6_K), with the input
+    /// quantizer available.
+    pub fn mvq_kernel(&self, kind: u32, wg: u32, rows: u32) -> Option<&'static Kernel> {
+        self.quantize.as_ref()?;
+        let spv: &[u8] = match kind {
+            2 => include_bytes!("../shaders/ggml-spv/mvq_q4_0.spv"),
+            8 => include_bytes!("../shaders/ggml-spv/mvq_q8_0.spv"),
+            12 => include_bytes!("../shaders/ggml-spv/mvq_q4_k.spv"),
+            13 => include_bytes!("../shaders/ggml-spv/mvq_q5_k.spv"),
+            14 => include_bytes!("../shaders/ggml-spv/mvq_q6_k.spv"),
+            _ => return None,
+        };
+        let mut map = self.mvq.lock().ok()?;
+        if let Some(k) = map.get(&(kind, wg, rows)) {
+            return Some(k);
+        }
+        let k = self.gpu.kernel_spec(spv, 5, 15, Some(16), &[wg, rows, 1]).ok()?;
+        let k: &'static Kernel = Box::leak(Box::new(k));
+        map.insert((kind, wg, rows), k);
         Some(k)
     }
     /// qmec compiled for one weight format.
@@ -113,7 +140,7 @@ impl Ops {
             copy: k(include_bytes!("../shaders/copy.spv"), 2, 6)?,
             flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
             pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
-            flashd: k(include_bytes!("../shaders/flashd.spv"), 5, 7)?,
+            flashd: gpu.kernel(include_bytes!("../shaders/flashd.spv"), 7, 12, Some(16))?,
             gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
             group: k(include_bytes!("../shaders/group.spv"), 3, 5)?,
             qmec: if gpu.has_half8() && gpu.subgroup() == Some(16) {
@@ -148,6 +175,13 @@ impl Ops {
             ggml_q6k: gpu.kernel_spec(include_bytes!("../shaders/ggml-spv/mv_q6_k.spv"), 5, 15, Some(16), &[16, GGML_ROWS, 1])?,
             dummy: gpu.buffer(16)?,
             ggml: Default::default(),
+            mvq: Default::default(),
+            normq: if gpu.subgroup() == Some(16) { gpu.kernel_spec(include_bytes!("../shaders/normq.spv"), 4, 3, Some(16), &[]).ok() } else { None },
+            quantize: if gpu.subgroup() == Some(16) && std::env::var_os("KUNO_LLM_NO_MVQ").is_none() {
+                gpu.kernel_spec(include_bytes!("../shaders/ggml-spv/quantize_q8_1_x4.spv"), 2, 2, Some(16), &[16]).ok()
+            } else {
+                None
+            },
             qmec_kinds: Default::default(),
             qmmc_kinds: Default::default(),
             gpu: gpu.clone(),
@@ -320,6 +354,38 @@ impl<'a> Pass<'a> {
         c[8] = gstride as u32;
         let per = self.o.q.rows_per_group(&c);
         self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
+    }
+    /// x[..n] (at offset 0) as q8_1 blocks of four into `out` (n / 128 * 144 bytes, rounded
+    /// up), for `mv_q8`.
+    pub fn quantize_q8(&mut self, x: &'a Buffer, out: &'a Buffer, n: usize) {
+        let Some(k) = self.o.quantize.as_ref() else { return };
+        let groups = n.div_ceil(64) as u32;
+        self.push(k, vec![x, out], vec![n as u32, groups], [groups.min(65535), 1, 1]);
+    }
+    /// One token's RMS norm of x[..n] (gamma) into y, and its q8_1 copy into xq (normq.comp);
+    /// false (nothing recorded) without the kernel.
+    pub fn rmsnorm_q8(&mut self, x: &'a Buffer, gamma: &'a Buffer, y: &'a Buffer, xq: &'a Buffer, n: usize, eps: f32) -> bool {
+        let Some(k) = self.o.normq.as_ref() else { return false };
+        self.push(k, vec![x, gamma, y, xq], vec![n as u32, 0, f(eps)], [1, 1, 1]);
+        true
+    }
+    /// One token's SwiGLU of its gate|up row (ff each) into y and its q8_1 copy into xq.
+    pub fn glu_q8(&mut self, gu: &'a Buffer, y: &'a Buffer, xq: &'a Buffer, ff: usize) -> bool {
+        let Some(k) = self.o.normq.as_ref() else { return false };
+        self.push(k, vec![gu, &self.o.dummy, y, xq], vec![ff as u32, 1, 0], [ff.div_ceil(1024) as u32, 1, 1]);
+        true
+    }
+    /// One token's product from its q8_1 input (`quantize_q8`) on llama.cpp's integer-dot
+    /// kernel, adding to y with `add`; false if the format has none (nothing recorded).
+    pub fn mv_q8(&mut self, m: &'a QMat, xq: &'a Buffer, y: &'a Buffer, y_off: usize, add: bool) -> bool {
+        let env = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (wg, rows) = (env("KUNO_LLM_MVQ_WG", 64), env("KUNO_LLM_MVQ_ROWS", 2));
+        let Some(k) = self.o.mvq_kernel(m.kind, wg, rows) else { return false };
+        let (r, c) = (m.rows as u32, m.cols as u32);
+        let g = r.div_ceil(rows);
+        let fuse = if add { y } else { &self.o.dummy };
+        self.push(k, vec![&m.buffer, xq, y, fuse, &self.o.dummy], vec![c, c, c, r, r * c, c, r, add as u32, 0, 1, 1, 1, 1, 0, y_off as u32], [g.min(65535), 1, g.div_ceil(65535)]);
+        true
     }
     /// One token's product on llama.cpp's kernel for the format (any it has), else `mv`.
     /// (128 invocations, 2 rows per workgroup: best on the B70 for Q8_0; KUNO_LLM_GGML_WG and
@@ -670,9 +736,24 @@ impl<'a> Pass<'a> {
     /// `part` holds heads * ceil(n_max / 256) * (dim + 2) values).
     #[allow(clippy::too_many_arguments)]
     pub fn flash_decode(&mut self, q: &'a Buffer, k: &'a Buffer, v: &'a Buffer, part: &'a Buffer, out: &'a Buffer, heads: usize, kv_heads: usize, dim: usize, n: usize, splits: usize) {
-        let c = |phase: u32| vec![phase, heads as u32, kv_heads as u32, dim as u32, n as u32, f(1.0 / (dim as f32).sqrt()), splits as u32];
-        self.push(&self.o.flashd, vec![q, k, v, part, out], c(1), [heads as u32, n.div_ceil(256) as u32, 1]);
-        self.push(&self.o.flashd, vec![q, k, v, part, out], c(2), [heads as u32, 1, 1]);
+        self.flash_decode_q8(q, k, v, part, out, None, None, heads, kv_heads, dim, n, splits)
+    }
+    /// `flash_decode`, with `outq` its output's q8_1 copy too (for `mv_q8`; dim % 32 == 0).
+    #[allow(clippy::too_many_arguments)]
+    /// With `fuse` (table, k_off, v_off, rot): q is the token's unrotated q|k|v row, rotated
+    /// here (llama's pairs), its key and value written into the caches at position n - 1.
+    pub fn flash_decode_q8(&mut self, q: &'a Buffer, k: &'a Buffer, v: &'a Buffer, part: &'a Buffer, out: &'a Buffer, outq: Option<&'a Buffer>, fuse: Option<(&'a Buffer, usize, usize, usize)>, heads: usize, kv_heads: usize, dim: usize, n: usize, splits: usize) {
+        let (table, ko, vo, rot) = fuse.unwrap_or((&self.o.dummy, 0, 0, 0));
+        let c = |phase: u32| vec![phase, heads as u32, kv_heads as u32, dim as u32, n as u32, f(1.0 / (dim as f32).sqrt()), splits as u32, outq.is_some() as u32, fuse.is_some() as u32, ko as u32, vo as u32, rot as u32];
+        let oq = outq.unwrap_or(&self.o.dummy);
+        // Grouped (all query heads of a kv head together) where it fits.
+        let g = heads / kv_heads.max(1);
+        if g <= 8 && n >= 1024 && heads % kv_heads.max(1) == 0 && dim % 64 == 0 && dim <= 256 && std::env::var_os("KUNO_LLM_NO_FLASHG").is_none() {
+            self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table], c(3), [kv_heads as u32, n.div_ceil(256) as u32, 1]);
+        } else {
+            self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table], c(1), [heads as u32, n.div_ceil(256) as u32, 1]);
+        }
+        self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table], c(2), [heads as u32, 1, 1]);
     }
     /// `flash` over QSA's chosen positions (sel rows `stride` apart, counts) when given.
     #[allow(clippy::too_many_arguments)]

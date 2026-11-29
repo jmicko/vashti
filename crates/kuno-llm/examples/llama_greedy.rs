@@ -23,7 +23,13 @@ fn main() {
     eprintln!("loaded in {:.1}s; {:?}; prompt {} tokens", t0.elapsed().as_secs_f64(), m.dims, ids.len());
     // TOP: the prompt's next-token log-probabilities (top 5) and exit.
     if std::env::var_os("TOP").is_some() {
-        m.prompt(&ids).expect("prompt");
+        // TOP_STEP: the last token through the single-token path.
+        if std::env::var_os("TOP_STEP").is_some() {
+            m.prompt(&ids[..ids.len() - 1]).expect("prompt");
+            m.speculate(ids[ids.len() - 1], 0, &mut |c| c[0].0).expect("step");
+        } else {
+            m.prompt(&ids).expect("prompt");
+        }
         let l = m.full_logits().expect("logits");
         let max = l.iter().cloned().fold(f32::MIN, f32::max);
         let lse = max + l.iter().map(|v| (v - max).exp()).sum::<f32>().ln();

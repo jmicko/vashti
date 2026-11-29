@@ -1,0 +1,64 @@
+// One token's product inputs as f32 (y) and q8_1 blocks of four (q, llama.cpp's
+// block_q8_1_x4: per 128 values 4 (d, d*sum) half pairs then 32 words of 4 int8): mode 0 the RMS
+// norm of x[..n] times gamma (one workgroup; rmsnorm.comp's sums); mode 1 SwiGLU of the gate|up
+// row x (gate [0, n), up [n, 2n): glu.comp's), a workgroup per 1024 values. n a multiple of 32.
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer G { float gamma[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) buffer Q { uint q[]; };
+layout(push_constant) uniform Constants { uint n; uint mode; float eps; } p;
+shared float part[256];
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    float inv = 1.0;
+    if (p.mode == 0u) {
+        float s = 0.0;
+        for (uint i = t; i < p.n; i += 256u) { float v = x[i]; s += v * v; }
+        part[t] = s;
+        barrier();
+        for (uint h = 128u; h > 0u; h >>= 1) {
+            if (t < h) part[t] += part[t + h];
+            barrier();
+        }
+        inv = inversesqrt(part[0] / float(p.n) + p.eps);
+    }
+    uint n4 = p.n / 4u;
+    uint first = p.mode == 0u ? 0u : gl_WorkGroupID.x * 256u;
+    uint end = p.mode == 0u ? n4 : min(first + 256u, n4);
+    // Every invocation takes every round (the clusters of 8 that share a block stay whole).
+    for (uint r = first; r < (p.mode == 0u ? n4 : first + 256u); r += 256u) {
+        uint v4 = r + t;
+        bool live = v4 < end;
+        vec4 val = vec4(0.0);
+        if (live) {
+            for (uint c = 0u; c < 4u; c++) {
+                uint i = 4u * v4 + c;
+                float v;
+                if (p.mode == 0u) {
+                    v = x[i] * inv * gamma[i];
+                } else {
+                    float g = x[i], u = x[p.n + i];
+                    v = g / (1.0 + exp(-g)) * u;
+                }
+                val[c] = v;
+                y[i] = v;
+            }
+        }
+        vec4 a = abs(val);
+        float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+        float d = amax / 127.0;
+        float di = d != 0.0 ? 1.0 / d : 0.0;
+        vec4 qv = round(val * di);
+        float sum = subgroupClusteredAdd(qv.x + qv.y + qv.z + qv.w, 8u);
+        if (live) {
+            ivec4 iv = ivec4(qv);
+            uint packed = (uint(iv.x) & 255u) | ((uint(iv.y) & 255u) << 8) | ((uint(iv.z) & 255u) << 16) | ((uint(iv.w) & 255u) << 24);
+            uint b = v4 / 8u, outer = b / 4u, inner = b % 4u;
+            q[outer * 36u + 4u + inner * 8u + v4 % 8u] = packed;
+            if (v4 % 8u == 0u) q[outer * 36u + inner] = packHalf2x16(vec2(d, sum * d));
+        }
+    }
+}
