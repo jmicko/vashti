@@ -14,6 +14,10 @@
 // heads sharing it (G <= 8, dim a multiple of 64), a subgroup of 16 per position reading its key
 // in contiguous runs; partials as phase 1's (phase 2 merges them).
 #version 460
+// MAXG: the most query heads per kv head phase 3 takes (flashd4.spv: 4, less shared memory).
+#ifndef MAXG
+#define MAXG 8u
+#endif
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
@@ -38,8 +42,8 @@ layout(push_constant) uniform Constants {
     uint span; uint kv16; uint merge;
 } p;
 shared vec4 qs[64];
-shared vec4 qg[8 * 64];
-shared float lg[8 * 256];
+shared vec4 qg[MAXG * 64];
+shared float lg[MAXG * 256];
 shared float gm[8];
 // The value sums of 4 position groups (phase 3 with G * dim <= 512).
 shared float vr[4 * 512];
@@ -148,10 +152,10 @@ void grouped() {
                     lo = kc[2u * (at8 + c8)];
                     hi = kc[2u * (at8 + c8) + 1u];
                 }
-                [[unroll]] for (uint g = 0u; g < 8u; g++) if (g < G) acc[g] += dot(qg[g * 64u + 2u * c8], lo) + dot(qg[g * 64u + 2u * c8 + 1u], hi);
+                [[unroll]] for (uint g = 0u; g < MAXG; g++) if (g < G) acc[g] += dot(qg[g * 64u + 2u * c8], lo) + dot(qg[g * 64u + 2u * c8 + 1u], hi);
             }
         }
-        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+        [[unroll]] for (uint g = 0u; g < MAXG; g++) {
             if (g < G) {
                 float d = subgroupClusteredAdd(acc[g], 4u);
                 if (ok && quarter == 0u) lg[g * 256u + pp] = d * p.scale;
@@ -189,14 +193,14 @@ void grouped() {
             for (uint t = r; t < plain; t += groups) {
                 uint idx = (start + t) * row + kh * dim + 2u * c;
                 vec2 v2 = p.kv16 != 0u ? unpackHalf2x16(vc16[idx / 2u]) : vec2(vc[idx], vc[idx + 1u]);
-                [[unroll]] for (uint g = 0u; g < 8u; g++) if (g < G) acc[g] += lg[g * 256u + t] * v2;
+                [[unroll]] for (uint g = 0u; g < MAXG; g++) if (g < G) acc[g] += lg[g * 256u + t] * v2;
             }
             if (r == 0u && plain < count) {
                 vec2 v2 = vec2(q[p.v_off + kh * dim + 2u * c], q[p.v_off + kh * dim + 2u * c + 1u]);
-                [[unroll]] for (uint g = 0u; g < 8u; g++) if (g < G) acc[g] += lg[g * 256u + plain] * v2;
+                [[unroll]] for (uint g = 0u; g < MAXG; g++) if (g < G) acc[g] += lg[g * 256u + plain] * v2;
             }
             if (r < 4u) {
-                [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                [[unroll]] for (uint g = 0u; g < MAXG; g++) {
                     if (g < G) {
                         vr[r * 512u + g * dim + 2u * c] = acc[g].x;
                         vr[r * 512u + g * dim + 2u * c + 1u] = acc[g].y;

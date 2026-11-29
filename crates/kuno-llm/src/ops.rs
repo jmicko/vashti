@@ -25,6 +25,9 @@ pub struct Ops {
     /// probabilities as halves, sums f32: relative error ~5e-4, 4.3x faster at 6.5K tokens).
     pub flash2: Option<Kernel>,
     pub flashd: Kernel,
+    /// flashd for at most 4 query heads per kv head (phase 3 with less shared memory: more
+    /// workgroups resident).
+    pub flashd4: Kernel,
     /// flashd's per-kv-head split counts (each pass's last workgroup resets them).
     pub counters: Buffer,
     pub tohalf: Kernel,
@@ -144,6 +147,7 @@ impl Ops {
             flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
             pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
             flashd: gpu.kernel(include_bytes!("../shaders/flashd.spv"), 8, 15, Some(16))?,
+            flashd4: gpu.kernel(include_bytes!("../shaders/flashd4.spv"), 8, 15, Some(16))?,
             counters: quant::upload(gpu, &[0u8; 4096])?,
             tohalf: k(include_bytes!("../shaders/tohalf.spv"), 2, 6)?,
             gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
@@ -771,20 +775,21 @@ impl<'a> Pass<'a> {
         let span = if grouped { std::env::var("KUNO_LLM_FLASHG_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(auto).clamp(16, 256) } else { 256 };
         let c = |phase: u32| vec![phase, heads as u32, kv_heads as u32, dim as u32, n as u32, f(1.0 / (dim as f32).sqrt()), splits as u32, outq.is_some() as u32, fuse.is_some() as u32, ko as u32, vo as u32, rot as u32, span as u32, kv16 as u32, merge as u32];
         let oq = outq.unwrap_or(&self.o.dummy);
+        let kernel = if g <= 4 { &self.o.flashd4 } else { &self.o.flashd };
         let label = self.label;
         if Pass::profiling() {
             self.label = "attend split";
         }
         if grouped {
-            self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table, &self.o.counters], c(3), [kv_heads as u32, n.div_ceil(span) as u32, 1]);
+            self.push(kernel, vec![q, k, v, part, out, oq, table, &self.o.counters], c(3), [kv_heads as u32, n.div_ceil(span) as u32, 1]);
         } else {
-            self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table, &self.o.counters], c(1), [heads as u32, n.div_ceil(256) as u32, 1]);
+            self.push(kernel, vec![q, k, v, part, out, oq, table, &self.o.counters], c(1), [heads as u32, n.div_ceil(256) as u32, 1]);
         }
         if Pass::profiling() {
             self.label = "attend merge";
         }
         if !merge {
-            self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table, &self.o.counters], c(2), [heads as u32, 1, 1]);
+            self.push(kernel, vec![q, k, v, part, out, oq, table, &self.o.counters], c(2), [heads as u32, 1, 1]);
         }
         self.label = label;
     }
