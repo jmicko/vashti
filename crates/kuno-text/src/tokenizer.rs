@@ -18,6 +18,8 @@ use crate::{Error, GgufFile, MetadataValue, Result};
 /// The pre-tokenizer of GGUF `tokenizer.ggml.pre = "lfm2"` (llama.cpp's LLAMA3 expression):
 /// digits in runs of up to three, and pieces already in the vocabulary skip the merges.
 const PATTERN_LFM2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// `tekken` (Mistral Nemo): llama.cpp's TEKKEN expression (with ignore_merges).
+const PATTERN_TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Clone, Debug)]
@@ -95,7 +97,8 @@ impl Qwen35Tokenizer {
         let pre = text(metadata, "tokenizer.ggml.pre")?;
         // glm4 (GLM 5) and llama-bpe (Llama 3) are llama.cpp's LLAMA3 expression with
         // ignore_merges, as lfm2.
-        let lfm2 = pre == "lfm2" || pre == "glm4" || pre == "llama-bpe";
+        let tekken = pre == "tekken";
+        let lfm2 = pre == "lfm2" || pre == "glm4" || pre == "llama-bpe" || tekken;
         if text(metadata, "tokenizer.ggml.model")? != "gpt2" || (pre != "qwen35" && !lfm2) {
             return Err(Error::InvalidFormat(
                 "unsupported tokenizer model or pretokenizer",
@@ -107,12 +110,12 @@ impl Qwen35Tokenizer {
         // (Absent, llama.cpp adds it for Llama 3's tokenizer.)
         let add_bos = match metadata.get("tokenizer.ggml.add_bos_token") {
             Some(MetadataValue::Bool(b)) => *b,
-            None => pre == "llama-bpe",
+            None => pre == "llama-bpe" || tekken,
             _ => false,
         };
         // Only for Llama 3's tokenizer, whose callers prepend it; the others' (Qwen, GLM, LFM)
         // never do.
-        if add_bos && pre != "llama-bpe" {
+        if add_bos && pre != "llama-bpe" && !tekken {
             return Err(Error::InvalidFormat("implicit BOS/EOS is unsupported"));
         }
         if !matches!(
@@ -288,7 +291,7 @@ impl Qwen35Tokenizer {
                 .map(|(id, piece)| (piece.clone(), id as u32))
                 .collect()
         });
-        let pretokenizer = RegexBuilder::new(if lfm2 { PATTERN_LFM2 } else { PATTERN })
+        let pretokenizer = RegexBuilder::new(if tekken { PATTERN_TEKKEN } else if lfm2 { PATTERN_LFM2 } else { PATTERN })
             .backtrack_limit(limits.regex_backtrack_limit)
             .delegate_size_limit(8 * 1024 * 1024)
             .delegate_dfa_size_limit(2 * 1024 * 1024)

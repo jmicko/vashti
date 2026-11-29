@@ -7,7 +7,8 @@ use kuno_llm::model::Model;
 fn main() {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let g = kuno_llm::Gguf::open(&paths).expect("model");
-    let tok = kuno_text::Qwen35Tokenizer::from_gguf(&g.file, kuno_text::TokenizerLimits::default()).expect("tokenizer");
+    let limits = kuno_text::TokenizerLimits { max_special_tokens: 4096, ..Default::default() };
+    let tok = kuno_text::Qwen35Tokenizer::from_gguf(&g.file, limits).expect("tokenizer");
     let file = std::env::var("PROMPT_FILE").ok().map(|f| std::fs::read_to_string(f).expect("prompt file"));
     let prompt = file.or_else(|| std::env::var("PROMPT").ok()).unwrap_or_else(|| "The capital of France is".into());
     let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
