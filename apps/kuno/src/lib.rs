@@ -5,6 +5,7 @@ pub mod collections;
 pub mod config;
 pub mod deployment;
 pub mod gateway;
+pub mod gotmpl;
 mod image_access;
 pub mod image_engine;
 pub mod image_privacy;
