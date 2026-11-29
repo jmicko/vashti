@@ -124,7 +124,7 @@ impl Ops {
             ecomb: k(include_bytes!("../shaders/ecomb.spv"), 4, 6)?,
             hostlist: k(include_bytes!("../shaders/hostlist.spv"), 3, 1)?,
             flash2: if gpu.has_half8() && gpu.subgroup() == Some(16) && std::env::var_os("KUNO_LLM_NO_FLASH2").is_none() {
-                Some(gpu.kernel(include_bytes!("../shaders/flash2.spv"), 7, 11, Some(16))?)
+                Some(gpu.kernel(include_bytes!("../shaders/flash2.spv"), 7, 13, Some(16))?)
             } else {
                 None
             },
@@ -735,18 +735,45 @@ impl<'a> Pass<'a> {
         sel: Option<(&'a Buffer, &'a Buffer, usize)>,
         matrices: bool,
     ) {
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, sel, matrices, false)
+    }
+    /// Dense causal attention of a batch (`flash`) with flash2's workgroups taking 16 / G
+    /// tokens each (the caches read once per block of tokens: long prompts of dense models).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_blocked(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, kv_heads: usize, dim: usize, base: usize, tokens: usize) {
+        let gate = &self.o.dummy;
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, kv_heads, dim, base, tokens, None, true, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn flash_tb(
+        &mut self,
+        q: &'a Buffer,
+        q_stride: usize,
+        k: &'a Buffer,
+        v: &'a Buffer,
+        out: &'a Buffer,
+        o_stride: usize,
+        gate: &'a Buffer,
+        gate_at: [usize; 3],
+        heads: usize,
+        kv_heads: usize,
+        dim: usize,
+        base: usize,
+        tokens: usize,
+        sel: Option<(&'a Buffer, &'a Buffer, usize)>,
+        matrices: bool,
+        blocked: bool,
+    ) {
         let (sb, cb, stride) = sel.unwrap_or((&self.o.dummy, &self.o.dummy, 0));
         // Batches: the query heads sharing a kv head together on matrices.
         let g = heads / kv_heads.max(1);
         let wide = matrices && tokens > 4 && g <= 16 && heads % kv_heads.max(1) == 0 && dim % 32 == 0 && dim <= 256;
-        let (kernel, grid) = match (&self.o.flash2, wide) {
-            (Some(k2), true) => (k2, [kv_heads as u32, tokens as u32, 1]),
-            _ => (&self.o.flash, [heads as u32, tokens as u32, 1]),
+        let tb = if blocked && sel.is_none() && g > 0 && 16 % g == 0 && std::env::var_os("KUNO_LLM_NO_FLASH_BLOCKS").is_none() { 16 / g } else { 1 };
+        let (kernel, grid, two) = match (&self.o.flash2, wide) {
+            (Some(k2), true) => (k2, [kv_heads as u32, tokens.div_ceil(tb) as u32, 1], true),
+            _ => (&self.o.flash, [heads as u32, tokens as u32, 1], false),
         };
-        self.push(
-            kernel,
-            vec![q, k, v, out, gate, sb, cb],
-            vec![
+        let mut c = vec![
                 heads as u32,
                 kv_heads as u32,
                 dim as u32,
@@ -758,9 +785,11 @@ impl<'a> Pass<'a> {
                 gate_at[0] as u32,
                 gate_at[2] as u32,
                 stride as u32,
-            ],
-            grid,
-        );
+            ];
+        if two {
+            c.extend_from_slice(&[tokens as u32, tb as u32]);
+        }
+        self.push(kernel, vec![q, k, v, out, gate, sb, cb], c, grid);
     }
     /// QSA's pooled keys of blocks b0 .. b0 + count (pool.comp).
     #[allow(clippy::too_many_arguments)]

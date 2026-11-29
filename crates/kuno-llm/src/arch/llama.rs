@@ -271,7 +271,7 @@ impl<'g> Llama<'g> {
             if t == 1 {
                 p.flash_decode(&s.q, &b.kc, &b.vc, &s.part, &s.att, dm.heads, dm.kv_heads, dm.head_dim, pos + 1, self.max_positions.div_ceil(256));
             } else {
-                p.flash(&s.q, qd, &b.kc, &b.vc, &s.att, qd, &s.tmp, [0, 0, 0], dm.heads, dm.kv_heads, dm.head_dim, pos, t);
+                p.flash_blocked(&s.q, qd, &b.kc, &b.vc, &s.att, qd, dm.heads, dm.kv_heads, dm.head_dim, pos, t);
             }
             p.label("attention");
             if t == 1 && ggml {

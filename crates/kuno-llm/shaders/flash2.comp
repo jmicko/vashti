@@ -26,6 +26,9 @@ layout(set = 0, binding = 6) readonly buffer Cnt { uint cnt[]; };
 layout(push_constant) uniform Constants {
     uint heads; uint kv_heads; uint dim; uint base; float scale; uint q_stride; uint o_stride;
     uint gstride; uint g_off; uint g_tstride; uint sel_stride;
+    // tb > 1 (dense only): workgroup y takes tokens tb*y .. +tb (of `tokens`), row r being
+    // token r / G's head r % G (tb * G <= 16): the keys and values read once for all.
+    uint tokens; uint tb;
 } p;
 
 #define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
@@ -46,19 +49,23 @@ uvec4 pack8(vec4 a, vec4 b) {
 }
 
 void main() {
-    uint kh = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint kh = gl_WorkGroupID.x, tb = max(p.tb, 1u), t0 = gl_WorkGroupID.y * tb;
     uint lane = gl_LocalInvocationIndex, sg = gl_SubgroupID, sl = gl_SubgroupInvocationID;
     uint G = p.heads / p.kv_heads, dim = p.dim, dv = dim / 4u, rs = dim / 8u;
     bool sparse = p.sel_stride > 0u;
-    uint n = sparse ? cnt[t] : p.base + t + 1u;
+    // This workgroup's tokens (tb of them, the last block's fewer).
+    uint nt = tb == 1u ? 1u : min(tb, p.tokens - t0);
+    uint t = t0;
+    // Positions the chunks cover: the last token's.
+    uint n = sparse ? cnt[t] : p.base + t0 + nt;
     uint so = t * p.sel_stride;
     // Q (scaled) as halves; O zeroed.
     {
         uint r = lane / 16u, part = lane % 16u;
         for (uint c = part; c < rs; c += 16u) {
             vec4 a = vec4(0.0), b = vec4(0.0);
-            if (r < G) {
-                uint i = (t * p.q_stride + (kh * G + r) * dim) / 4u + c * 2u;
+            if (r < G * nt) {
+                uint i = ((t0 + r / G) * p.q_stride + (kh * G + r % G) * dim) / 4u + c * 2u;
                 a = q[i] * p.scale;
                 b = q[i + 1u] * p.scale;
             }
@@ -98,19 +105,22 @@ void main() {
             coopMatStore(s, ss, rt * 8u * KT + kt * 16u, KT, gl_CooperativeMatrixLayoutRowMajor);
         }
         barrier();
-        // Online softmax: subgroup r takes head row r (2 positions a lane).
+        // Online softmax: subgroup r takes head row r (2 positions a lane), row r's token
+        // seeing positions below nr.
         {
             uint r = sg;
-            float s0 = (c0 + 2u * sl < n) ? ss[r * KT + 2u * sl] : -1e30;
-            float s1 = (c0 + 2u * sl + 1u < n) ? ss[r * KT + 2u * sl + 1u] : -1e30;
+            bool live = r < G * nt;
+            uint nr = sparse || tb == 1u ? n : p.base + t0 + r / G + 1u;
+            float s0 = (c0 + 2u * sl < nr) ? ss[r * KT + 2u * sl] : -1e30;
+            float s1 = (c0 + 2u * sl + 1u < nr) ? ss[r * KT + 2u * sl + 1u] : -1e30;
             float mc = max(m, subgroupMax(max(s0, s1)));
-            float e0 = (c0 + 2u * sl < n && r < G) ? exp(s0 - mc) : 0.0;
-            float e1 = (c0 + 2u * sl + 1u < n && r < G) ? exp(s1 - mc) : 0.0;
+            float e0 = (c0 + 2u * sl < nr && live) ? exp(s0 - mc) : 0.0;
+            float e1 = (c0 + 2u * sl + 1u < nr && live) ? exp(s1 - mc) : 0.0;
             float cr = exp(m - mc);
             l = l * cr + subgroupAdd(e0 + e1);
             m = mc;
             sp[r * (KT / 2u) + sl] = packHalf2x16(vec2(e0, e1));
-            if (sl == 0u) corr[r] = r < G ? cr : 1.0;
+            if (sl == 0u) corr[r] = live ? cr : 1.0;
         }
         // The chunk's values over the keys (S is in ss now).
         for (uint c = part; c < rs / 2u; c += 8u) {
@@ -144,10 +154,10 @@ void main() {
     }
     if (sl == 0u) lsum[sg] = l;
     barrier();
-    for (uint i = lane; i < G * dim; i += 256u) {
-        uint r = i / dim, d = i % dim, h = kh * G + r;
+    for (uint i = lane; i < G * nt * dim; i += 256u) {
+        uint r = i / dim, d = i % dim, h = kh * G + r % G, tt = t0 + r / G;
         float v = os[r * dim + d] / lsum[r];
-        if (p.gstride > 0u) v /= 1.0 + exp(-gate[p.g_off + t * p.g_tstride + h * p.gstride + d]);
-        o[t * p.o_stride + h * dim + d] = v;
+        if (p.gstride > 0u) v /= 1.0 + exp(-gate[p.g_off + tt * p.g_tstride + h * p.gstride + d]);
+        o[tt * p.o_stride + h * dim + d] = v;
     }
 }
