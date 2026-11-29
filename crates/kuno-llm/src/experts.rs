@@ -108,6 +108,25 @@ pub fn swiglu(g: f32, u: f32, c: f32) -> f32 {
     g / (1.0 + (-g).exp()) * u
 }
 
+/// Device memory free, in bytes allocations can take: the driver's budget figure corrected by
+/// how much a probe allocation moves it (Mesa's Xe figures drop by ~0.9 of each allocation, so
+/// they understate the room by ~10%).
+pub fn device_free(gpu: &Gpu) -> u64 {
+    let f0 = gpu.free_memory().unwrap_or(0);
+    const PROBE: u64 = 256 << 20;
+    let ratio = gpu
+        .buffer(PROBE)
+        .ok()
+        .and_then(|b| {
+            let f1 = gpu.free_memory()?;
+            drop(b);
+            Some(f0.saturating_sub(f1) as f64 / PROBE as f64)
+        })
+        .filter(|r| (0.5..=1.0).contains(r))
+        .unwrap_or(1.0);
+    (f0 as f64 / ratio) as u64
+}
+
 /// Tokens for a use's weight to halve.
 pub const HALF_LIFE: f32 = 64.0;
 
@@ -328,6 +347,46 @@ impl Bank {
         Some(self.host_slot_at(h as usize))
     }
 
+    /// Records that differ from the file's (a check of trades' copies and bookkeeping): every
+    /// expert's on the device where its slot says, and in its host slot if it has one.
+    pub fn check_records(&self, gpu: &Gpu, g: &Gguf, n: &Names) -> Result<usize> {
+        let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
+        let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
+        let gate_bytes = gv.info().row_bytes() as usize * dv.info().row_len() as usize;
+        let down_bytes = dv.info().row_bytes() as usize * gv.info().row_len() as usize;
+        let gseg = gate_bytes.next_multiple_of(16);
+        let reader = g.file.positional_reader().map_err(|_| "model_read_failed")?;
+        let rec = self.record_bytes();
+        let mut want = vec![0u8; rec];
+        let mut bad = 0;
+        for e in 0..self.slot.len() {
+            let fail = |_| "model_read_failed";
+            reader.read_range_direct(gv, (e * gate_bytes) as u64, &mut want[..gate_bytes]).map_err(fail)?;
+            reader.read_range_direct(uv, (e * gate_bytes) as u64, &mut want[gseg..gseg + gate_bytes]).map_err(fail)?;
+            reader.read_range_direct(dv, (e * down_bytes) as u64, &mut want[2 * gseg..2 * gseg + down_bytes]).map_err(fail)?;
+            let parts = |r: &[u8]| r[..gate_bytes] == want[..gate_bytes] && r[gseg..gseg + gate_bytes] == want[gseg..gseg + gate_bytes] && r[2 * gseg..2 * gseg + down_bytes] == want[2 * gseg..2 * gseg + down_bytes];
+            if self.slot[e] != u32::MAX
+                && let Some(w) = self.w.as_ref()
+            {
+                let (in_x, word) = self.slot_word(self.slot[e] as usize);
+                let buf = if in_x { self.xbuf.as_deref().unwrap_or(w) } else { w };
+                if !parts(&gpu.download(buf, word as u64 * 4, rec)?) {
+                    bad += 1;
+                }
+            }
+            if let Some((chunk, at)) = self.host_at(e)
+                && self.plain.is_empty()
+            {
+                // SAFETY: no pass or copy writes the arena while the engine is idle.
+                let bytes = unsafe { self.arena[chunk].bytes() };
+                if !parts(&bytes[at * 4..at * 4 + rec]) {
+                    bad += 1;
+                }
+            }
+        }
+        Ok(bad)
+    }
+
     /// Host slot `h`'s record: (chunk, word offset).
     pub fn host_slot_at(&self, h: usize) -> (usize, usize) {
         if !self.plain.is_empty() {
@@ -358,12 +417,20 @@ impl Bank {
     /// must run before the bank is next used. Returns (slot, expert in, expert out, the host
     /// slot the expert in comes from).
     pub fn plan_trade(&mut self) -> Option<(usize, usize, usize, usize)> {
+        let (s, hot, cold, hs) = self.peek_trade(&[])?;
+        self.apply_trade(s, hot, cold, hs);
+        Some((s, hot, cold, hs))
+    }
+
+    /// `plan_trade`'s choice without the bookkeeping (`apply_trade`); experts in `avoid`
+    /// are not brought in.
+    pub fn peek_trade(&self, avoid: &[usize]) -> Option<(usize, usize, usize, usize)> {
         self.w.as_ref()?;
         if self.arena.is_empty() {
             return None;
         }
         let hot = (0..self.uses.len())
-            .filter(|e| self.slot[*e] == u32::MAX)
+            .filter(|e| self.slot[*e] == u32::MAX && !avoid.contains(e))
             .max_by(|a, b| self.uses[*a].total_cmp(&self.uses[*b]))?;
         let (s, cold) = self
             .resident
@@ -374,7 +441,15 @@ impl Bank {
         if self.uses[hot] < 1.25 * self.uses[cold] + 0.5 {
             return None;
         }
-        let hs = self.hslot[hot] as usize;
+        Some((s, hot, cold, self.hslot[hot] as usize))
+    }
+
+    /// A peeked trade's bookkeeping, if it still applies (slot `s` holds `cold`, `hot` is in
+    /// host slot `hs`).
+    pub fn apply_trade(&mut self, s: usize, hot: usize, cold: usize, hs: usize) -> bool {
+        if self.resident.get(s) != Some(&cold) || self.slot[hot] != u32::MAX || self.hslot[hot] as usize != hs {
+            return false;
+        }
         self.slot[hot] = s as u32;
         self.slot[cold] = u32::MAX;
         self.resident[s] = hot;
@@ -384,7 +459,7 @@ impl Bank {
             self.hslot[cold] = hs as u32;
             self.hslot[hot] = u32::MAX;
         }
-        Some((s, hot, cold, hs))
+        true
     }
 
     /// Whether a trade into slot `s` swaps records (the slot has no host copy behind it).

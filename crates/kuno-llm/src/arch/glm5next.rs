@@ -37,6 +37,28 @@ const PREFETCH_MIN: usize = 256;
 /// (qwen4exp's scheme; the extras copied back after).
 /// Two extras buffers (each under 4 GB: kernels address bytes in 32 bits): slot k is the
 /// start of buffer k; bank i's extras are in buffer i % 2.
+/// Decode's trades on the copy engine (KUNO_LLM_SYNC_TRADES: on the main queue, as prompts'):
+/// a round's incoming records are copied from the host into `stage` beside compute; the next
+/// forward opens with device copies (the outgoing records into trade_tmp, the staged ones into
+/// their slots) and, once its first routes are out (those copies ran), the outgoing records
+/// go back to the host slots the incoming left. Until then the host waits before computing
+/// one of them.
+struct Async {
+    tl: Timeline,
+    v: u64,
+    turn: usize,
+    /// Planned (bookkeeping not yet changed), staged by the copy that signals `staged_v`.
+    staged: Vec<crate::experts::Trade>,
+    staged_v: u64,
+    staging: Option<kuno_image::engine::gpu::Copying>,
+    /// Swapped in by the current forward's first pass; written back after its first routes.
+    commit: Vec<crate::experts::Trade>,
+    /// (bank, expert) whose host records the copy signalling `wb_v` writes.
+    wb: Vec<(usize, usize)>,
+    wb_v: u64,
+    writing: Option<kuno_image::engine::gpu::Copying>,
+}
+
 struct Prefetch {
     exts: [std::sync::Arc<Buffer>; 2],
     order: Vec<Mapped>,
@@ -46,6 +68,8 @@ struct Prefetch {
     base: u64,
 }
 
+/// The recent share of drafts accepted above which decode drafts DRAFTS ahead (else one).
+const ACCEPT_ALL: f32 = 0.75;
 /// Drafts a speculative step takes at most (KDA snapshots per draft: ~150 MB).
 pub const DRAFTS: usize = 2;
 /// Saved points kept (the ends of recent prompts: KDA states, ~150 MB each).
@@ -93,6 +117,9 @@ struct Carried<'a> {
     shared: &'a Buffer,
     eg: &'a Buffer,
 }
+/// The expert profile: (bank, expert) pairs by how often a mixed corpus routed to them
+/// (counts only; generated with glm_greedy's PROMPTS_FILE and KUNO_LLM_PROFILE_OUT).
+const PROFILE: &[u8] = include_bytes!("../../data/glm5next-expert-profile.bin");
 /// Device memory kept free besides the experts.
 const RESERVE: u64 = 1536 << 20;
 
@@ -355,6 +382,8 @@ struct Host {
 }
 
 pub struct Glm<'g> {
+    /// (First: dropped first, its copies waited for while the buffers they use live.)
+    asy: std::sync::Mutex<Option<Async>>,
     g: &'g Gguf,
     pub dims: Dims,
     gpu: Gpu,
@@ -382,6 +411,7 @@ pub struct Glm<'g> {
     turn: usize,
     pub trades: usize,
     trade_tmp: Option<Buffer>,
+    trade_stage: Option<Buffer>,
     trade_words: usize,
     pre: Option<Prefetch>,
     /// Per sub-batch after the first: x, coef, shared, eg.
@@ -398,6 +428,9 @@ pub struct Glm<'g> {
     written: Vec<u32>,
     /// Speculation: verifications, drafts proposed and accepted.
     pub spec_stats: [usize; 3],
+    /// With KUNO_LLM_PROFILE_OUT: every routed choice counted per (bank, expert), for
+    /// `write_profile` (an expert popularity profile; counts only, nothing of the text).
+    counts: Option<Vec<u64>>,
 }
 
 impl<'g> Glm<'g> {
@@ -406,6 +439,9 @@ impl<'g> Glm<'g> {
             return Err("model_architecture_unsupported");
         }
         let dm = Dims::read(g)?;
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            eprintln!("vram start: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+        }
         let o = Ops::new(&gpu)?;
         let k = Kernels::new(&gpu)?;
         let mat = |name: &str| -> Result<QMat> { QMat::upload(&gpu, &g.matrix(name)?, 1) };
@@ -481,6 +517,9 @@ impl<'g> Glm<'g> {
             };
             blocks.push(Block { attn_mix: mixer("attn", "attn_norm.weight")?, ffn_mix: mixer("ffn", "ffn_norm.weight")?, attention, ffn });
         }
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            eprintln!("vram blocks: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+        }
         let output = mat("output.weight")?;
         let out_norm = floats(&gpu, &vec("output_norm.weight")?)?;
         let t = MAX_BATCH;
@@ -532,12 +571,14 @@ impl<'g> Glm<'g> {
         let names: Vec<(usize, Names)> = (dm.dense_lead..dm.layers)
             .map(|l| (l, Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") }))
             .collect();
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            eprintln!("vram scratch: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+        }
         let rec = names.iter().map(|(_, n)| record_bytes(g, n)).max().transpose()?.unwrap_or(1);
         let hall = zeros(&gpu, SUBS * t * n)?;
         // The draft block and the KDA snapshots, with speculation.
-        // (Off by default: a verification reads so many more host-memory experts that it
-        // costs about what its accepted drafts save; KUNO_LLM_SPEC=1 turns it on.)
-        let spec = std::env::var("KUNO_LLM_SPEC").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > 0;
+        // (KUNO_LLM_SPEC=0 turns it off.)
+        let spec = std::env::var("KUNO_LLM_SPEC").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1) > 0;
         let il = dm.layers;
         let mtp = if spec && g.has(&format!("blk.{il}.nextn.eh_proj.weight")) {
             let b = |s: &str| format!("blk.{il}.{s}");
@@ -591,38 +632,102 @@ impl<'g> Glm<'g> {
         } else {
             Vec::new()
         };
-        let free = gpu.free_memory().unwrap_or(0).saturating_sub(RESERVE) as usize;
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            eprintln!("vram before experts: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+        }
+        let free = crate::experts::device_free(&gpu).saturating_sub(RESERVE) as usize;
         let budget = std::env::var("KUNO_LLM_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20).unwrap_or(free);
         let blocks_moe = names.len().max(1);
-        let per = (budget / rec / blocks_moe).min(dm.experts);
-        // With streaming: `x` of each block's residents are extras, in the extras buffer
-        // between long batches, which needs room for two slots of the most host experts a
-        // block has: blocks * x >= 2 (experts - per + x).
-        let x = if prefetch && blocks_moe > 2 { (2 * (dm.experts - per)).div_ceil(blocks_moe - 2) } else { 0 };
-        let (keep, x) = if x < per { (per - x, x) } else { (per, 0) };
-        let host_most = dm.experts - keep;
-        let half = blocks_moe.div_ceil(2);
-        let exts = if x > 0 {
-            let size = (host_most.max(half * x) * rec) as u64;
-            if size > u32::MAX as u64 {
+        // The most residents per block that fit, each bank's records at their own size (the
+        // blocks' formats differ). With streaming `x` of them are extras, in the extras
+        // buffers between long batches, which need room for two slots of the most host
+        // experts a block has (records at the largest size): blocks * x >= 2 (experts - per + x).
+        let recs: Vec<usize> = names.iter().map(|(_, n)| record_bytes(g, n)).collect::<Result<_>>()?;
+        // (bank, expert) pairs most used first: the expert profile (counts over a mixed corpus,
+        // data/glm5next-expert-profile.bin), else every bank's experts in order, round-robin.
+        let ranked: Vec<(usize, usize)> = crate::experts::read_profile(PROFILE, blocks_moe, dm.experts)
+            .unwrap_or_else(|_| (0..dm.experts).flat_map(|e| (0..blocks_moe).map(move |b| (b, e))).collect());
+        // Residents in rank order while the budget lasts (busier blocks get more); with
+        // streaming, the least used of them (each block keeping at least the fewest any block
+        // has) move to the two extras buffers (banks by parity), which need room for a slot of
+        // the most host experts a block has at the largest record size.
+        let place = |budget: usize| {
+            let mut res: Vec<Vec<usize>> = vec![Vec::new(); blocks_moe];
+            let mut used = 0;
+            let mut n = 0;
+            for &(b, e) in &ranked {
+                if used + recs[b] > budget {
+                    break;
+                }
+                used += recs[b];
+                res[b].push(e);
+                n += 1;
+            }
+            let mut extra: Vec<Vec<usize>> = vec![Vec::new(); blocks_moe];
+            let mut sizes = [0usize; 2];
+            if prefetch && blocks_moe > 2 {
+                let fewest = res.iter().map(Vec::len).min().unwrap_or(0);
+                let target = (dm.experts - fewest) * rec;
+                let mut keep: Vec<usize> = res.iter().map(Vec::len).collect();
+                let mut par = [0usize; 2];
+                let mut demote = vec![0usize; blocks_moe];
+                for &(b, _) in ranked[..n].iter().rev() {
+                    if keep[b] > fewest && par[b % 2] + recs[b] <= target {
+                        keep[b] -= 1;
+                        demote[b] += 1;
+                        par[b % 2] += recs[b];
+                    }
+                }
+                for b in 0..blocks_moe {
+                    let k = res[b].len() - demote[b];
+                    extra[b] = res[b].split_off(k);
+                }
+                sizes = [target.max(par[0]), target.max(par[1])];
+            }
+            let total: usize = res.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum::<usize>() + sizes[0] + sizes[1];
+            (res, extra, sizes, total)
+        };
+        // The most residents whose placement (with its extras buffers) fits: bisection.
+        let (mut lo, mut hi) = (0usize, budget);
+        while hi - lo > rec {
+            let mid = lo + (hi - lo) / 2;
+            if place(mid).3 <= budget { lo = mid } else { hi = mid }
+        }
+        let (base, extra, sizes, total) = place(lo);
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            let res: usize = base.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum();
+            let ex: usize = extra.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum();
+            eprintln!("placement: budget {} MiB, fill {} MiB, total {} MiB, residents {} MiB, extras {} MiB in buffers {:?} MiB, recs {:?} KiB",
+                budget >> 20, lo >> 20, total >> 20, res >> 20, ex >> 20, sizes.map(|z| z >> 20), recs.iter().map(|r| r >> 10).collect::<std::collections::BTreeSet<_>>());
+        }
+        let per = base.iter().zip(&extra).map(|(a, b)| a.len() + b.len()).sum::<usize>() / blocks_moe;
+        let keep = base.iter().map(Vec::len).min().unwrap_or(0);
+        let x = extra.iter().map(Vec::len).sum::<usize>() / blocks_moe;
+        let exts = if extra.iter().any(|e| !e.is_empty()) {
+            if sizes.iter().any(|&z| z as u64 > u32::MAX as u64) {
                 return Err("model_too_large");
             }
-            Some([std::sync::Arc::new(gpu.buffer(size)?), std::sync::Arc::new(gpu.buffer(size)?)])
+            Some([std::sync::Arc::new(gpu.buffer(sizes[0] as u64)?), std::sync::Arc::new(gpu.buffer(sizes[1] as u64)?)])
         } else {
             None
         };
+        // Each bank's extras: after the earlier banks' of its parity.
+        let mut xoffs = vec![0usize; blocks_moe];
+        let mut at = [0usize; 2];
+        for b in 0..blocks_moe {
+            xoffs[b] = at[b % 2] / 4;
+            at[b % 2] += extra[b].len() * recs[b];
+        }
         let banks = {
             use rayon::prelude::*;
             let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
-            let base: Vec<usize> = (0..keep).collect();
-            let extra: Vec<usize> = (keep..keep + x).collect();
             pool.install(|| {
                 names
                     .par_iter()
                     .enumerate()
                     .map(|(i, (l, nm))| {
-                        let xb = exts.as_ref().map(|e| (&e[i % 2], (i / 2) * x * rec / 4));
-                        let mut b = Bank::load_split(&gpu, g, nm, &base, &extra, xb, true)?;
+                        let xb = exts.as_ref().filter(|_| !extra[i].is_empty()).map(|e| (&e[i % 2], xoffs[i]));
+                        let mut b = Bank::load_split(&gpu, g, nm, &base[i], &extra[i], xb, true)?;
                         b.clamp = dm.clamp_expert[*l];
                         b.used = used;
                         Ok(b)
@@ -645,10 +750,36 @@ impl<'g> Glm<'g> {
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
             eprintln!("experts: {per} per block on the device ({keep} + {x} extras), record {} KiB, streaming {}", rec >> 10, pre.is_some());
         }
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            eprintln!("vram after experts: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+        }
+        let counts = std::env::var_os("KUNO_LLM_PROFILE_OUT").map(|_| vec![0u64; moe * dm.experts]);
         let timeline = gpu.timeline()?;
-        let trades = std::env::var("KUNO_LLM_TRADES").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
+        let trades = std::env::var("KUNO_LLM_TRADES").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize);
         let trade_tmp = if trades > 0 { Some(gpu.buffer((trades * rec) as u64)?) } else { None };
+        let asy = if trades > 0 && gpu.has_copy_queue() && std::env::var_os("KUNO_LLM_SYNC_TRADES").is_none() {
+            Some(Async {
+                tl: gpu.timeline()?,
+                v: 0,
+                turn: 0,
+                staged: Vec::new(),
+                staged_v: 0,
+                staging: None,
+                commit: Vec::new(),
+                wb: Vec::new(),
+                wb_v: 0,
+                writing: None,
+            })
+        } else {
+            None
+        };
+        let trade_stage = if asy.is_some() { Some(gpu.buffer((trades * rec) as u64)?) } else { None };
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            eprintln!("vram at the end: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+        }
         Ok(Self {
+            asy: std::sync::Mutex::new(asy),
+            trade_stage,
             g,
             dims: dm,
             gpu,
@@ -682,6 +813,7 @@ impl<'g> Glm<'g> {
             points,
             written: vec![u32::MAX; max_positions],
             spec_stats: [0; 3],
+            counts,
         })
     }
 
@@ -741,6 +873,14 @@ impl<'g> Glm<'g> {
     /// A long batch entirely on the device, its host experts streamed on the copy engine:
     /// sub-batches of MAX_BATCH, block-major (a block's experts copied once for all).
     fn forward_device(&mut self, tokens: &[u32]) -> Result<()> {
+        let r = self.forward_device_inner(tokens);
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            eprintln!("vram after a long batch: {} MiB free", self.gpu.free_memory().unwrap_or(0) >> 20);
+        }
+        r
+    }
+
+    fn forward_device_inner(&mut self, tokens: &[u32]) -> Result<()> {
         let t = tokens.len();
         let dm = self.dims.clone();
         let n = dm.n;
@@ -765,6 +905,7 @@ impl<'g> Glm<'g> {
             }
             self.gpu.write_mapped(&self.h.emb, (k * MAX_BATCH * 4 * n * 4) as u64, &emb)?;
         }
+        self.drain_trades()?;
         // Pending trades first, alone: the copy engine reads host slots they rewrite.
         if !self.pending.is_empty() {
             let mut p = Pass::new(&self.o);
@@ -901,11 +1042,21 @@ impl<'g> Glm<'g> {
         }
         result?;
         self.advance(tokens)?;
+        let mut all_counts = Vec::with_capacity(self.banks.len());
         for (bank, u) in self.banks.iter_mut().zip(&self.usage) {
             let mut counts = vec![0f32; dm.experts];
             self.gpu.read_mapped(u, 0, &mut counts)?;
             let counts: Vec<u32> = counts.iter().map(|v| v.to_bits()).collect();
             bank.note_counts(&counts, subs[nsub - 1].1);
+            all_counts.push(counts);
+        }
+        if let Some(c) = self.counts.as_mut() {
+            let e = dm.experts;
+            for (b, cs) in all_counts.iter().enumerate() {
+                for (x, &n) in cs.iter().enumerate() {
+                    c[b * e + x] += n as u64;
+                }
+            }
         }
         if self.trade_tmp.is_some() {
             crate::experts::plan_trades(&mut self.banks, &mut self.pending, &mut self.turn, self.trades);
@@ -1177,6 +1328,7 @@ impl<'g> Glm<'g> {
         // (the next block's head waits). Block l's head waits for 2l, its experts for 2l + 1.
         let single = t <= MAX_VERIFY;
         let base = self.released;
+        let committed = if self.pending.is_empty() { self.commit_trades()? } else { Vec::new() };
         let mut passes: Vec<(Pass, u64)> = Vec::with_capacity(2 * blocks + 2);
         if !self.pending.is_empty() {
             // The trades' copies first (the host computes no expert of this forward before
@@ -1184,6 +1336,8 @@ impl<'g> Glm<'g> {
             let mut p = Pass::new(&self.o);
             crate::experts::record_trades(&mut p, &self.banks, &self.pending, self.trade_tmp.as_ref(), self.trade_words);
             passes.push((p, base));
+        } else if !committed.is_empty() {
+            passes.push((self.record_commit(&committed)?, base));
         }
         let rows: Vec<usize> = if all { (0..t).collect() } else { vec![t - 1] };
         for l in 0..=blocks {
@@ -1224,6 +1378,7 @@ impl<'g> Glm<'g> {
                         passes[i].0.run(&self.gpu)?;
                         i += 1;
                     }
+                    self.trades_after_route(*bank, &host)?;
                     let h = std::time::Instant::now();
                     self.host_batch(*bank, &host, t)?;
                     if let Ok(mut pr) = crate::ops::PROFILE.lock()
@@ -1285,6 +1440,7 @@ impl<'g> Glm<'g> {
                     }
                     self.timeline.signal(base + 2 * l as u64 + 1)?;
                     self.host_count.fetch_add(host.len(), std::sync::atomic::Ordering::Relaxed);
+                    self.trades_after_route(*bank, &host)?;
                     self.host_batch(*bank, &host, t)?;
                     self.timeline.signal(base + 2 * l as u64 + 2)
                 })();
@@ -1324,15 +1480,255 @@ impl<'g> Glm<'g> {
         Ok(())
     }
 
+    /// Records differing from the file's over every bank (trade copies finished first).
+    pub fn check_records(&mut self) -> Result<usize> {
+        self.drain_trades()?;
+        if !self.pending.is_empty() {
+            let mut p = Pass::new(&self.o);
+            crate::experts::record_trades(&mut p, &self.banks, &self.pending, self.trade_tmp.as_ref(), self.trade_words);
+            p.run(&self.gpu)?;
+            drop(p);
+            self.pending.clear();
+        }
+        let dm = self.dims.clone();
+        let mut bad = 0;
+        let mut b = 0;
+        for l in 0..dm.layers {
+            if let Ffn::Moe { bank, .. } = &self.blocks[l].ffn {
+                let n = Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") };
+                bad += self.banks[*bank].check_records(&self.gpu, self.g, &n)?;
+                b += 1;
+            }
+        }
+        eprintln!("checked {b} banks");
+        Ok(bad)
+    }
+
+    /// The ranked (bank, expert) pairs of the counted choices, in Strata's STRP format.
+    pub fn write_profile(&self, path: &std::path::Path) -> Result<()> {
+        let c = self.counts.as_ref().ok_or("profile_not_counted")?;
+        let e = self.dims.experts;
+        let mut pairs: Vec<(u64, usize)> = c.iter().copied().enumerate().map(|(i, n)| (n, i)).collect();
+        pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut out = b"STRP".to_vec();
+        for w in [1u32, self.banks.len() as u32, e as u32, 0, pairs.len() as u32] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for (_, i) in pairs {
+            out.extend_from_slice(&((i / e) as u16).to_le_bytes());
+            out.extend_from_slice(&((i % e) as u16).to_le_bytes());
+        }
+        std::fs::write(path, out).map_err(|_| "profile_write_failed")
+    }
+
     /// The banks learn the forward's choices; the next trades are planned.
     fn adapt(&mut self, chosen: &[Vec<usize>]) {
+        if let Some(c) = self.counts.as_mut() {
+            let e = self.dims.experts;
+            for (b, ch) in chosen.iter().enumerate() {
+                for &x in ch {
+                    c[b * e + x] += 1;
+                }
+            }
+        }
         self.pending.clear();
         for (bank, c) in self.banks.iter_mut().zip(chosen) {
             bank.note(c);
         }
         if self.trade_tmp.is_some() {
-            crate::experts::plan_trades(&mut self.banks, &mut self.pending, &mut self.turn, self.trades);
+            if self.asy.lock().map(|a| a.is_some()).unwrap_or(false) {
+                let _ = self.stage_trades();
+            } else {
+                crate::experts::plan_trades(&mut self.banks, &mut self.pending, &mut self.turn, self.trades);
+            }
         }
+    }
+
+    /// Plans a round of trades (one per bank at most) and starts copying their incoming
+    /// records into the stage, unless a round is under way.
+    fn stage_trades(&mut self) -> Result<()> {
+        let mut guard = self.asy.lock().map_err(|_| "gpu_failed")?;
+        let Some(a) = guard.as_mut() else { return Ok(()) };
+        if !a.wb.is_empty() && a.writing.is_some() && a.tl.value()? >= a.wb_v {
+            if let Some(c) = a.writing.take() {
+                c.wait()?;
+            }
+            a.wb.clear();
+        }
+        self.stage_round(a)
+    }
+
+    /// `stage_trades` with the state held. Experts whose host records are being written
+    /// back are not brought in (their slots are in flux).
+    fn stage_round(&self, a: &mut Async) -> Result<()> {
+        if !a.staged.is_empty() || !a.commit.is_empty() || a.staging.is_some() {
+            return Ok(());
+        }
+        let blocks = self.banks.len();
+        let mut plan = Vec::new();
+        for i in 0..blocks {
+            if plan.len() >= self.trades {
+                break;
+            }
+            let l = (a.turn + i) % blocks;
+            let avoid: Vec<usize> = a.wb.iter().filter(|w| w.0 == l).map(|w| w.1).collect();
+            if let Some((s, hot, cold, hs)) = self.banks[l].peek_trade(&avoid) {
+                plan.push((l, s, hot, cold, hs));
+            }
+        }
+        a.turn = (a.turn + 1) % blocks.max(1);
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let words = self.trade_words;
+        let stage = self.trade_stage.as_ref().ok_or("gpu_failed")?;
+        let copies: Vec<(&Buffer, &Buffer, Vec<(u64, u64, u64)>)> = plan
+            .iter()
+            .enumerate()
+            .map(|(i, &(l, _, _, _, hs))| {
+                let b = &self.banks[l];
+                let (chunk, at) = b.host_slot_at(hs);
+                (b.arena[chunk].buffer(), stage, vec![(at as u64 * 4, (i * words * 4) as u64, b.record_bytes() as u64)])
+            })
+            .collect();
+        let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = copies.iter().map(|(f, t, r)| (*f, *t, r.as_slice())).collect();
+        a.v += 1;
+        // (After a write-back under way: the timeline's values complete in order.)
+        let after = [(&a.tl, a.wb_v)];
+        let waits: &[(&Timeline, u64)] = if a.writing.is_some() { &after } else { &[] };
+        // SAFETY: the arena and stage are the engine's; the copy is waited for (commit_trades,
+        // drain_trades) before the stage is reused or the engine dropped.
+        a.staging = Some(unsafe { self.gpu.copy_regions_begin(&list, waits, &[(&a.tl, a.v)]) }?);
+        a.staged_v = a.v;
+        a.staged = plan;
+        Ok(())
+    }
+
+    /// A staged round's device copies and bookkeeping (the forward's first pass), when its
+    /// records are in and the last write-back (from trade_tmp) is done.
+    fn commit_trades(&mut self) -> Result<Vec<(usize, crate::experts::Trade)>> {
+        let mut guard = self.asy.lock().map_err(|_| "gpu_failed")?;
+        let Some(a) = guard.as_mut() else { return Ok(Vec::new()) };
+        if a.staged.is_empty() || a.tl.value()? < a.staged_v || (!a.wb.is_empty() && a.tl.value()? < a.wb_v) {
+            return Ok(Vec::new());
+        }
+        if let Some(c) = a.staging.take() {
+            c.wait()?;
+        }
+        if let Some(c) = a.writing.take() {
+            c.wait()?;
+        }
+        a.wb.clear();
+        let plan = std::mem::take(&mut a.staged);
+        // (i: the trade's place in the stage and trade_tmp.)
+        let mut done = Vec::new();
+        for (i, &(l, s, hot, cold, hs)) in plan.iter().enumerate() {
+            if self.banks[l].apply_trade(s, hot, cold, hs) {
+                done.push((i, (l, s, hot, cold, hs)));
+            }
+        }
+        // The trade_tmp place of each committed trade is its stage place: commit keeps them.
+        a.commit = plan.iter().map(|&x| if done.iter().any(|d| d.1 == x) { x } else { (usize::MAX, 0, 0, 0, 0) }).collect();
+        Ok(done)
+    }
+
+    /// The committed trades' device copies: the outgoing records of swaps into trade_tmp,
+    /// the staged ones into their slots, then the slot tables.
+    fn record_commit(&self, done: &[(usize, crate::experts::Trade)]) -> Result<Pass<'_>> {
+        let words = self.trade_words;
+        let tmp = self.trade_tmp.as_ref().ok_or("gpu_failed")?;
+        let stage = self.trade_stage.as_ref().ok_or("gpu_failed")?;
+        let mut p = Pass::new(&self.o);
+        p.label("trades");
+        let swaps: Vec<&(usize, (usize, usize, usize, usize, usize))> = done.iter().filter(|d| self.banks[d.1.0].swaps(d.1.1)).collect();
+        for (k, &&(i, (l, s, ..))) in swaps.iter().enumerate() {
+            let b = &self.banks[l];
+            let (in_x, word) = b.slot_word(s);
+            let w = b.w.as_ref().ok_or("gpu_failed")?;
+            let src = if in_x { b.xbuf.as_deref().unwrap_or(w) } else { w };
+            p.copyw(b.record_bytes() / 4, src, word, tmp, i * words);
+            if k + 1 < swaps.len() {
+                p.indep();
+            }
+        }
+        for &(i, (l, s, ..)) in done {
+            let b = &self.banks[l];
+            let (in_x, word) = b.slot_word(s);
+            let w = b.w.as_ref().ok_or("gpu_failed")?;
+            let dst = if in_x { b.xbuf.as_deref().unwrap_or(w) } else { w };
+            p.copyw(b.record_bytes() / 4, stage, i * words, dst, word);
+            p.indep();
+        }
+        for &(_, (l, s, hot, cold, _)) in done {
+            let b = &self.banks[l];
+            p.word(&b.slots, hot, s as u32);
+            p.indep();
+            p.word(&b.slots, cold, u32::MAX);
+            p.indep();
+            p.word(&b.resident_buf, s, hot as u32);
+            p.indep();
+        }
+        Ok(p)
+    }
+
+    /// Called with a block's routes out: the committed round's write-back starts (its device
+    /// copies ran before the routes); a host expert still being written back is waited for.
+    fn trades_after_route(&self, bank: usize, host: &[(usize, usize, f32)]) -> Result<()> {
+        let mut guard = self.asy.lock().map_err(|_| "gpu_failed")?;
+        let Some(a) = guard.as_mut() else { return Ok(()) };
+        if a.commit.iter().any(|c| c.0 != usize::MAX) {
+            let words = self.trade_words;
+            let tmp = self.trade_tmp.as_ref().ok_or("gpu_failed")?;
+            let mut copies = Vec::new();
+            let mut wb = Vec::new();
+            for (i, &(l, s, _, cold, hs)) in a.commit.iter().enumerate() {
+                if l == usize::MAX || !self.banks[l].swaps(s) {
+                    continue;
+                }
+                let b = &self.banks[l];
+                let (chunk, at) = b.host_slot_at(hs);
+                copies.push((tmp, b.arena[chunk].buffer(), vec![((i * words * 4) as u64, at as u64 * 4, b.record_bytes() as u64)]));
+                wb.push((l, cold));
+            }
+            a.commit.clear();
+            if !copies.is_empty() {
+                let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = copies.iter().map(|(f, t, r)| (*f, *t, r.as_slice())).collect();
+                a.v += 1;
+                // SAFETY: trade_tmp and the arena are the engine's; the copy is waited for
+                // before trade_tmp is reused, the slots read, or the engine dropped.
+                a.writing = Some(unsafe { self.gpu.copy_regions_begin(&list, &[], &[(&a.tl, a.v)]) }?);
+                a.wb_v = a.v;
+                a.wb = wb;
+            }
+            // The next round now, its copies behind the write-back (in by the next forward).
+            if bank != usize::MAX {
+                self.stage_round(a)?;
+            }
+        }
+        if !a.wb.is_empty() && host.iter().any(|h| a.wb.contains(&(bank, h.1))) {
+            if let Some(c) = a.writing.take() {
+                c.wait()?;
+            }
+            a.wb.clear();
+        }
+        Ok(())
+    }
+
+    /// Every trade copy finished; a staged round not yet committed is dropped (its
+    /// bookkeeping never changed), a committed one written back.
+    fn drain_trades(&mut self) -> Result<()> {
+        self.trades_after_route(usize::MAX, &[])?;
+        let mut guard = self.asy.lock().map_err(|_| "gpu_failed")?;
+        let Some(a) = guard.as_mut() else { return Ok(()) };
+        if let Some(c) = a.staging.take() {
+            c.wait()?;
+        }
+        if let Some(c) = a.writing.take() {
+            c.wait()?;
+        }
+        a.staged.clear();
+        a.wb.clear();
+        Ok(())
     }
 
     /// The router's choices for `t` tokens: (expert, weight) per token.
@@ -1733,9 +2129,16 @@ impl<'g> Glm<'g> {
         if !emit(x) {
             return Ok(());
         }
+        // Drafts per step: all of `drafts` while most are accepted (a recent average), else
+        // one (a rejected second draft costs a verification's extra host experts).
+        let mut rate = 1.0f32;
         while outputs < count {
             let room = count - outputs;
-            let ys = self.speculate(x, drafts.min(room - 1), &mut |c| sampler.choose(c))?;
+            let k = if rate >= ACCEPT_ALL { drafts } else { drafts.min(1) }.min(room - 1);
+            let ys = self.speculate(x, k, &mut |c| sampler.choose(c))?;
+            if k > 0 && self.mtp.is_some() {
+                rate = 0.85 * rate + 0.15 * (ys.len().saturating_sub(1) as f32 / k as f32);
+            }
             for &y in &ys {
                 outputs += 1;
                 if !emit(y) || outputs >= count {

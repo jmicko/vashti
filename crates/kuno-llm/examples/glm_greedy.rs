@@ -14,7 +14,30 @@ fn main() {
     let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
     let ids = tok.encode(&prompt, true).expect("encode");
     let gpu = Gpu::open_copy(Select::Vendor(0x8086)).expect("gpu");
-    let mut m = Glm::new(&g, gpu, 4096).expect("engine");
+    let mut m = Glm::new(&g, gpu, std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)).expect("engine");
+    // PROMPTS_FILE: prompts separated by lines of ====, each from an empty sequence, N tokens
+    // each (an expert profile's corpus with KUNO_LLM_PROFILE_OUT).
+    if let Ok(f) = std::env::var("PROMPTS_FILE") {
+        let all = std::fs::read_to_string(f).expect("prompts");
+        for (i, p) in all.split("\n====\n").enumerate() {
+            let ids = tok.encode(p.trim(), true).expect("encode");
+            m.reset().expect("reset");
+            let mut sampler = kuno_llm::sample::Sampler::new(i as u64, 0.7, 20, 0.95, 0.0);
+            let mut made = 0;
+            let t = std::time::Instant::now();
+            m.decode(&ids, n, 0, &mut sampler, None, kuno_llm::sample::First::Any, &mut |x| {
+                made += 1;
+                !tok.is_special(x)
+            })
+            .expect("decode");
+            eprintln!("prompt {i}: {} tokens read, {made} made, {:.1}s", ids.len(), t.elapsed().as_secs_f64());
+        }
+        if let Ok(out) = std::env::var("KUNO_LLM_PROFILE_OUT") {
+            m.write_profile(std::path::Path::new(&out)).expect("profile");
+            eprintln!("profile written to {out}");
+        }
+        return;
+    }
     eprintln!("loaded in {:.1}s; prompt {} tokens; {} residents per block", t0.elapsed().as_secs_f64(), ids.len(), m.banks[0].capacity);
     let prof = |on: bool| {
         if on {
@@ -30,7 +53,9 @@ fn main() {
     prof(std::env::var_os("PROFILE_PROMPT").is_some());
     let t1 = std::time::Instant::now();
     let drafts: usize = std::env::var("DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-    let mut sampler = kuno_llm::sample::Sampler::new(1, 0.0, 0, 1.0, 0.0);
+    // TEMP: sampled (top-k 20, top-p 0.95) instead of greedy.
+    let temp: f32 = std::env::var("TEMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let mut sampler = if temp > 0.0 { kuno_llm::sample::Sampler::new(7, temp, 20, 0.95, 0.0) } else { kuno_llm::sample::Sampler::new(1, 0.0, 0, 1.0, 0.0) };
     let mut text = Vec::new();
     let mut first_at = None;
     let mut host0 = 0;
@@ -59,4 +84,7 @@ fn main() {
     let n = count;
     eprintln!("host experts per decoded token: {:.1}", (m.host_count.load(std::sync::atomic::Ordering::Relaxed) - host0) as f64 / n.max(1) as f64);
     eprintln!("{n} tokens in {dt:.1}s ({:.1} tok/s)", (n.max(2) - 1) as f64 / dt);
+    if std::env::var_os("CHECK_RECORDS").is_some() {
+        eprintln!("records differing from the file: {}", m.check_records().expect("check"));
+    }
 }

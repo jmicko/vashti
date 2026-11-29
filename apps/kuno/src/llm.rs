@@ -51,8 +51,8 @@ impl Engine<'_> {
     fn forget_points(&mut self) {
         each!(self, forget_points())
     }
-    /// Drafts a step takes: Qwen's MTP block pays; GLM's verifications read too many more of
-    /// its host-memory experts to (KUNO_LLM_SPEC turns its draft block on).
+    /// Drafts a step takes at most (GLM's decode drafts one while few second drafts are
+    /// accepted; KUNO_LLM_SPEC=0 turns its draft block off).
     fn drafts(&self) -> usize {
         match self {
             Engine::Qwen(_) => kuno_llm::arch::qwen4exp::DRAFTS,

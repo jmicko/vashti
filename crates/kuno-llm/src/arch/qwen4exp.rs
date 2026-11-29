@@ -579,7 +579,7 @@ impl<'g> Qwen4Exp<'g> {
             }
             _ => None,
         };
-        let free = gpu.free_memory().unwrap_or(0).saturating_sub(RESERVE) as usize;
+        let free = crate::experts::device_free(&gpu).saturating_sub(RESERVE) as usize;
         let budget = std::env::var("KUNO_LLM_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20).unwrap_or(free);
         // The most used (block, expert) pairs first (Strata's public profile), until the
         // device's memory is spent: busier blocks get more slots. With prefetching, the two
