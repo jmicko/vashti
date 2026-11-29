@@ -25,6 +25,7 @@ pub struct Ops {
     /// probabilities as halves, sums f32: relative error ~5e-4, 4.3x faster at 6.5K tokens).
     pub flash2: Option<Kernel>,
     pub flashd: Kernel,
+    pub tohalf: Kernel,
     pub stage: Kernel,
     pub ecomb: Kernel,
     pub gdnout: Kernel,
@@ -140,7 +141,8 @@ impl Ops {
             copy: k(include_bytes!("../shaders/copy.spv"), 2, 6)?,
             flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
             pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
-            flashd: gpu.kernel(include_bytes!("../shaders/flashd.spv"), 7, 12, Some(16))?,
+            flashd: gpu.kernel(include_bytes!("../shaders/flashd.spv"), 7, 14, Some(16))?,
+            tohalf: k(include_bytes!("../shaders/tohalf.spv"), 2, 6)?,
             gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
             group: k(include_bytes!("../shaders/group.spv"), 3, 5)?,
             qmec: if gpu.has_half8() && gpu.subgroup() == Some(16) {
@@ -151,7 +153,7 @@ impl Ops {
             ecomb: k(include_bytes!("../shaders/ecomb.spv"), 4, 6)?,
             hostlist: k(include_bytes!("../shaders/hostlist.spv"), 3, 1)?,
             flash2: if gpu.has_half8() && gpu.subgroup() == Some(16) && std::env::var_os("KUNO_LLM_NO_FLASH2").is_none() {
-                Some(gpu.kernel(include_bytes!("../shaders/flash2.spv"), 7, 13, Some(16))?)
+                Some(gpu.kernel(include_bytes!("../shaders/flash2.spv"), 7, 14, Some(16))?)
             } else {
                 None
             },
@@ -194,6 +196,12 @@ const GGML_MIN_ROWS: usize = 4096;
 
 /// Rows per workgroup of the llama.cpp kernels (best on the B70 for the Q6_K head).
 const GGML_ROWS: u32 = 4;
+
+/// Whether one token's attention runs grouped (flashd phase 3: what f16 caches need).
+pub fn flash_decode_groups(heads: usize, kv_heads: usize, dim: usize) -> bool {
+    let g = heads / kv_heads.max(1);
+    g <= 8 && heads % kv_heads.max(1) == 0 && dim % 64 == 0 && dim <= 256
+}
 
 /// llama.cpp's mat-vec kernel for a GGUF type id (shaders/ggml-spv), if it has one.
 fn ggml_spv(kind: u32) -> Option<&'static [u8]> {
@@ -736,24 +744,41 @@ impl<'a> Pass<'a> {
     /// `part` holds heads * ceil(n_max / 256) * (dim + 2) values).
     #[allow(clippy::too_many_arguments)]
     pub fn flash_decode(&mut self, q: &'a Buffer, k: &'a Buffer, v: &'a Buffer, part: &'a Buffer, out: &'a Buffer, heads: usize, kv_heads: usize, dim: usize, n: usize, splits: usize) {
-        self.flash_decode_q8(q, k, v, part, out, None, None, heads, kv_heads, dim, n, splits)
+        self.flash_decode_q8(q, k, v, part, out, None, None, false, heads, kv_heads, dim, n, splits)
     }
     /// `flash_decode`, with `outq` its output's q8_1 copy too (for `mv_q8`; dim % 32 == 0).
     #[allow(clippy::too_many_arguments)]
     /// With `fuse` (table, k_off, v_off, rot): q is the token's unrotated q|k|v row, rotated
     /// here (llama's pairs), its key and value written into the caches at position n - 1.
-    pub fn flash_decode_q8(&mut self, q: &'a Buffer, k: &'a Buffer, v: &'a Buffer, part: &'a Buffer, out: &'a Buffer, outq: Option<&'a Buffer>, fuse: Option<(&'a Buffer, usize, usize, usize)>, heads: usize, kv_heads: usize, dim: usize, n: usize, splits: usize) {
+    /// `kv16`: the caches hold halves (the grouped kernel only: `flash_decode_groups`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_decode_q8(&mut self, q: &'a Buffer, k: &'a Buffer, v: &'a Buffer, part: &'a Buffer, out: &'a Buffer, outq: Option<&'a Buffer>, fuse: Option<(&'a Buffer, usize, usize, usize)>, kv16: bool, heads: usize, kv_heads: usize, dim: usize, n: usize, splits: usize) {
         let (table, ko, vo, rot) = fuse.unwrap_or((&self.o.dummy, 0, 0, 0));
-        let c = |phase: u32| vec![phase, heads as u32, kv_heads as u32, dim as u32, n as u32, f(1.0 / (dim as f32).sqrt()), splits as u32, outq.is_some() as u32, fuse.is_some() as u32, ko as u32, vo as u32, rot as u32];
-        let oq = outq.unwrap_or(&self.o.dummy);
-        // Grouped (all query heads of a kv head together) where it fits.
+        // Grouped (all query heads of a kv head together) where it fits, in splits of `span`
+        // positions (enough workgroups to fill the device; `splits` strides the partials and
+        // must cover n / 64).
         let g = heads / kv_heads.max(1);
-        if g <= 8 && n >= 1024 && heads % kv_heads.max(1) == 0 && dim % 64 == 0 && dim <= 256 && std::env::var_os("KUNO_LLM_NO_FLASHG").is_none() {
-            self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table], c(3), [kv_heads as u32, n.div_ceil(256) as u32, 1]);
+        let grouped = flash_decode_groups(heads, kv_heads, dim) && (kv16 || std::env::var_os("KUNO_LLM_NO_FLASHG").is_none());
+        let _ = g;
+        // (B70, Llama 3.1 8B: 16 best below 512 positions, 128 at 1.6K, 256 at 6.5K.)
+        let auto = if n < 512 { 16 } else if n < 1024 { 32 } else if n < 3072 { 128 } else { 256 };
+        let span = if grouped { std::env::var("KUNO_LLM_FLASHG_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(auto).clamp(16, 256) } else { 256 };
+        let c = |phase: u32| vec![phase, heads as u32, kv_heads as u32, dim as u32, n as u32, f(1.0 / (dim as f32).sqrt()), splits as u32, outq.is_some() as u32, fuse.is_some() as u32, ko as u32, vo as u32, rot as u32, span as u32, kv16 as u32];
+        let oq = outq.unwrap_or(&self.o.dummy);
+        let label = self.label;
+        if Pass::profiling() {
+            self.label = "attend split";
+        }
+        if grouped {
+            self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table], c(3), [kv_heads as u32, n.div_ceil(span) as u32, 1]);
         } else {
             self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table], c(1), [heads as u32, n.div_ceil(256) as u32, 1]);
         }
+        if Pass::profiling() {
+            self.label = "attend merge";
+        }
         self.push(&self.o.flashd, vec![q, k, v, part, out, oq, table], c(2), [heads as u32, 1, 1]);
+        self.label = label;
     }
     /// `flash` over QSA's chosen positions (sel rows `stride` apart, counts) when given.
     #[allow(clippy::too_many_arguments)]
@@ -816,14 +841,21 @@ impl<'a> Pass<'a> {
         sel: Option<(&'a Buffer, &'a Buffer, usize)>,
         matrices: bool,
     ) {
-        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, sel, matrices, false)
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, sel, matrices, false, false)
     }
     /// Dense causal attention of a batch (`flash`) with flash2's workgroups taking 16 / G
     /// tokens each (the caches read once per block of tokens: long prompts of dense models).
     #[allow(clippy::too_many_arguments)]
-    pub fn flash_blocked(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, kv_heads: usize, dim: usize, base: usize, tokens: usize) {
+    /// (`kv16`: caches of halves; flash2 must exist.)
+    pub fn flash_blocked(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, kv_heads: usize, dim: usize, base: usize, tokens: usize, kv16: bool) {
         let gate = &self.o.dummy;
-        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, kv_heads, dim, base, tokens, None, true, true)
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, kv_heads, dim, base, tokens, None, true, true, kv16)
+    }
+    /// f32 rows into f16 storage (tohalf.comp): `rows` rows of n values, offsets and strides
+    /// in values (all even).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_half(&mut self, n: usize, rows: usize, x: &'a Buffer, x_off: usize, xs: usize, y: &'a Buffer, y_off: usize, ys: usize) {
+        self.push(&self.o.tohalf, vec![x, y], vec![n as u32, rows as u32, x_off as u32, xs as u32, y_off as u32, ys as u32], groups(n / 2 * rows, 256));
     }
     #[allow(clippy::too_many_arguments)]
     fn flash_tb(
@@ -844,6 +876,7 @@ impl<'a> Pass<'a> {
         sel: Option<(&'a Buffer, &'a Buffer, usize)>,
         matrices: bool,
         blocked: bool,
+        kv16: bool,
     ) {
         let (sb, cb, stride) = sel.unwrap_or((&self.o.dummy, &self.o.dummy, 0));
         // Batches: the query heads sharing a kv head together on matrices.
@@ -868,7 +901,7 @@ impl<'a> Pass<'a> {
                 stride as u32,
             ];
         if two {
-            c.extend_from_slice(&[tokens as u32, tb as u32]);
+            c.extend_from_slice(&[tokens as u32, tb as u32, kv16 as u32]);
         }
         self.push(kernel, vec![q, k, v, out, gate, sb, cb], c, grid);
     }

@@ -16,10 +16,15 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) buffer K { vec4 kc[]; };
 layout(set = 0, binding = 2) buffer V { float vc[]; };
+// kv16 = 1 (phase 3 only): the caches hold halves (the same bindings).
+layout(set = 0, binding = 1) buffer K16 { uvec2 kc16[]; };
+layout(set = 0, binding = 2) buffer V16 { uint vc16[]; };
+layout(set = 0, binding = 1) readonly buffer K16x { uvec4 kc16x[]; };
 layout(set = 0, binding = 3) buffer P { float part[]; };
 layout(set = 0, binding = 4) buffer O { float o[]; };
 layout(set = 0, binding = 5) buffer OQ { uint oq[]; };
@@ -27,11 +32,15 @@ layout(set = 0, binding = 6) readonly buffer T { float table[]; };
 layout(push_constant) uniform Constants {
     uint phase; uint heads; uint kv_heads; uint dim; uint n; float scale; uint splits; uint q8;
     uint fuse; uint k_off; uint v_off; uint rot;
+    // Positions per split (phase 3: at most 256; phases 1 and 2 take 256 when 0).
+    uint span; uint kv16;
 } p;
 shared vec4 qs[64];
 shared vec4 qg[8 * 64];
 shared float lg[8 * 256];
 shared float gm[8];
+// The value sums of 4 position groups (phase 3 with G * dim <= 512).
+shared float vr[4 * 512];
 shared float qf[256];
 shared float kcur[256];
 shared float w[256];
@@ -40,7 +49,8 @@ void grouped() {
     uint j = gl_LocalInvocationIndex, kh = gl_WorkGroupID.x, s = gl_WorkGroupID.y;
     uint sg = gl_SubgroupID, sl = gl_SubgroupInvocationID;
     uint G = p.heads / p.kv_heads, dim = p.dim, d4 = dim / 4u, row = p.kv_heads * dim;
-    uint start = s * 256u, count = min(256u, p.n - start), cur = p.n - 1u, half_ = p.rot / 2u;
+    uint sp = p.span == 0u ? 256u : p.span;
+    uint start = s * sp, count = min(sp, p.n - start), cur = p.n - 1u, half_ = p.rot / 2u;
     bool fuse = p.fuse != 0u;
     // The heads' queries (rotated with fuse) and the position's key (rotated) in shared memory.
     for (uint i = j; i < G * d4; i += 256u) {
@@ -68,18 +78,37 @@ void grouped() {
         }
         barrier();
     }
-    // Logits: subgroup sg takes positions sg, sg + 16, ..
-    for (uint pp = sg; pp < count; pp += 16u) {
-        uint at = ((start + pp) * row + kh * dim) / 4u;
-        bool now = fuse && start + pp == cur;
+    // Logits: clusters of 4 lanes per position (4 positions a subgroup per round), each lane
+    // 8-value runs of a quarter of the dims.
+    uint chunks = dim / 32u;
+    for (uint base = sg * 4u; base < count; base += 64u) {
+        uint pp = base + sl / 4u, quarter = sl % 4u;
+        bool ok = pp < count;
         float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for (uint c = sl; c < d4; c += 16u) {
-            vec4 k4 = now ? vec4(kcur[4u * c], kcur[4u * c + 1u], kcur[4u * c + 2u], kcur[4u * c + 3u]) : kc[at + c];
-            for (uint g = 0u; g < G; g++) acc[g] += dot(qg[g * 64u + c], k4);
+        if (ok) {
+            bool now = fuse && start + pp == cur;
+            uint at8 = ((start + pp) * row + kh * dim) / 8u;
+            for (uint c8 = quarter * chunks; c8 < (quarter + 1u) * chunks; c8++) {
+                vec4 lo, hi;
+                if (now) {
+                    lo = vec4(kcur[8u * c8], kcur[8u * c8 + 1u], kcur[8u * c8 + 2u], kcur[8u * c8 + 3u]);
+                    hi = vec4(kcur[8u * c8 + 4u], kcur[8u * c8 + 5u], kcur[8u * c8 + 6u], kcur[8u * c8 + 7u]);
+                } else if (p.kv16 != 0u) {
+                    uvec4 w = kc16x[at8 + c8];
+                    lo = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+                    hi = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+                } else {
+                    lo = kc[2u * (at8 + c8)];
+                    hi = kc[2u * (at8 + c8) + 1u];
+                }
+                [[unroll]] for (uint g = 0u; g < 8u; g++) if (g < G) acc[g] += dot(qg[g * 64u + 2u * c8], lo) + dot(qg[g * 64u + 2u * c8 + 1u], hi);
+            }
         }
-        for (uint g = 0u; g < G; g++) {
-            float d = subgroupAdd(acc[g]);
-            if (sl == 0u) lg[g * 256u + pp] = d * p.scale;
+        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+            if (g < G) {
+                float d = subgroupClusteredAdd(acc[g], 4u);
+                if (ok && quarter == 0u) lg[g * 256u + pp] = d * p.scale;
+            }
         }
     }
     barrier();
@@ -103,16 +132,62 @@ void grouped() {
     }
     barrier();
     uint plain = fuse && start + count == p.n ? count - 1u : count;
-    for (uint i = j; i < G * dim; i += 256u) {
-        uint g = i / dim, d = i % dim;
-        float acc = 0.0;
-        for (uint t = 0u; t < plain; t++) acc += lg[g * 256u + t] * vc[(start + t) * row + kh * dim + d];
-        if (plain < count) acc += lg[g * 256u + plain] * q[p.v_off + kh * dim + d];
-        part[((kh * G + g) * p.splits + s) * (dim + 2u) + 2u + d] = acc;
+    uint cols = dim / 2u, groups = 256u / cols;
+    if (G * dim <= 512u && groups >= 1u) {
+        // Invocation (column c: dims 2c, 2c + 1; group r) sums positions r, r + groups, ..
+        // for every head; then the groups' sums are added.
+        uint c = j % cols, r = j / cols;
+        vec2 acc[8] = vec2[8](vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0), vec2(0.0));
+        if (r < groups) {
+            for (uint t = r; t < plain; t += groups) {
+                uint idx = (start + t) * row + kh * dim + 2u * c;
+                vec2 v2 = p.kv16 != 0u ? unpackHalf2x16(vc16[idx / 2u]) : vec2(vc[idx], vc[idx + 1u]);
+                [[unroll]] for (uint g = 0u; g < 8u; g++) if (g < G) acc[g] += lg[g * 256u + t] * v2;
+            }
+            if (r == 0u && plain < count) {
+                vec2 v2 = vec2(q[p.v_off + kh * dim + 2u * c], q[p.v_off + kh * dim + 2u * c + 1u]);
+                [[unroll]] for (uint g = 0u; g < 8u; g++) if (g < G) acc[g] += lg[g * 256u + plain] * v2;
+            }
+            if (r < 4u) {
+                [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                    if (g < G) {
+                        vr[r * 512u + g * dim + 2u * c] = acc[g].x;
+                        vr[r * 512u + g * dim + 2u * c + 1u] = acc[g].y;
+                    }
+                }
+            }
+        }
+        barrier();
+        uint used = min(groups, 4u);
+        for (uint i = j; i < G * dim; i += 256u) {
+            float sum = 0.0;
+            for (uint k = 0u; k < used; k++) sum += vr[k * 512u + i];
+            part[((kh * G + i / dim) * p.splits + s) * (dim + 2u) + 2u + i % dim] = sum;
+        }
+    } else {
+        for (uint i = j; i < G * dim; i += 256u) {
+            uint g = i / dim, d = i % dim;
+            float acc = 0.0;
+            if (p.kv16 != 0u) {
+                for (uint t = 0u; t < plain; t++) {
+                    uint idx = (start + t) * row + kh * dim + d;
+                    acc += lg[g * 256u + t] * unpackHalf2x16(vc16[idx / 2u])[idx % 2u];
+                }
+            } else {
+                for (uint t = 0u; t < plain; t++) acc += lg[g * 256u + t] * vc[(start + t) * row + kh * dim + d];
+            }
+            if (plain < count) acc += lg[g * 256u + plain] * q[p.v_off + kh * dim + d];
+            part[((kh * G + g) * p.splits + s) * (dim + 2u) + 2u + d] = acc;
+        }
     }
     if (fuse && start + count == p.n && j < dim) {
-        vc[cur * row + kh * dim + j] = q[p.v_off + kh * dim + j];
-        if (j < d4) kc[(cur * row + kh * dim) / 4u + j] = vec4(kcur[4u * j], kcur[4u * j + 1u], kcur[4u * j + 2u], kcur[4u * j + 3u]);
+        if (p.kv16 != 0u) {
+            if (j < dim / 2u) vc16[(cur * row + kh * dim) / 2u + j] = packHalf2x16(vec2(q[p.v_off + kh * dim + 2u * j], q[p.v_off + kh * dim + 2u * j + 1u]));
+            if (j < d4) kc16[(cur * row + kh * dim) / 4u + j] = uvec2(packHalf2x16(vec2(kcur[4u * j], kcur[4u * j + 1u])), packHalf2x16(vec2(kcur[4u * j + 2u], kcur[4u * j + 3u])));
+        } else {
+            vc[cur * row + kh * dim + j] = q[p.v_off + kh * dim + j];
+            if (j < d4) kc[(cur * row + kh * dim) / 4u + j] = vec4(kcur[4u * j], kcur[4u * j + 1u], kcur[4u * j + 2u], kcur[4u * j + 3u]);
+        }
     }
 }
 
@@ -193,7 +268,8 @@ void main() {
         }
         return;
     }
-    uint used = (p.n + 255u) / 256u;
+    uint sp = p.span == 0u ? 256u : p.span;
+    uint used = (p.n + sp - 1u) / sp;
     float m = -1e30;
     for (uint s = 0u; s < used; s++) m = max(m, part[(h * p.splits + s) * (p.dim + 2u)]);
     if (j < p.dim) {

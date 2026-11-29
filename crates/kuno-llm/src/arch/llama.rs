@@ -119,6 +119,8 @@ pub struct Llama<'g> {
     /// The token each cache position holds (u32::MAX: none).
     written: Vec<u32>,
     points: [Option<usize>; POINTS],
+    /// The caches hold halves.
+    kv16: bool,
     /// Orders a forward's passes (values from `tv`).
     tl: kuno_image::engine::gpu::Timeline,
     tv: u64,
@@ -154,7 +156,9 @@ impl<'g> Llama<'g> {
         let o = Ops::new(&gpu)?;
         let mat = |name: &str| -> Result<QMat> { QMat::upload(&gpu, &g.matrix(name)?, 1) };
         let vec = |name: &str| -> Result<Buffer> { upload(&gpu, bytes_of(&g.vector(name)?)) };
-        let cache = (max_positions + PAD) * dm.kv();
+        // f16 caches where the attention kernels take them (KUNO_LLM_KV32: f32).
+        let kv16 = o.flash2.is_some() && crate::ops::flash_decode_groups(dm.heads, dm.kv_heads, dm.head_dim) && std::env::var_os("KUNO_LLM_KV32").is_none();
+        let cache = (max_positions + PAD) * dm.kv() / if kv16 { 2 } else { 1 };
         let blocks = (0..dm.layers)
             .map(|l| {
                 let b = |s: &str| format!("blk.{l}.{s}.weight");
@@ -201,7 +205,7 @@ impl<'g> Llama<'g> {
             g: zeros(&gpu, t * dm.ff)?,
             logits: zeros(&gpu, dm.vocab)?,
             xq: zeros(&gpu, (dm.ff.max(dm.n).max(dm.q()).div_ceil(128) + 1) * 36)?,
-            part: zeros(&gpu, dm.heads * max_positions.div_ceil(256) * (dm.head_dim + 2))?,
+            part: zeros(&gpu, dm.heads * max_positions.div_ceil(16) * (dm.head_dim + 2))?,
             top_a: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
             top_b: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
         };
@@ -225,6 +229,7 @@ impl<'g> Llama<'g> {
             points: [None; POINTS],
             tl,
             tv: 0,
+            kv16,
             dims: dm,
         })
     }
@@ -296,18 +301,24 @@ impl<'g> Llama<'g> {
                     prod(&mut p, v, &s.xn, 0, n, &s.q, qd + kvd, qr, t, ggml);
                 }
             }
-            p.copy(kvd, t, &s.q, qd, qr, &b.kc, pos * kvd, kvd);
-            p.indep();
-            p.copy(kvd, t, &s.q, qd + kvd, qr, &b.vc, pos * kvd, kvd);
             p.label("rope");
             p.rope_mode(&s.q, 0, qr, &self.rope, dm.heads, dm.head_dim, dm.rot, pos, t, 1);
             p.indep();
-            p.rope_mode(&b.kc, pos * kvd, kvd, &self.rope, dm.kv_heads, dm.head_dim, dm.rot, pos, t, 1);
+            p.rope_mode(&s.q, qd, qr, &self.rope, dm.kv_heads, dm.head_dim, dm.rot, pos, t, 1);
+            if self.kv16 {
+                p.copy_half(kvd, t, &s.q, qd, qr, &b.kc, pos * kvd, kvd);
+                p.indep();
+                p.copy_half(kvd, t, &s.q, qd + kvd, qr, &b.vc, pos * kvd, kvd);
+            } else {
+                p.copy(kvd, t, &s.q, qd, qr, &b.kc, pos * kvd, kvd);
+                p.indep();
+                p.copy(kvd, t, &s.q, qd + kvd, qr, &b.vc, pos * kvd, kvd);
+            }
             p.label("attend");
             if t == 1 {
-                p.flash_decode(&s.q, &b.kc, &b.vc, &s.part, &s.att, dm.heads, dm.kv_heads, dm.head_dim, pos + 1, self.max_positions.div_ceil(256));
+                p.flash_decode_q8(&s.q, &b.kc, &b.vc, &s.part, &s.att, None, None, self.kv16, dm.heads, dm.kv_heads, dm.head_dim, pos + 1, self.max_positions.div_ceil(16));
             } else {
-                p.flash_blocked(&s.q, qr, &b.kc, &b.vc, &s.att, qd, dm.heads, dm.kv_heads, dm.head_dim, pos, t);
+                p.flash_blocked(&s.q, qr, &b.kc, &b.vc, &s.att, qd, dm.heads, dm.kv_heads, dm.head_dim, pos, t, self.kv16);
             }
             p.label("o");
             if t == 1 && ggml {
@@ -390,7 +401,7 @@ impl<'g> Llama<'g> {
         }
         p.label("attend");
         let fused = q8 && dm.head_dim % 32 == 0;
-        p.flash_decode_q8(&s.q, &b.kc, &b.vc, &s.part, &s.att, fused.then_some(&s.xq), Some((&self.rope, qd, qd + kvd, dm.rot)), dm.heads, dm.kv_heads, dm.head_dim, pos + 1, self.max_positions.div_ceil(256));
+        p.flash_decode_q8(&s.q, &b.kc, &b.vc, &s.part, &s.att, fused.then_some(&s.xq), Some((&self.rope, qd, qd + kvd, dm.rot)), self.kv16, dm.heads, dm.kv_heads, dm.head_dim, pos + 1, self.max_positions.div_ceil(16));
         p.label("o");
         if q8 && !fused {
             p.quantize_q8(&s.att, &s.xq, qd);

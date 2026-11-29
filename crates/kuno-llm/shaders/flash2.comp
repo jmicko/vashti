@@ -19,6 +19,9 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Q { vec4 q[]; };
 layout(set = 0, binding = 1) readonly buffer K { vec4 kc[]; };
 layout(set = 0, binding = 2) readonly buffer V { vec4 vc[]; };
+// kv16 = 1: the caches hold halves (8 per uvec4; the same bindings).
+layout(set = 0, binding = 1) readonly buffer K16 { uvec4 kh16[]; };
+layout(set = 0, binding = 2) readonly buffer V16 { uvec4 vh16[]; };
 layout(set = 0, binding = 3) buffer O { float o[]; };
 layout(set = 0, binding = 4) readonly buffer G { float gate[]; };
 layout(set = 0, binding = 5) readonly buffer Sel { uint sel[]; };
@@ -28,7 +31,7 @@ layout(push_constant) uniform Constants {
     uint gstride; uint g_off; uint g_tstride; uint sel_stride;
     // tb > 1 (dense only): workgroup y takes tokens tb*y .. +tb (of `tokens`), row r being
     // token r / G's head r % G (tb * G <= 16): the keys and values read once for all.
-    uint tokens; uint tb;
+    uint tokens; uint tb; uint kv16;
 } p;
 
 #define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
@@ -84,8 +87,13 @@ void main() {
             uvec4 x0 = uvec4(0u), x1 = uvec4(0u);
             if (pos < n) {
                 uint i = row + c * 4u;
-                x0 = pack8(kc[i], kc[i + 1u]);
-                x1 = pack8(kc[i + 2u], kc[i + 3u]);
+                if (p.kv16 != 0u) {
+                    x0 = kh16[i / 2u];
+                    x1 = kh16[i / 2u + 1u];
+                } else {
+                    x0 = pack8(kc[i], kc[i + 1u]);
+                    x1 = pack8(kc[i + 2u], kc[i + 3u]);
+                }
             }
             kv[kp * 32u + 2u * c] = x0;
             kv[kp * 32u + 2u * c + 1u] = x1;
@@ -127,8 +135,13 @@ void main() {
             uvec4 x0 = uvec4(0u), x1 = uvec4(0u);
             if (pos < n) {
                 uint i = row + c * 4u;
-                x0 = pack8(vc[i], vc[i + 1u]);
-                x1 = pack8(vc[i + 2u], vc[i + 3u]);
+                if (p.kv16 != 0u) {
+                    x0 = vh16[i / 2u];
+                    x1 = vh16[i / 2u + 1u];
+                } else {
+                    x0 = pack8(vc[i], vc[i + 1u]);
+                    x1 = pack8(vc[i + 2u], vc[i + 3u]);
+                }
             }
             kv[kp * 32u + 2u * c] = x0;
             kv[kp * 32u + 2u * c + 1u] = x1;
