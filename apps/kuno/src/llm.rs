@@ -73,7 +73,7 @@ pub fn run_worker() -> Result<(), &'static str> {
             return Err(code);
         }
     };
-    let gpu = kuno_image::engine::gpu::Gpu::open(kuno_image::engine::gpu::Select::Pci(pci.clone()));
+    let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Pci(pci.clone()));
     let engine = gpu
         .map_err(|_| "native_gpu_memory_busy")
         .and_then(|gpu| Qwen4Exp::with_mtp(&model, gpu, context + SLACK, mtp.as_ref(), None).map_err(|e| engine_error(e, "native_load_failed")));

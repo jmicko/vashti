@@ -3,7 +3,7 @@
 //! attention (QSA: blocks of keys chosen by an indexer, all of them up to its budget); every
 //! block a mixture of 512 experts (10 chosen) plus a gated shared expert; block 1 adds a
 //! hashed n-gram embedding (PLE). The reference is kuno-text's `model::Qwen4Exp`.
-use kuno_image::engine::gpu::{Buffer, Gpu, Mapped, bytes_of};
+use kuno_image::engine::gpu::{Buffer, Gpu, Mapped, Timeline, bytes_of};
 use kuno_text::ops::{PleHashConfig, PleTokenHistory};
 
 use crate::ops::{Ops, Pass};
@@ -157,6 +157,7 @@ struct Scratch {
     iq: Buffer,
     graw: Buffer,
     lists: Buffer,
+    hl: Buffer,
     gpos: Buffer,
     ppos: Buffer,
     zero: Buffer,
@@ -226,6 +227,9 @@ pub struct Qwen4Exp<'g> {
     /// (the position-indexed caches' contents).
     history: Vec<u32>,
     written: Vec<u32>,
+    /// The ring of device slots long batches stage host experts in (without a copy queue).
+    stage: Option<Buffer>,
+    pre: Option<Prefetch>,
     /// Saved points: recurrent states at the end of recent prompts (device memory).
     points: Vec<Point>,
     /// The draft block (speculation), when its file was given.
@@ -248,6 +252,27 @@ struct LayerSnap {
 
 /// Tokens a verification takes at most (the token and three drafts).
 pub const MAX_VERIFY: usize = 4;
+
+/// Host experts per staging group, and groups the device's ring holds.
+const STAGE_GROUP: usize = 64;
+const STAGE_RING: usize = 3;
+/// Pieces the device's experts are split into (their compute hides the first copies).
+const DEV_PIECES: usize = 3;
+
+/// Long batches' host experts streamed on the copy engine: per block every expert held on
+/// the host (in expert order), copied to one of two device slots while earlier blocks
+/// compute. Block l's pass waits for its copy; the copy into a slot waits for the pass two
+/// blocks back (the slot's last reader).
+struct Prefetch {
+    slots: [Buffer; 2],
+    /// Per block its host experts (device copy for qmec's order, and here).
+    order: Vec<Mapped>,
+    host: Vec<Vec<u32>>,
+    copied: Timeline,
+    computed: Timeline,
+    /// The timelines' value before the next forward's first block.
+    base: u64,
+}
 
 /// Saved points kept (the ends of recent prompts).
 pub const POINTS: usize = 2;
@@ -410,6 +435,7 @@ impl<'g> Qwen4Exp<'g> {
             iq: zeros(&gpu, t * IH * ID)?,
             graw: zeros(&gpu, t * GV * GD)?,
             lists: zeros(&gpu, 2 * EXPERTS + LP + t * TOP_K)?,
+            hl: zeros(&gpu, EXPERTS)?,
             gpos: zeros(&gpu, LP * 2 * FF)?,
             ppos: zeros(&gpu, LP * D)?,
             zero: zeros(&gpu, t * D)?,
@@ -479,20 +505,57 @@ impl<'g> Qwen4Exp<'g> {
             None => None,
         };
         let records: Vec<usize> = names.iter().map(|n| record_bytes(g, n)).collect::<Result<_>>()?;
+        // Long batches' host experts: streamed on the copy engine into two device slots of a
+        // block's host experts each, else staged by shaders through a ring.
+        let prefetch = o.qmec.is_some() && gpu.has_copy_queue() && std::env::var_os("KUNO_LLM_NO_PREFETCH").is_none();
+        let stage = match &o.qmec {
+            Some(_) if !prefetch && std::env::var_os("KUNO_LLM_NO_STAGE").is_none() => {
+                Some(gpu.buffer((STAGE_RING * STAGE_GROUP * records.iter().max().copied().unwrap_or(0)) as u64)?)
+            }
+            _ => None,
+        };
         let free = gpu.free_memory().unwrap_or(0).saturating_sub(RESERVE) as usize;
         let budget = std::env::var("KUNO_LLM_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20).unwrap_or(free);
         // The most used (block, expert) pairs first (Strata's public profile), until the
-        // device's memory is spent: busier blocks get more slots.
+        // device's memory is spent: busier blocks get more slots. With prefetching, the two
+        // slots (the most host experts of any block) come out of the same memory.
         let ranked = crate::experts::read_profile(PROFILE, blocks, EXPERTS)?;
-        let mut resident: Vec<Vec<usize>> = vec![Vec::new(); blocks];
-        let mut used = 0;
-        for (l, e) in ranked {
-            if used + records[l] > budget {
-                break;
+        let fill = |budget: usize| {
+            let mut resident: Vec<Vec<usize>> = vec![Vec::new(); blocks];
+            let mut used = 0;
+            for &(l, e) in &ranked {
+                if used + records[l] > budget {
+                    break;
+                }
+                used += records[l];
+                resident[l].push(e);
             }
-            used += records[l];
-            resident[l].push(e);
+            resident
+        };
+        let slot_bytes = |resident: &[Vec<usize>]| {
+            resident.iter().enumerate().map(|(l, r)| (EXPERTS - r.len()) * records[l]).max().unwrap_or(0)
+        };
+        let mut resident = fill(budget);
+        let mut slot = 0;
+        if prefetch {
+            for _ in 0..4 {
+                slot = slot_bytes(&resident);
+                resident = fill(budget.saturating_sub(2 * slot));
+            }
+            slot = slot.max(slot_bytes(&resident));
         }
+        let pre = if prefetch && slot > 0 {
+            Some(Prefetch {
+                slots: [gpu.buffer(slot as u64)?, gpu.buffer(slot as u64)?],
+                order: (0..blocks).map(|_| gpu.mapped((EXPERTS * 4) as u64)).collect::<Result<Vec<_>>>()?,
+                host: vec![Vec::new(); blocks],
+                copied: gpu.timeline()?,
+                computed: gpu.timeline()?,
+                base: 0,
+            })
+        } else {
+            None
+        };
         let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
         let banks = names
             .iter()
@@ -514,6 +577,8 @@ impl<'g> Qwen4Exp<'g> {
             max_positions,
             pos: 0,
             banks,
+            stage,
+            pre,
             timing: [0.0; 2],
             split: [0.0; 3],
             prep: [0.0; 3],
@@ -869,19 +934,106 @@ impl<'g> Qwen4Exp<'g> {
             p.label("experts");
             let b = &self.banks[l];
             p.group(self.h.route.buffer(), &s.lists, self.usage[l].buffer(), t, TOP_K, EXPERTS, RS, LP);
-            for mode in 0..2u32 {
-                let (x, xs, y) = if mode == 0 { (&s.x, D, &s.gpos) } else { (&s.gpos, 0, &s.ppos) };
-                p.label("experts dev");
-                if let Some(w) = &b.w {
-                    p.qmec(b, mode, w, &b.resident_buf, 0, b.capacity, false, x, xs, y, &s.lists, t, EXPERTS);
-                    p.indep();
+            if let Some(pf) = self.pre.as_ref().filter(|_| !b.arena.is_empty()) {
+                // The block's host experts are in slot l % 2 (the copy engine's, waited for).
+                let n = pf.host[l].len();
+                for mode in 0..2u32 {
+                    let (x, xs, y) = if mode == 0 { (&s.x, D, &s.gpos) } else { (&s.gpos, 0, &s.ppos) };
+                    if let Some(w) = &b.w {
+                        p.label("experts dev");
+                        p.qmec(b, mode, w, &b.resident_buf, 0, b.capacity, false, x, xs, y, &s.lists, t, EXPERTS, 0);
+                        if n > 0 {
+                            p.indep();
+                        }
+                    }
+                    if n > 0 {
+                        p.label("experts host");
+                        p.qmec(b, mode, &pf.slots[l % 2], pf.order[l].buffer(), 0, n, false, x, xs, y, &s.lists, t, EXPERTS, 0);
+                    }
                 }
-                p.label("experts host");
-                for (c, chunk) in b.arena.iter().enumerate() {
-                    let n = b.per_chunk.min(EXPERTS - c * b.per_chunk);
-                    p.qmec(b, mode, chunk.buffer(), &b.ids, c * b.per_chunk, n, true, x, xs, y, &s.lists, t, EXPERTS);
-                    if c + 1 < b.arena.len() {
+            } else if let Some(stage) = self.stage.as_ref().filter(|_| !b.arena.is_empty() && b.arena.len() <= 2) {
+                // The used host experts copied to a ring of device slots (one sequential read
+                // across the bus each), group by group; a group's copy overlaps the compute
+                // of the two before it.
+                p.hostlist(b, &s.lists, &s.hl, EXPERTS);
+                // Work items: the device's experts in DEV_PIECES pieces, then the host's in
+                // groups of STAGE_GROUP. Segment j (a barrier after each) runs the down of
+                // item j - 1, the gate|up of item j, and the copies due then: host group h
+                // goes to ring slot h % STAGE_RING as early as the slot is free (the down of
+                // group h - STAGE_RING done) and before its gate|up.
+                let hosts = (EXPERTS - b.capacity).div_ceil(STAGE_GROUP);
+                let devs = if b.w.is_some() && b.capacity > 0 { DEV_PIECES.min(b.capacity) } else { 0 };
+                let items = devs + hosts;
+                let slot = |h: usize| (h % STAGE_RING) * STAGE_GROUP * b.rec_words;
+                // Segment of host group h's copy (-1: before the first).
+                let due = |h: usize| -> isize {
+                    if h < STAGE_RING {
+                        h as isize - (devs == 0) as isize
+                    } else {
+                        (devs + h + 2 - STAGE_RING) as isize
+                    }
+                };
+                #[derive(Clone, Copy)]
+                enum W {
+                    Q(u32, usize),
+                    S(usize),
+                }
+                let mut segs: Vec<Vec<W>> = vec![Vec::new(); items + 2];
+                for j in 0..=items {
+                    if j >= 1 {
+                        segs[j + 1].push(W::Q(1, j - 1));
+                    }
+                    if j < items {
+                        segs[j + 1].push(W::Q(0, j));
+                    }
+                }
+                for h in 0..hosts {
+                    let d = due(h).clamp(-1, (devs + h) as isize - 1);
+                    segs[(d + 1) as usize].push(W::S(h));
+                }
+                let (gx, gy) = ((&s.x, D, &s.gpos), (&s.gpos, 0usize, &s.ppos));
+                let piece = b.capacity.div_ceil(devs.max(1));
+                for seg in &segs {
+                    for (k, w) in seg.iter().enumerate() {
+                        match *w {
+                            W::S(h) => {
+                                p.label("experts stage");
+                                p.stage(b, &s.hl, h * STAGE_GROUP, STAGE_GROUP, stage, slot(h), EXPERTS);
+                            }
+                            W::Q(mode, i) => {
+                                let (x, xs, y) = if mode == 0 { gx } else { gy };
+                                if i < devs {
+                                    let off = i * piece;
+                                    let n = piece.min(b.capacity - off);
+                                    p.label("experts dev");
+                                    p.qmec(b, mode, b.w.as_ref().unwrap(), &b.resident_buf, off, n, false, x, xs, y, &s.lists, t, EXPERTS, off * b.rec_words);
+                                } else {
+                                    let h = i - devs;
+                                    p.label("experts host");
+                                    p.qmec(b, mode, stage, &s.hl, h * STAGE_GROUP, STAGE_GROUP, false, x, xs, y, &s.lists, t, EXPERTS, slot(h));
+                                }
+                            }
+                        }
+                        if k + 1 < seg.len() {
+                            p.indep();
+                        }
+                    }
+                }
+            } else {
+                for mode in 0..2u32 {
+                    let (x, xs, y) = if mode == 0 { (&s.x, D, &s.gpos) } else { (&s.gpos, 0, &s.ppos) };
+                    p.label("experts dev");
+                    if let Some(w) = &b.w {
+                        p.qmec(b, mode, w, &b.resident_buf, 0, b.capacity, false, x, xs, y, &s.lists, t, EXPERTS, 0);
                         p.indep();
+                    }
+                    p.label("experts host");
+                    for (c, chunk) in b.arena.iter().enumerate() {
+                        let n = b.per_chunk.min(EXPERTS - c * b.per_chunk);
+                        p.qmec(b, mode, chunk.buffer(), &b.ids, c * b.per_chunk, n, true, x, xs, y, &s.lists, t, EXPERTS, 0);
+                        if c + 1 < b.arena.len() {
+                            p.indep();
+                        }
                     }
                 }
             }
@@ -1286,28 +1438,92 @@ impl<'g> Qwen4Exp<'g> {
     /// A batch entirely on the device: every pass queued at once, no host step between.
     fn forward_device(&mut self, pos: usize, t: usize, seqs: &[u32], logits_rows: &[usize], snap: bool, t0: std::time::Instant) -> Result<()> {
         let blocks = self.layers.len();
+        // Every block's host experts now (after the trades planned so far).
+        if let Some(pf) = self.pre.as_mut() {
+            for (l, b) in self.banks.iter().enumerate() {
+                pf.host[l] = (0..EXPERTS as u32).filter(|&e| b.slot[e as usize] == u32::MAX).collect();
+                let mut words = pf.host[l].clone();
+                words.resize(EXPERTS, u32::MAX);
+                let f: Vec<f32> = words.iter().map(|w| f32::from_bits(*w)).collect();
+                self.gpu.write_mapped(&pf.order[l], 0, &f)?;
+            }
+        }
         let mut passes = Vec::with_capacity(blocks + 2);
         if !self.pending.is_empty() {
             let mut p = Pass::new(&self.o);
             self.record_trades(&mut p);
             passes.push(p);
         }
+        let first_block = passes.len();
         for l in 0..=blocks {
             passes.push(self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), logits_rows, snap)?);
         }
         let c = std::time::Instant::now();
         let mut pending = Vec::with_capacity(passes.len());
+        let mut copies = Vec::new();
         let mut result = Ok(());
-        for p in &passes {
+        let pre = self.pre.as_ref().filter(|_| self.gpu_experts(t));
+        // Block l's copy: runs of consecutive host experts within an arena chunk.
+        let copy = |pf: &Prefetch, l: usize, waits: &[(&Timeline, u64)]| -> Result<kuno_image::engine::gpu::Copying> {
+            let b = &self.banks[l];
+            let rec = (b.rec_words * 4) as u64;
+            let mut runs: Vec<Vec<(u64, u64, u64)>> = vec![Vec::new(); b.arena.len()];
+            let host = &pf.host[l];
+            let mut k = 0;
+            while k < host.len() {
+                let e = host[k] as usize;
+                let c = e / b.per_chunk;
+                let mut n = 1;
+                while k + n < host.len() && host[k + n] as usize == e + n && (e + n) / b.per_chunk == c {
+                    n += 1;
+                }
+                runs[c].push((((e % b.per_chunk) as u64) * rec, k as u64 * rec, n as u64 * rec));
+                k += n;
+            }
+            let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> =
+                b.arena.iter().zip(&runs).map(|(a, r)| (a.buffer(), &pf.slots[l % 2], r.as_slice())).collect();
+            let done = pf.base + l as u64 + 1;
+            // SAFETY: the arenas and slots are the engine's and outlive the copy (waited for
+            // below); the slot's earlier reader is waited for on the device.
+            unsafe { self.gpu.copy_regions_begin(&list, waits, &[(&pf.copied, done)]) }
+        };
+        for (i, p) in passes.iter().enumerate() {
+            let block = i.checked_sub(first_block).filter(|&l| l < blocks);
             if Pass::profiling() {
+                if let (Some(pf), Some(l)) = (pre, block) {
+                    if let Err(e) = copy(pf, l, &[]).and_then(|x| x.wait()) {
+                        result = Err(e);
+                        break;
+                    }
+                }
                 if let Err(e) = p.run(&self.gpu) {
                     result = Err(e);
                     break;
                 }
                 continue;
             }
-            // SAFETY: the buffers are the engine's; every pass is waited for below.
-            match unsafe { p.submit(&self.gpu, &[]) } {
+            let submitted = match (pre, block) {
+                (Some(pf), Some(l)) => {
+                    // Copies run two blocks ahead of the passes.
+                    let mut ok = Ok(());
+                    let ahead = if l == 0 { 0..2.min(blocks) } else { (l + 1).min(blocks)..(l + 2).min(blocks) };
+                    for k in ahead {
+                        let waits: Vec<(&Timeline, u64)> = if k >= 2 { vec![(&pf.computed, pf.base + k as u64 - 1)] } else { vec![] };
+                        match copy(pf, k, &waits) {
+                            Ok(x) => copies.push(x),
+                            Err(e) => ok = Err(e),
+                        }
+                    }
+                    ok.and_then(|_| {
+                        let n = pf.base + l as u64 + 1;
+                        // SAFETY: the buffers are the engine's; every pass is waited for below.
+                        unsafe { p.submit_signal(&self.gpu, &[(&pf.copied, n)], &[(&pf.computed, n)]) }
+                    })
+                }
+                // SAFETY: as above.
+                _ => unsafe { p.submit(&self.gpu, &[]) },
+            };
+            match submitted {
                 Ok(x) => pending.push(x),
                 Err(e) => {
                     result = Err(e);
@@ -1320,18 +1536,46 @@ impl<'g> Qwen4Exp<'g> {
                 result = Err(e);
             }
         }
+        for x in copies {
+            if let Err(e) = x.wait() {
+                result = Err(e);
+            }
+        }
+        let prefetched = pre.is_some();
         drop(passes);
+        if prefetched && let Some(pf) = self.pre.as_mut() {
+            pf.base += blocks as u64;
+            // Profiled runs signal nothing: the timelines are brought to the new base.
+            if Pass::profiling() {
+                let _ = pf.copied.signal(pf.base);
+                let _ = pf.computed.signal(pf.base);
+            }
+        }
         self.pending.clear();
         self.split[0] += c.elapsed().as_secs_f64();
         self.prep[0] += (c - t0).as_secs_f64();
         result?;
         self.pos += t;
         // Placement learns from the batch's counts.
+        let bus = std::env::var_os("KUNO_LLM_BUS").is_some();
+        let (mut hn, mut hb, mut hist) = (0usize, 0usize, [0usize; 8]);
         for (bank, u) in self.banks.iter_mut().zip(&self.usage) {
             let mut counts = vec![0f32; EXPERTS];
             self.gpu.read_mapped(u, 0, &mut counts)?;
             let counts: Vec<u32> = counts.iter().map(|v| v.to_bits()).collect();
+            if bus {
+                for (e, &c) in counts.iter().enumerate() {
+                    if c > 0 && bank.slot[e] == u32::MAX {
+                        hn += 1;
+                        hb += bank.rec_words * 4;
+                        hist[(32 - c.leading_zeros() as usize - 1).min(7)] += 1;
+                    }
+                }
+            }
             bank.note_counts(&counts, t);
+        }
+        if bus {
+            eprintln!("bus: {t} tokens, {hn} host experts, {:.2} GB; counts by power of two {hist:?}", hb as f64 / 1e9);
         }
         self.adapt_trades()
     }

@@ -15,7 +15,7 @@ fn main() {
     let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
     let text = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     let ids = tok.encode(&text, true).expect("encode");
-    let gpu = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
+    let gpu = Gpu::open_copy(Select::Vendor(0x8086)).expect("gpu");
     let t0 = std::time::Instant::now();
     let mtp_file = std::env::var("MTP").ok().map(|p| Gguf::open(&[p]).expect("mtp"));
     let mut m = Qwen4Exp::with_mtp(&g, gpu, std::env::var("CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(8192), mtp_file.as_ref(), None).expect("engine");

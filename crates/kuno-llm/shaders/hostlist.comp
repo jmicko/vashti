@@ -1,0 +1,25 @@
+// The experts of a batch's block held on the host that the batch uses (count > 0 in
+// group.comp's lists, slot unset), in expert order: hl[0..n); the rest of hl[0..experts) gets
+// 0xffffffff (no expert). One workgroup; experts <= 512.
+#version 460
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) readonly buffer Lists { uint lists[]; };
+layout(set = 0, binding = 1) readonly buffer Slot { uint slot[]; };
+layout(set = 0, binding = 2) writeonly buffer Hl { uint hl[]; };
+layout(push_constant) uniform Constants { uint experts; } p;
+shared uint scan[512];
+void main() {
+    uint e = gl_LocalInvocationIndex;
+    uint flag = (e < p.experts && lists[e] > 0u && slot[e] == 0xffffffffu) ? 1u : 0u;
+    scan[e] = flag;
+    barrier();
+    for (uint s = 1u; s < 512u; s <<= 1) {
+        uint v = e >= s ? scan[e - s] : 0u;
+        barrier();
+        scan[e] += v;
+        barrier();
+    }
+    uint n = scan[511];
+    if (flag == 1u) hl[scan[e] - 1u] = e;
+    if (e >= n && e < p.experts) hl[e] = 0xffffffffu;
+}

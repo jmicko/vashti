@@ -20,6 +20,8 @@ pub struct Ops {
     pub gdn2: Kernel,
     pub group: Kernel,
     pub qmec: Option<Kernel>,
+    pub hostlist: Kernel,
+    pub stage: Kernel,
     pub ecomb: Kernel,
     pub gdnout: Kernel,
     pub qsel: Kernel,
@@ -74,11 +76,13 @@ impl Ops {
             gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
             group: k(include_bytes!("../shaders/group.spv"), 3, 5)?,
             qmec: if gpu.has_half8() && gpu.subgroup() == Some(16) {
-                Some(gpu.kernel(include_bytes!("../shaders/qmec.spv"), 7, 12, Some(16))?)
+                Some(gpu.kernel(include_bytes!("../shaders/qmec.spv"), 7, 13, Some(16))?)
             } else {
                 None
             },
             ecomb: k(include_bytes!("../shaders/ecomb.spv"), 4, 6)?,
+            hostlist: k(include_bytes!("../shaders/hostlist.spv"), 3, 1)?,
+            stage: k(include_bytes!("../shaders/stage.spv"), 4, 5)?,
             gdnout: k(include_bytes!("../shaders/gdnout.spv"), 4, 3)?,
             qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 7)?,
             router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
@@ -206,9 +210,17 @@ impl<'a> Pass<'a> {
     /// The buffers stay alive until the returned `Passing` is waited for or dropped, and
     /// the timelines reach their values.
     pub unsafe fn submit(&self, gpu: &Gpu, waits: &[(&Timeline, u64)]) -> Result<Passing> {
+        // SAFETY: as the caller guarantees.
+        unsafe { self.submit_signal(gpu, waits, &[]) }
+    }
+    /// `submit`, signalling `signals` when done.
+    ///
+    /// # Safety
+    /// As `submit`.
+    pub unsafe fn submit_signal(&self, gpu: &Gpu, waits: &[(&Timeline, u64)], signals: &[(&Timeline, u64)]) -> Result<Passing> {
         let (steps, independent) = self.steps();
         // SAFETY: as the caller guarantees.
-        unsafe { gpu.pass_sync(false, &steps, &independent, waits, &[]) }
+        unsafe { gpu.pass_sync(false, &steps, &independent, waits, signals) }
     }
     /// Whether passes are being profiled (they then run one at a time).
     pub fn profiling() -> bool {
@@ -696,6 +708,22 @@ impl<'a> Pass<'a> {
     pub fn group(&mut self, route: &'a Buffer, lists: &'a Buffer, usage: &'a Buffer, tokens: usize, used: usize, experts: usize, rs: usize, lp: usize) {
         self.push(&self.o.group, vec![route, lists, usage], vec![tokens as u32, used as u32, experts as u32, rs as u32, lp as u32], [1, 1, 1]);
     }
+    /// The batch's used experts of `bank` held on the host, in expert order, into `hl`.
+    pub fn hostlist(&mut self, bank: &'a crate::experts::Bank, lists: &'a Buffer, hl: &'a Buffer, experts: usize) {
+        self.push(&self.o.hostlist, vec![lists, &bank.slots, hl], vec![experts as u32], [1, 1, 1]);
+    }
+    /// Copies host experts hl[base..base + count) of `bank` (from its arena) to records of
+    /// `dst` from word `dst_base` (stage.comp).
+    pub fn stage(&mut self, bank: &'a crate::experts::Bank, hl: &'a Buffer, base: usize, count: usize, dst: &'a Buffer, dst_base: usize, experts: usize) {
+        let a0 = bank.arena[0].buffer();
+        let a1 = bank.arena.get(1).map_or(a0, |a| a.buffer());
+        self.push(
+            &self.o.stage,
+            vec![a0, a1, dst, hl],
+            vec![bank.rec_words as u32, bank.per_chunk as u32, experts as u32, base as u32, dst_base as u32],
+            [bank.rec_words.div_ceil(4096) as u32, count as u32, 1],
+        );
+    }
     /// A source's experts for a batch on cooperative matrices (qmec.comp): records `w`
     /// (record y = order[order_off + y], `count` of them); `host`: skip device-held ones.
     #[allow(clippy::too_many_arguments)]
@@ -714,6 +742,7 @@ impl<'a> Pass<'a> {
         lists: &'a Buffer,
         tokens: usize,
         experts: usize,
+        rec_base: usize,
     ) {
         let Some(k) = &self.o.qmec else { return };
         let kind = if mode == 0 { bank.gkind } else { bank.dkind }.gguf_id();
@@ -734,6 +763,7 @@ impl<'a> Pass<'a> {
                 xs as u32,
                 host as u32,
                 order_off as u32,
+                rec_base as u32,
             ],
             [rows.div_ceil(128) as u32, count as u32, tokens.div_ceil(64) as u32],
         );

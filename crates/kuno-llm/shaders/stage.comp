@@ -1,0 +1,30 @@
+// Copies host experts' records (hl[base + y], from host-visible arena chunks a0/a1 of
+// per_chunk records) to records y of dst at word dst_base: one sequential read across the bus
+// per expert. Workgroup (x, y) copies words [4096x, +4096) of record y. No expert
+// (>= experts): nothing.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer A0 { uint a0[]; };
+layout(set = 0, binding = 1) readonly buffer A1 { uint a1[]; };
+layout(set = 0, binding = 2) writeonly buffer Dst { uint dst[]; };
+layout(set = 0, binding = 3) readonly buffer Hl { uint hl[]; };
+layout(push_constant) uniform Constants { uint rec_words; uint per_chunk; uint experts; uint base; uint dst_base; } p;
+void main() {
+    uint e = hl[p.base + gl_WorkGroupID.y];
+    if (e >= p.experts) return;
+    uint o = p.dst_base + gl_WorkGroupID.y * p.rec_words;
+    uint i0 = gl_WorkGroupID.x * 4096u + gl_LocalInvocationIndex;
+    if (e < p.per_chunk) {
+        uint s = e * p.rec_words;
+        for (uint k = 0u; k < 16u; k++) {
+            uint i = i0 + k * 256u;
+            if (i < p.rec_words) dst[o + i] = a0[s + i];
+        }
+    } else {
+        uint s = (e - p.per_chunk) * p.rec_words;
+        for (uint k = 0u; k < 16u; k++) {
+            uint i = i0 + k * 256u;
+            if (i < p.rec_words) dst[o + i] = a1[s + i];
+        }
+    }
+}

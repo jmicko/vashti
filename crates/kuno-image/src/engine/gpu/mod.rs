@@ -362,14 +362,23 @@ fn check<T>(result: Result<T, vk::Result>, code: &'static str) -> Result<T, &'st
 }
 impl Gpu {
     pub fn open(select: Select) -> Result<Self, &'static str> {
-        Self::open_with(select, false)
+        Self::open_with(select, false, false)
+    }
+    /// `open`, with the device's dedicated copy queue on Intel too (elsewhere `open` takes
+    /// it already): `copy_regions_begin` then copies beside compute on the copy engine.
+    pub fn open_copy(select: Select) -> Result<Self, &'static str> {
+        Self::open_with(select, false, true)
+    }
+    /// Whether copies run on a dedicated copy queue (beside compute).
+    pub fn has_copy_queue(&self) -> bool {
+        self.core.transfer.is_some()
     }
     /// `open`, with a second compute queue when the device has one in another family
     /// (`pass_sync`); the device's buffers are then shared by both families.
     pub fn open_side(select: Select) -> Result<Self, &'static str> {
-        Self::open_with(select, true)
+        Self::open_with(select, true, false)
     }
-    fn open_with(select: Select, want_side: bool) -> Result<Self, &'static str> {
+    fn open_with(select: Select, want_side: bool, want_copy: bool) -> Result<Self, &'static str> {
         // SAFETY: plain Vulkan setup; every handle is destroyed in `Core::drop`, and the
         // feature structures outlive the calls that read them.
         unsafe {
@@ -419,7 +428,7 @@ impl Gpu {
                 .iter()
                 .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .ok_or("gpu_unavailable")? as u32;
-            let copy_family = (properties.vendor_id != 0x8086)
+            let copy_family = (want_copy || properties.vendor_id != 0x8086)
                 .then(|| {
                     instance
                         .get_physical_device_queue_family_properties(physical)
@@ -809,6 +818,90 @@ impl Gpu {
                     &[vk::SubmitInfo::default().command_buffers(&[commands])],
                     fence,
                 ) {
+                    core.recycle(fence);
+                    return Err(e);
+                }
+                Ok(fence)
+            })();
+            match started {
+                Ok(fence) => Ok(Copying {
+                    pending: Some((core.clone(), commands, fence)),
+                }),
+                Err(_) => {
+                    core.device.free_command_buffers(*pool, &[commands]);
+                    Err("gpu_failed")
+                }
+            }
+        }
+    }
+    /// Starts copies on the copy queue (beside compute): per entry, regions (from offset, to
+    /// offset, bytes) of one buffer into another, after `waits` and signalling `signals`
+    /// (timelines shared with compute passes). Without a copy queue: `gpu_unsupported`.
+    ///
+    /// # Safety
+    /// The buffers stay alive and unused by anything unordered with this copy until it is
+    /// waited for; the waits are signalled eventually.
+    pub unsafe fn copy_regions_begin(
+        &self,
+        copies: &[(&Buffer, &Buffer, &[(u64, u64, u64)])],
+        waits: &[(&Timeline, u64)],
+        signals: &[(&Timeline, u64)],
+    ) -> Result<Copying, &'static str> {
+        let core = &self.core;
+        let Some((_, queue, pool, turn)) = &core.transfer else {
+            return Err("gpu_unsupported");
+        };
+        for (from, to, regions) in copies {
+            if regions.iter().any(|&(a, b, n)| a + n > from.bytes || b + n > to.bytes) {
+                return Err("gpu_range");
+            }
+        }
+        let wait_sems: Vec<vk::Semaphore> = waits.iter().map(|w| w.0.semaphore).collect();
+        let wait_values: Vec<u64> = waits.iter().map(|w| w.1).collect();
+        let wait_stages = vec![vk::PipelineStageFlags::TRANSFER; waits.len()];
+        let signal_sems: Vec<vk::Semaphore> = signals.iter().map(|w| w.0.semaphore).collect();
+        let signal_values: Vec<u64> = signals.iter().map(|w| w.1).collect();
+        let _turn = turn.lock().map_err(|_| "gpu_failed")?;
+        // SAFETY: as `copy_begin`; the ranges were checked above, the caller keeps the
+        // buffers and semaphores alive.
+        unsafe {
+            let commands = check(
+                core.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(*pool)
+                        .command_buffer_count(1),
+                ),
+                "gpu_failed",
+            )?[0];
+            let started = (|| {
+                core.device.begin_command_buffer(
+                    commands,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                for (from, to, regions) in copies {
+                    if regions.is_empty() {
+                        continue;
+                    }
+                    let r: Vec<vk::BufferCopy> = regions
+                        .iter()
+                        .map(|&(a, b, n)| vk::BufferCopy::default().src_offset(a).dst_offset(b).size(n))
+                        .collect();
+                    core.device.cmd_copy_buffer(commands, from.buffer, to.buffer, &r);
+                }
+                core.device.end_command_buffer(commands)?;
+                let fence = core.fence()?;
+                let one = [commands];
+                let mut values = vk::TimelineSemaphoreSubmitInfo::default()
+                    .wait_semaphore_values(&wait_values)
+                    .signal_semaphore_values(&signal_values);
+                let info = vk::SubmitInfo::default()
+                    .command_buffers(&one)
+                    .wait_semaphores(&wait_sems)
+                    .wait_dst_stage_mask(&wait_stages)
+                    .signal_semaphores(&signal_sems)
+                    .push_next(&mut values);
+                if let Err(e) = core.device.queue_submit(*queue, &[info], fence) {
                     core.recycle(fence);
                     return Err(e);
                 }

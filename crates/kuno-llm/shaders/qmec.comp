@@ -29,7 +29,7 @@ layout(set = 0, binding = 5) readonly buffer Lists { uint lists[]; };
 layout(set = 0, binding = 6) readonly buffer Slot { uint slot[]; };
 layout(push_constant) uniform Constants {
     uint mode; uint kind; uint ff; uint d; uint used; uint experts; uint rec_words; uint up_off;
-    uint down_off; uint x_stride; uint host; uint order_off;
+    uint down_off; uint x_stride; uint host; uint order_off; uint rec_base;
 } p;
 
 // quant.glsl decodes from `w`: here the shared copy of the rows.
@@ -64,7 +64,7 @@ void main() {
     uint cols = p.mode == 0u ? p.d : p.ff;
     uint bv = block_values(p.kind), bb = block_bytes(p.kind);
     uint rb = cols / bv * bb;
-    uint rec = gl_WorkGroupID.y * p.rec_words * 4u;
+    uint rec = (p.rec_base + gl_WorkGroupID.y * p.rec_words) * 4u;
     // Lanes 128..255: assignment at (32 inputs per pair of lanes: half ah of them).
     uint at = (lane - 128u) / 2u, ah = lane % 2u;
     bool ain = lane >= 128u && start + at < count;
