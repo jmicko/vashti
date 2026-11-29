@@ -412,6 +412,11 @@ pub struct Glm<'g> {
     pos: usize,
     max_positions: usize,
     history: Vec<u32>,
+    /// The image token (`<|image|>`), the next prompt's pictures, and the bound ones: (first
+    /// cell, rows of the model's width) in place of their image tokens' embeddings.
+    image_token: Option<u32>,
+    pending_images: Vec<crate::vision::Encoded>,
+    images: Vec<(usize, Vec<f32>)>,
     timeline: Timeline,
     released: u64,
     seq: u32,
@@ -806,6 +811,10 @@ impl<'g> Glm<'g> {
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
             eprintln!("vram at the end: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
         }
+        let image_token = match g.meta("tokenizer.ggml.tokens") {
+            Some(kuno_text::MetadataValue::Array(a)) => a.iter().position(|v| matches!(v, kuno_text::MetadataValue::String(t) if t == "<|image|>")).map(|i| i as u32),
+            _ => None,
+        };
         Ok(Self {
             asy: std::sync::Mutex::new(asy),
             trade_stage,
@@ -823,6 +832,9 @@ impl<'g> Glm<'g> {
             pos: 0,
             max_positions,
             history: Vec::new(),
+            image_token,
+            pending_images: Vec::new(),
+            images: Vec::new(),
             timeline,
             released: 0,
             seq: 0,
@@ -896,6 +908,67 @@ impl<'g> Glm<'g> {
 
     /// Reads a prompt: passes of up to `max_pass` tokens.
     pub fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        if let Err(e) = self.bind_images(self.pos, tokens) {
+            self.images.clear();
+            return Err(e);
+        }
+        let r = self.prompt_chunks(tokens);
+        // (Bound pictures serve this prompt only: later cells are text.)
+        self.images.clear();
+        r
+    }
+
+    /// Pictures for the next prompt, in order (each fills the next run of image tokens).
+    pub fn set_images(&mut self, images: Vec<crate::vision::Encoded>) -> Result<()> {
+        if self.image_token.is_none() && !images.is_empty() {
+            return Err("native_images_unsupported");
+        }
+        self.pending_images = images;
+        Ok(())
+    }
+
+    /// The pending pictures matched to `tokens`' runs of image tokens (from cell `base`).
+    fn bind_images(&mut self, base: usize, tokens: &[u32]) -> Result<()> {
+        self.images.clear();
+        let pending = std::mem::take(&mut self.pending_images);
+        let Some(pad) = self.image_token else {
+            return if pending.is_empty() { Ok(()) } else { Err("native_images_unsupported") };
+        };
+        let n = self.dims.n;
+        let mut queue = pending.into_iter();
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens[i] != pad {
+                i += 1;
+                continue;
+            }
+            let run = tokens[i..].iter().take_while(|&&x| x == pad).count();
+            let img = queue.next().ok_or("native_image_count_mismatch")?;
+            if img.nx * img.ny != run || img.rows.len() != run * n {
+                return Err("native_image_count_mismatch");
+            }
+            self.images.push((base + i, img.rows));
+            i += run;
+        }
+        if queue.next().is_some() || tokens.last() == Some(&pad) {
+            return Err("native_image_count_mismatch");
+        }
+        Ok(())
+    }
+
+    /// Cell `cell`'s input row: a bound picture's row there, else token `tok`'s embedding.
+    fn embed_row(&self, cell: usize, tok: u32, row: &mut [f32]) -> Result<()> {
+        let n = self.dims.n;
+        for (start, rows) in &self.images {
+            if cell >= *start && cell < start + rows.len() / n {
+                row.copy_from_slice(&rows[(cell - start) * n..][..n]);
+                return Ok(());
+            }
+        }
+        self.g.rows("token_embd.weight", tok as usize, 1)?.decode_row(0, row)
+    }
+
+    fn prompt_chunks(&mut self, tokens: &[u32]) -> Result<()> {
         for chunk in tokens.chunks(self.max_pass()) {
             if self.pre.is_some() && chunk.len() >= PREFETCH_MIN && chunk.len() > self.hybrid_max() {
                 self.forward_device(chunk)?;
@@ -935,8 +1008,8 @@ impl<'g> Glm<'g> {
         let mut row = vec![0f32; n];
         for (k, &(a, len)) in subs.iter().enumerate() {
             let mut emb = Vec::with_capacity(len * 4 * n);
-            for &tok in &tokens[a..a + len] {
-                self.g.rows("token_embd.weight", tok as usize, 1)?.decode_row(0, &mut row)?;
+            for (i, &tok) in tokens[a..a + len].iter().enumerate() {
+                self.embed_row(self.pos + a + i, tok, &mut row)?;
                 for _ in 0..4 {
                     emb.extend_from_slice(&row);
                 }
@@ -1483,8 +1556,8 @@ impl<'g> Glm<'g> {
         }
         let mut emb = Vec::with_capacity(t * 4 * n);
         let mut row = vec![0f32; n];
-        for &tok in tokens {
-            self.g.rows("token_embd.weight", tok as usize, 1)?.decode_row(0, &mut row)?;
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.embed_row(self.pos + i, tok, &mut row)?;
             for _ in 0..4 {
                 emb.extend_from_slice(&row);
             }
@@ -2093,8 +2166,8 @@ impl<'g> Glm<'g> {
         for a in (0..t).step_by(MAX_BATCH) {
             let len = (t - a).min(MAX_BATCH);
             let mut emb = Vec::with_capacity(len * n);
-            for &tok in &tokens[a..a + len] {
-                self.g.rows("token_embd.weight", tok as usize, 1)?.decode_row(0, &mut row)?;
+            for (i, &tok) in tokens[a..a + len].iter().enumerate() {
+                self.embed_row(pos + a + i, tok, &mut row)?;
                 emb.extend_from_slice(&row);
             }
             self.gpu.write_mapped(&m.emb, 0, &emb)?;
@@ -2383,5 +2456,8 @@ impl crate::model::Model for Glm<'_> {
     }
     fn forget_points(&mut self) {
         Glm::forget_points(self)
+    }
+    fn set_images(&mut self, images: Vec<crate::vision::Encoded>) -> Result<()> {
+        Glm::set_images(self, images)
     }
 }

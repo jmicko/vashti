@@ -39,5 +39,12 @@ void main() {
         case 13u: y[yi] += b[p.b_off + i % floatBitsToUint(p.s)]; break;
         case 14u: { float x = va; y[yi] = 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x))); break; }
         case 12u: y[yi] += max(va, 0.0); break;
+        case 15u: {
+            // GELU with erf (Abramowitz-Stegun 7.1.26 on |x|/sqrt(2): |error| < 1.5e-7).
+            float z = abs(va) * 0.70710678, t = 1.0 / (1.0 + 0.3275911 * z);
+            float e = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-z * z);
+            y[yi] = 0.5 * va * (1.0 + sign(va) * e);
+            break;
+        }
     }
 }

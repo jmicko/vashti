@@ -59,17 +59,24 @@ fn main() {
             assert_eq!((nx, ny, d), (e.nx, e.ny, enc.out_width), "shape");
             let reff: Vec<f32> = r[20..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
             let (mut worst, mut sum, mut maxd) = (1.0f64, 0.0f64, 0.0f32);
+            let mut worst_at = (0usize, 0f64, 0f64);
+            let mut norms = 0f64;
             for i in 0..n {
                 let (x, y) = (&e.rows[i * d..][..d], &reff[i * d..][..d]);
                 let dot: f64 = x.iter().zip(y).map(|(a, b)| (*a as f64) * (*b as f64)).sum();
                 let nx2: f64 = x.iter().map(|a| (*a as f64).powi(2)).sum();
                 let ny2: f64 = y.iter().map(|a| (*a as f64).powi(2)).sum();
                 let c = dot / (nx2.sqrt() * ny2.sqrt());
+                if c < worst {
+                    worst_at = (i, nx2.sqrt(), ny2.sqrt());
+                }
+                norms += ny2.sqrt();
                 worst = worst.min(c);
                 sum += c;
                 maxd = maxd.max(x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max));
             }
             println!("tokens {n}: cosine mean {:.5}, worst {:.5}, max abs diff {maxd:.4}", sum / n as f64, worst);
+            println!("  worst row {} (x {}, y {}): norm {:.2} here, {:.2} reference; mean reference norm {:.2}", worst_at.0, worst_at.0 % nx, worst_at.0 / nx, worst_at.1, worst_at.2, norms / n as f64);
         }
     }
 }

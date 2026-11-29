@@ -106,7 +106,8 @@ pub fn fill_cache() -> Result<(), &'static str> {
     let settings_path = args.next().ok_or("missing_llm_settings")?;
     let pci = args.next().ok_or("missing_llm_device")?;
     let out = PathBuf::from(args.next().ok_or("missing_cache_output")?);
-    if args.next().is_some() || !out.is_absolute() {
+    let mmproj = args.next().map(PathBuf::from);
+    if args.next().is_some() || !out.is_absolute() || mmproj.as_ref().is_some_and(|p| !p.is_absolute()) {
         return Err("unknown_argument");
     }
     let dir = out.parent().ok_or("missing_cache_output")?.to_path_buf();
@@ -122,7 +123,7 @@ pub fn fill_cache() -> Result<(), &'static str> {
     let old = std::fs::read(&out).unwrap_or_default();
     gpu.seed_pipeline_cache(&old)?;
     // The vision encoder's kernels too (a small picture compiles the lazily made ones).
-    if let Some(path) = std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten() {
+    if let Some(path) = std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten().or(mmproj) {
         let g = kuno_llm::Gguf::open(&[path]).map_err(|_| "native_load_failed")?;
         let encoder = kuno_llm::vision::Encoder::new(&g, gpu.clone())?;
         encoder.encode_picture(&vec![128u8; 64 * 64 * 3], 64, 64, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS)?;
@@ -145,7 +146,9 @@ pub fn run_worker() -> Result<(), &'static str> {
     let settings_path = args.next().ok_or("missing_llm_settings")?;
     let pci = args.next().ok_or("missing_llm_device")?;
     let context: usize = args.next().and_then(|c| c.parse().ok()).unwrap_or(CONTEXT);
-    if args.next().is_some() {
+    // (A models directory's vision encoder comes as a fourth argument: settings files name theirs.)
+    let mmproj = args.next().map(PathBuf::from);
+    if args.next().is_some() || mmproj.as_ref().is_some_and(|p| !p.is_absolute()) {
         return Err("unknown_argument");
     }
     kuno_audio::use_physical_cores();
@@ -190,7 +193,7 @@ pub fn run_worker() -> Result<(), &'static str> {
         });
     // The vision encoder first (its memory before the language model's placement), on the
     // same device handle (its kernels from the same cache).
-    let vision = match (&gpu, std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten()) {
+    let vision = match (&gpu, std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten().or(mmproj)) {
         (Ok(gpu), Some(path)) => match kuno_llm::Gguf::open(&[path]).map_err(|_| "native_load_failed").and_then(|g| kuno_llm::vision::Encoder::new(&g, gpu.clone())) {
             Ok(e) => Some(e),
             Err(code) => {
@@ -275,32 +278,29 @@ fn serve(
     // Pictures: encoded, and each one's image token widened to its rows (image tokens without
     // pictures are refused before anything runs).
     let mut images = Vec::new();
-    if request.images.is_empty()
-        && let Ok(p) = tokenizer.encode("<|image_pad|>", true)
-        && p.len() == 1
-        && tokens.contains(&p[0])
-    {
+    // The image token (the encoder's language model's; Qwen's without an encoder).
+    let pad_text = vision.map_or("<|image_pad|>", |e| e.image_token_text());
+    let pad = tokenizer.encode(pad_text, true).ok().filter(|p| p.len() == 1).map(|p| p[0]);
+    if request.images.is_empty() && pad.is_some_and(|p| tokens.contains(&p)) {
         return respond(output, wire::REJECTED, b"native_images_invalid");
     }
     if !request.images.is_empty() {
         let Some(encoder) = vision else {
             return respond(output, wire::REJECTED, b"native_images_unsupported");
         };
-        let pad = match tokenizer.encode("<|image_pad|>", true) {
-            Ok(p) if p.len() == 1 => p[0],
-            _ => return respond(output, wire::REJECTED, b"native_images_unsupported"),
+        let Some(pad) = pad else {
+            return respond(output, wire::REJECTED, b"native_images_unsupported");
         };
         if tokens.iter().filter(|&&t| t == pad).count() != request.images.len() {
             return respond(output, wire::REJECTED, b"native_images_invalid");
         }
         // Decoded and sized now (encoded later, only past what the caches already hold).
-        let align = encoder.patch * encoder.merge;
         for bytes in &request.images {
             match kuno_llm::vision::decode_image(bytes, 16384) {
                 Ok((rgb, w, h)) => {
-                    let (tw, th) = kuno_llm::vision::target_size(w, h, align, IMAGE_MIN_TOKENS * align * align, IMAGE_MAX_TOKENS * align * align);
+                    let cells = encoder.cells(w, h, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS);
                     let hash = picture_hash(bytes);
-                    images.push(Picture { rgb: Zeroizing::new(rgb), width: w, height: h, cells: (tw / align) * (th / align), hash });
+                    images.push(Picture { rgb: Zeroizing::new(rgb), width: w, height: h, cells, hash });
                 }
                 Err(_) => return respond(output, wire::REJECTED, b"native_images_invalid"),
             }
@@ -347,7 +347,6 @@ fn serve(
     // exactly, else the longest saved point it extends that the caches still hold, else 0.
     // Per position a key: its token, or for a picture's position the picture's hash and the
     // position within it (the same tokens with another picture are another sequence).
-    let pad = tokenizer.encode("<|image_pad|>", true).ok().filter(|p| p.len() == 1).map(|p| p[0]);
     let keys = position_keys(&tokens, pad, &images);
     let live = saved.live.clone();
     let mut used = None;

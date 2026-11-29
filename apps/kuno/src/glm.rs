@@ -35,6 +35,9 @@ pub struct Config {
     /// Positions the worker holds (requests may ask for fewer with num_ctx).
     #[serde(default = "default_context")]
     pub context: u32,
+    /// The vision encoder (mmproj GGUF), for pictures; none: text only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<PathBuf>,
 }
 
 impl Config {
@@ -48,6 +51,7 @@ impl Config {
             || !self.models.is_absolute()
             || self.pci_address.len() != 12
             || !(2048..=wire::MAX_CONTEXT).contains(&self.context)
+            || self.mmproj.as_ref().is_some_and(|p| !p.is_absolute())
         {
             return Err("glm_configuration_invalid");
         }
@@ -55,15 +59,11 @@ impl Config {
     }
 
     pub fn launch(&self) -> Result<crate::native_text::Launch, &'static str> {
-        Ok(crate::native_text::Launch {
-            executable: std::env::current_exe().map_err(|_| "executable_unavailable")?,
-            args: vec![
-                "llm-worker".into(),
-                self.models.clone().into(),
-                self.pci_address.clone().into(),
-                self.context.to_string().into(),
-            ],
-        })
+        let mut args: Vec<std::ffi::OsString> = vec!["llm-worker".into(), self.models.clone().into(), self.pci_address.clone().into(), self.context.to_string().into()];
+        if let Some(p) = &self.mmproj {
+            args.push(p.clone().into());
+        }
+        Ok(crate::native_text::Launch { executable: std::env::current_exe().map_err(|_| "executable_unavailable")?, args })
     }
 
     /// The shards' total size and a digest of the pinned shard list (or of their names and
@@ -111,7 +111,7 @@ impl Config {
     pub fn show(&self) -> Value {
         json!({"license":"See model artifact license",
             "parameters":format!("temperature 1\ntop_p 0.95\ntop_k 40\nnum_ctx {}\nnum_predict 1024", self.context),
-            "template":"{{ .Prompt }}","capabilities":["completion","thinking","tools"],
+            "template":"{{ .Prompt }}","capabilities":if self.mmproj.is_some() { json!(["completion","thinking","tools","vision"]) } else { json!(["completion","thinking","tools"]) },
             "details":self.metadata()["details"],
             "model_info":{"general.architecture":"glm5next","glm5next.context_length":self.context},
             "kuno_backend":"rust-vulkan"})

@@ -684,6 +684,10 @@ pub fn render_glm_open(
             .ok_or("native_messages_invalid")?,
         None => (messages, None),
     };
+    // (A continued reply carries no pictures.)
+    if tail.and_then(|m| m.get("images")).is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty)) {
+        return Err("native_images_unsupported");
+    }
     let mut out = Zeroizing::new(String::with_capacity(LIMIT));
     push(&mut out, "[gMASK]<sop><|system|>Reasoning Effort: ")?;
     push(
@@ -719,15 +723,16 @@ pub fn render_glm_open(
         }) {
             return Err("native_message_feature_unsupported");
         }
-        if m.get("images")
-            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
-        {
-            return Err("native_images_unsupported");
-        }
         let role = m
             .get("role")
             .and_then(Value::as_str)
             .ok_or("native_messages_invalid")?;
+        // Pictures on user messages only (as the model's template places them).
+        let pictures = match m.get("images") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Array(a)) if role == "user" || a.is_empty() => a.len(),
+            _ => return Err("native_images_unsupported"),
+        };
         if role != "assistant"
             && ["thinking", "reasoning_content", "tool_calls"]
                 .iter()
@@ -747,6 +752,10 @@ pub fn render_glm_open(
             }
             "user" => {
                 push(&mut out, "<|user|>")?;
+                // (One image token each: the worker widens it to the picture's rows.)
+                for _ in 0..pictures {
+                    push(&mut out, "<|begin_of_image|><|image|><|end_of_image|>")?;
+                }
                 push(&mut out, content)?;
             }
             "assistant" => {

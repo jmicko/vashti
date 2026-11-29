@@ -179,6 +179,7 @@ async fn run() -> Result<(), &'static str> {
                 models: std::path::PathBuf::from(args.next().ok_or("missing_glm_models")?),
                 pci_address: "0000:2d:00.0".into(),
                 context: kuno::native_protocol::MAX_CONTEXT,
+                mmproj: None,
             }),
             _ => return Err("missing_glm_configuration"),
         };
@@ -187,6 +188,9 @@ async fn run() -> Result<(), &'static str> {
             match (arg.as_str(), glm.as_mut()) {
                 ("--gpu", Some(glm)) => {
                     glm.pci_address = args.next().ok_or("missing_glm_gpu")?;
+                }
+                ("--mmproj", Some(glm)) => {
+                    glm.mmproj = Some(std::path::PathBuf::from(args.next().ok_or("missing_glm_mmproj")?));
                 }
                 ("--context", Some(glm)) => {
                     glm.context = args

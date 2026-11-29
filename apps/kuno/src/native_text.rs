@@ -406,7 +406,7 @@ pub fn prepare_for(
         continuation: open.is_some(),
         images: pictures(value, chat)?,
     };
-    if !request.images.is_empty() && (template.is_some() || format != Format::Qwen || value.get("raw").and_then(Value::as_bool) == Some(true)) {
+    if !request.images.is_empty() && (template.is_some() || value.get("raw").and_then(Value::as_bool) == Some(true)) {
         return Err(if template.is_some() { "native_forward" } else { "native_images_unsupported" });
     }
     request.validate().map_err(|_| "native_options_invalid")?;
@@ -845,10 +845,13 @@ mod tests {
         assert!(prompt.contains("<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is it?"));
         assert_eq!(r.images.len(), 1);
         assert_eq!(&r.images[0][..], b"hi");
-        // Not for GLM, and not on an assistant's message.
-        assert!(prepare_for("/api/chat", &body, crate::native_chat::Format::Glm, None).is_err());
+        // GLM's markers; not on an assistant's message.
+        let g = prepare_for("/api/chat", &body, crate::native_chat::Format::Glm, None).unwrap().request.unwrap();
+        assert!(String::from_utf8(g.prompt.to_vec()).unwrap().contains("<|user|><|begin_of_image|><|image|><|end_of_image|>What is it?"));
+        assert_eq!(g.images.len(), 1);
         let bad = json!({"messages":[{"role":"assistant","content":"x","images":["aGk="]}]});
         assert!(prepare_for("/api/chat", &bad, crate::native_chat::Format::Qwen, None).is_err());
+        assert!(prepare_for("/api/chat", &bad, crate::native_chat::Format::Glm, None).is_err());
     }
 
 }
