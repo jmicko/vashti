@@ -266,7 +266,9 @@ const DEV_PIECES: usize = 3;
 /// compute. Block l's pass waits for its copy; the copy into a slot waits for the pass two
 /// blocks back (the slot's last reader).
 struct Prefetch {
-    slots: [Buffer; 2],
+    /// The extras buffer; slot k (block parity) from word k * slot_words.
+    ext: std::sync::Arc<Buffer>,
+    slot_words: usize,
     /// Per block its host experts (device copy for qmec's order, and here).
     order: Vec<Mapped>,
     host: Vec<Vec<u32>>,
@@ -559,39 +561,68 @@ impl<'g> Qwen4Exp<'g> {
             }
             resident
         };
-        let slot_bytes = |resident: &[Vec<usize>]| {
-            resident.iter().enumerate().map(|(l, r)| (EXPERTS - r.len()) * records[l]).max().unwrap_or(0)
-        };
-        let mut resident = fill(budget);
-        let mut slot = 0;
+        let resident = fill(budget);
+        // With prefetching, the least used residents (while each block keeps at least the
+        // fewest any block has) move to the shared extras buffer: two slots of the most host
+        // experts any block has (records of the largest size). Long batches overwrite it
+        // with the blocks' streamed experts and copy the extras back after.
+        let mut base = resident.clone();
+        let mut extra: Vec<Vec<usize>> = vec![Vec::new(); blocks];
+        let mut ext = None;
+        let mut slot_words = 0;
+        let mut xoffs = vec![0usize; blocks];
         if prefetch {
-            for _ in 0..4 {
-                slot = slot_bytes(&resident);
-                resident = fill(budget.saturating_sub(2 * slot));
+            let fewest = resident.iter().map(Vec::len).min().unwrap_or(0);
+            let most_host = EXPERTS - fewest;
+            let max_rec = records.iter().max().copied().unwrap_or(0);
+            let bytes = 2 * most_host * max_rec;
+            let n: usize = resident.iter().map(Vec::len).sum();
+            let mut used = 0;
+            let mut demoted = vec![0usize; blocks];
+            for &(l, _) in ranked[..n].iter().rev() {
+                if base[l].len() - demoted[l] > fewest && used + records[l] <= bytes {
+                    demoted[l] += 1;
+                    used += records[l];
+                }
             }
-            slot = slot.max(slot_bytes(&resident));
+            let mut word = 0;
+            for l in 0..blocks {
+                let keep = base[l].len() - demoted[l];
+                extra[l] = base[l].split_off(keep);
+                xoffs[l] = word;
+                word += extra[l].len() * records[l] / 4;
+            }
+            slot_words = most_host * max_rec / 4;
+            if most_host > 0 {
+                ext = Some(std::sync::Arc::new(gpu.buffer(bytes as u64)?));
+            }
+            if std::env::var_os("KUNO_LLM_BUS").is_some() {
+                eprintln!(
+                    "extras {} MiB ({} experts, {} MiB used); host experts per block at most {most_host}; residents {}",
+                    bytes >> 20,
+                    extra.iter().map(Vec::len).sum::<usize>(),
+                    used >> 20,
+                    n
+                );
+            }
         }
-        if std::env::var_os("KUNO_LLM_BUS").is_some() {
-            let host: Vec<usize> = resident.iter().map(|r| EXPERTS - r.len()).collect();
-            eprintln!("slots 2 x {} MiB; host experts per block min {} max {} total {}; record {} KiB", slot >> 20, host.iter().min().unwrap(), host.iter().max().unwrap(), host.iter().sum::<usize>(), records[0] >> 10);
-        }
-        let pre = if prefetch && slot > 0 {
-            Some(Prefetch {
-                slots: [gpu.buffer(slot as u64)?, gpu.buffer(slot as u64)?],
+        let pre = match &ext {
+            Some(e) => Some(Prefetch {
+                ext: e.clone(),
+                slot_words,
                 order: (0..blocks).map(|_| gpu.mapped((EXPERTS * 4) as u64)).collect::<Result<Vec<_>>>()?,
                 host: vec![Vec::new(); blocks],
                 copied: gpu.timeline()?,
                 computed: gpu.timeline()?,
                 base: 0,
-            })
-        } else {
-            None
+            }),
+            None => None,
         };
         let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
         let banks = names
             .iter()
-            .zip(&resident)
-            .map(|(n, r)| Bank::load_with(&gpu, g, n, r))
+            .enumerate()
+            .map(|(l, n)| Bank::load_split(&gpu, g, n, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l]))))
             .collect::<Result<Vec<_>>>()?;
         // The expert kernels of the banks' formats, made now (not mid-prompt).
         for b in &banks {
@@ -788,7 +819,9 @@ impl<'g> Qwen4Exp<'g> {
             let Some(w) = &bank.w else { continue };
             let Some((chunk, at)) = bank.host_at(e) else { continue };
             let words = bank.record_bytes() / 4;
-            p.copyw(words, bank.arena[chunk].buffer(), at, w, slot * words);
+            let (in_x, word) = bank.slot_word(slot);
+            let dst = if in_x { bank.xbuf.as_deref().unwrap_or(w) } else { w };
+            p.copyw(words, bank.arena[chunk].buffer(), at, dst, word);
             p.indep();
             p.word(&bank.slots, e, slot as u32);
             p.indep();
@@ -987,7 +1020,7 @@ impl<'g> Qwen4Exp<'g> {
                     }
                     if n > 0 {
                         p.label("experts host");
-                        p.qmec(b, mode, &pf.slots[l % 2], pf.order[l].buffer(), 0, n, false, x, xs, y, &s.lists, t, EXPERTS, 0);
+                        p.qmec(b, mode, &pf.ext, pf.order[l].buffer(), 0, n, false, x, xs, y, &s.lists, t, EXPERTS, (l % 2) * pf.slot_words);
                     }
                 }
             } else if let Some(stage) = self.stage.as_ref().filter(|_| !b.arena.is_empty() && b.arena.len() <= 2) {
@@ -1499,7 +1532,8 @@ impl<'g> Qwen4Exp<'g> {
         // Every block's host experts now (after the trades planned so far).
         if let Some(pf) = self.pre.as_mut() {
             for (l, b) in self.banks.iter().enumerate() {
-                pf.host[l] = (0..EXPERTS as u32).filter(|&e| b.slot[e as usize] == u32::MAX).collect();
+                // Host experts and extras (overwritten by the streaming).
+                pf.host[l] = (0..EXPERTS as u32).filter(|&e| b.slot[e as usize] == u32::MAX || b.slot[e as usize] as usize >= b.capacity).collect();
                 let mut words = pf.host[l].clone();
                 words.resize(EXPERTS, u32::MAX);
                 let f: Vec<f32> = words.iter().map(|w| f32::from_bits(*w)).collect();
@@ -1544,11 +1578,11 @@ impl<'g> Qwen4Exp<'g> {
                 while k + n < host.len() && host[k + n] as usize == e + n && (e + n) / b.per_chunk == c {
                     n += 1;
                 }
-                runs[c].push((((e % b.per_chunk) as u64) * rec, k as u64 * rec, n as u64 * rec));
+                runs[c].push((((e % b.per_chunk) as u64) * rec, ((l % 2) * pf.slot_words * 4) as u64 + k as u64 * rec, n as u64 * rec));
                 k += n;
             }
             let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> =
-                b.arena.iter().zip(&runs).map(|(a, r)| (a.buffer(), &pf.slots[l % 2], r.as_slice())).collect();
+                b.arena.iter().zip(&runs).map(|(a, r)| (a.buffer(), &*pf.ext, r.as_slice())).collect();
             let done = pf.base + l as u64 + 1;
             // SAFETY: the arenas and slots are the engine's and outlive the copy (waited for
             // below); the slot's earlier reader is waited for on the device.
@@ -1611,6 +1645,25 @@ impl<'g> Qwen4Exp<'g> {
             }
         }
         let prefetched = pre.is_some();
+        // The extras back (the streaming overwrote them).
+        if let Some(pf) = pre.filter(|_| result.is_ok()) {
+            // Per (block, arena chunk): the extras' records back to their places.
+            let mut lists: std::collections::BTreeMap<(usize, usize), Vec<(u64, u64, u64)>> = Default::default();
+            for (l, b) in self.banks.iter().enumerate() {
+                let rec = (b.rec_words * 4) as u64;
+                for i in 0..b.extra {
+                    let e = b.resident[b.capacity + i];
+                    let r = (((e % b.per_chunk) as u64) * rec, ((b.xoff + i * b.rec_words) * 4) as u64, rec);
+                    lists.entry((l, e / b.per_chunk)).or_default().push(r);
+                }
+            }
+            let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> =
+                lists.iter().map(|(&(l, c), r)| (self.banks[l].arena[c].buffer(), &*pf.ext, r.as_slice())).collect();
+            // SAFETY: every pass is done; nothing reads the extras until this is waited for.
+            if let Err(e) = unsafe { self.gpu.copy_regions_begin(&copies, &[], &[]) }.and_then(|x| x.wait()) {
+                result = Err(e);
+            }
+        }
         drop(passes);
         if prefetched && let Some(pf) = self.pre.as_mut() {
             pf.base += blocks as u64;

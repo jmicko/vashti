@@ -19,8 +19,22 @@ layout(set = 0, binding = 4) readonly buffer Ent { uint ent[]; };
 layout(push_constant) uniform Constants {
     uint mode; uint gkind; uint dkind; uint ff; uint d; uint used; uint rec_words;
     uint up_off; uint down_off; uint x_stride; uint entries_off; uint weights_off;
+    uint cap; uint xoff;
 } p;
+// KUNO: slots from `cap` on are in a second buffer (wx: the engine's extras, from word xoff).
+layout(set = 0, binding = 5) readonly buffer Wx { uint wx[]; };
+layout(set = 0, binding = 5) readonly buffer Wx4 { uvec4 wx4[]; };
+bool XS = false;
+#define WRD(i) (XS ? wx[i] : w[i])
+#define WRD4(i) (XS ? wx4[i] : w4[i])
 #include "quant.glsl"
+
+// The byte address of slot sl's record (selecting its buffer).
+uint record(uint sl) {
+    XS = sl >= p.cap;
+    return XS ? (p.xoff + (sl - p.cap) * p.rec_words) * 4u : sl * p.rec_words * 4u;
+}
+
 
 void main() {
     uint r = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
@@ -34,7 +48,7 @@ void main() {
     uint ngroups = ent[0];
     for (uint g = gl_WorkGroupID.y; g < ngroups; g += gl_NumWorkGroups.y) {
         uint sl = ent[1u + 3u * g], count = ent[2u + 3u * g], first = ent[3u + 3u * g];
-        uint row = sl * p.rec_words * 4u + (p.mode == 0u
+        uint row = record(sl) + (p.mode == 0u
             ? (r < p.ff ? r * rw : p.up_off * 4u + (r - p.ff) * rw)
             : p.down_off * 4u + r * rw);
         float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);

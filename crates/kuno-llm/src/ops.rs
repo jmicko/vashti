@@ -102,8 +102,8 @@ impl Ops {
             router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
             ple: k(include_bytes!("../shaders/ple.spv"), 7, 7)?,
-            qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 6, 16, lanes)?,
-            qmoeb: gpu.kernel(include_bytes!("../shaders/qmoeb.spv"), 5, 12, lanes)?,
+            qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 7, 18, lanes)?,
+            qmoeb: gpu.kernel(include_bytes!("../shaders/qmoeb.spv"), 6, 14, lanes)?,
             ksum: k(include_bytes!("../shaders/ksum.spv"), 4, 4)?,
             glu: k(include_bytes!("../shaders/glu.spv"), 2, 2)?,
             topk: k(include_bytes!("../shaders/topk.spv"), 2, 5)?,
@@ -652,14 +652,16 @@ impl<'a> Pass<'a> {
         let c = |mode: u32, xo: usize, yo: usize| {
             let mut v = bank.constants(mode, used).to_vec();
             v.extend([xo as u32, r_off as u32, yo as u32, tokens as u32, xs as u32, rs as u32, ys as u32]);
+            v.extend(bank.extras());
             v
         };
-        let b = vec![w, x, gu, &self.o.q.tables, route, &bank.slots];
+        let wx = bank.xbuf.as_deref().unwrap_or(w);
+        let b = vec![w, x, gu, &self.o.q.tables, route, &bank.slots, wx];
         self.push(&self.o.qmoe, b, c(0, x_off, 0), [(2 * bank.ff).div_ceil(per) as u32, (used * tokens) as u32, 1]);
         self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32], groups(bank.ff * used * tokens, 256));
         match part {
             Some(part) => {
-                let b = vec![w, act, part, &self.o.q.tables, route, &bank.slots];
+                let b = vec![w, act, part, &self.o.q.tables, route, &bank.slots, wx];
                 self.push(&self.o.qmoe, b, c(3, 0, 0), [bank.d.div_ceil(per) as u32, (used * tokens) as u32, 1]);
                 // eg = the sum over the device-held choices (route rows rs words apart).
                 self.push(
@@ -671,7 +673,7 @@ impl<'a> Pass<'a> {
                 let _ = (y_off, ys);
             }
             None => {
-                let b = vec![w, act, y, &self.o.q.tables, route, &bank.slots];
+                let b = vec![w, act, y, &self.o.q.tables, route, &bank.slots, wx];
                 self.push(&self.o.qmoe, b, c(1, 0, y_off), [bank.d.div_ceil(per) as u32, tokens as u32, 1]);
             }
         }
@@ -705,12 +707,14 @@ impl<'a> Pass<'a> {
         let c = |mode: u32| {
             let mut v = bank.constants(mode, used).to_vec();
             v.extend([xs as u32, offsets[0] as u32, offsets[1] as u32]);
+            v.extend(bank.extras());
             v
         };
+        let wx = bank.xbuf.as_deref().unwrap_or(w);
         let g = groups_max.min(256) as u32;
-        self.push(&self.o.qmoeb, vec![w, x, gu, &self.o.q.tables, ent], c(0), [(2 * bank.ff).div_ceil(per) as u32, g, 1]);
+        self.push(&self.o.qmoeb, vec![w, x, gu, &self.o.q.tables, ent, wx], c(0), [(2 * bank.ff).div_ceil(per) as u32, g, 1]);
         self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32], groups(bank.ff * used * tokens, 256));
-        self.push(&self.o.qmoeb, vec![w, act, part, &self.o.q.tables, ent], c(1), [bank.d.div_ceil(per) as u32, g, 1]);
+        self.push(&self.o.qmoeb, vec![w, act, part, &self.o.q.tables, ent, wx], c(1), [bank.d.div_ceil(per) as u32, g, 1]);
         self.push(
             &self.o.ksum,
             vec![part, eg, route, &bank.slots],

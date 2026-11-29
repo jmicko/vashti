@@ -81,6 +81,12 @@ pub struct Bank {
     pub resident: Vec<usize>,
     pub resident_buf: Buffer,
     pub ids: Buffer,
+    /// Slots from `capacity` on (`extra` of them) are in the shared extras buffer `xbuf`
+    /// from word `xoff`: the device's while no long batch runs (one overwrites them, and they
+    /// are copied back after).
+    pub extra: usize,
+    pub xoff: usize,
+    pub xbuf: Option<std::sync::Arc<Buffer>>,
     /// Recent use per expert (a count decaying by half every HALF_LIFE tokens; in memory
     /// only: nothing about requests is kept).
     pub uses: Vec<f32>,
@@ -136,6 +142,12 @@ impl Bank {
 
     /// Block experts `n`, those listed in `resident` (distinct ids) on the device.
     pub fn load_with(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize]) -> Result<Self> {
+        Self::load_split(gpu, g, n, resident, &[], None)
+    }
+
+    /// `load_with`, and `extra` experts in slots from `resident.len()` on, held in the shared
+    /// extras buffer from word `x.1` (records back to back).
+    pub fn load_split(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>) -> Result<Self> {
         let gate = g.matrix(&n.gate)?;
         let up = g.matrix(&n.up)?;
         let down = g.matrix(&n.down)?;
@@ -181,6 +193,15 @@ impl Bank {
             arena.push(m);
         }
         let mut slot = vec![u32::MAX; experts];
+        let extra = if x.is_some() { extra } else { &[] };
+        for (i, &e) in extra.iter().enumerate() {
+            slot[e] = (capacity + i) as u32;
+            if let Some((xb, xoff)) = x {
+                let c = e / per_chunk;
+                gpu.copy(arena[c].buffer(), ((e % per_chunk) * rec) as u64, rec as u64, xb, (xoff * 4 + i * rec) as u64)?;
+            }
+        }
+        let all: Vec<usize> = resident[..capacity].iter().chain(extra).copied().collect();
         let w = if capacity > 0 {
             let mut bytes = vec![0u8; capacity * rec];
             for (i, &e) in resident.iter().take(capacity).enumerate() {
@@ -202,9 +223,12 @@ impl Bank {
             capacity,
             w,
             slots: upload(gpu, bytes_of(&slot))?,
-            resident_buf: upload(gpu, bytes_of(&resident[..capacity].iter().map(|&e| e as u32).collect::<Vec<u32>>()))?,
+            resident_buf: upload(gpu, bytes_of(&all.iter().map(|&e| e as u32).collect::<Vec<u32>>().into_iter().chain([u32::MAX]).collect::<Vec<u32>>()))?,
             ids: upload(gpu, bytes_of(&(0..experts as u32).collect::<Vec<u32>>()))?,
-            resident: resident[..capacity].to_vec(),
+            resident: all,
+            extra: extra.len(),
+            xoff: x.map_or(0, |x| x.1),
+            xbuf: x.map(|x| x.0.clone()),
             uses: vec![0.0; experts],
             slot,
             arena,
@@ -280,6 +304,16 @@ impl Bank {
     /// The record's bytes on the device.
     pub fn record_bytes(&self) -> usize {
         self.rec_words * 4
+    }
+
+    /// qmoe's constants for the extras: the first slot in them, their first word.
+    pub fn extras(&self) -> [u32; 2] {
+        [self.capacity as u32, self.xoff as u32]
+    }
+
+    /// The word of slot `s`'s record and whether it is in the extras buffer.
+    pub fn slot_word(&self, s: usize) -> (bool, usize) {
+        if s < self.capacity { (false, s * self.rec_words) } else { (true, self.xoff + (s - self.capacity) * self.rec_words) }
     }
 
     /// qmoe's constants for `mode`.
@@ -495,6 +529,9 @@ impl Bank {
             gate_row_bytes: gu.row_bytes,
             down_row_bytes: dn.row_bytes,
             resident: (0..experts).collect(),
+            extra: 0,
+            xoff: 0,
+            xbuf: None,
             uses: vec![0.0; experts],
         })
     }

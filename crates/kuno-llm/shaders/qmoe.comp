@@ -25,8 +25,22 @@ layout(push_constant) uniform Constants {
     uint x_off; uint r_off; uint y_off;
     // KUNO: several tokens: rows x_stride apart, routes r_stride words apart, outputs y_stride.
     uint tokens; uint x_stride; uint r_stride; uint y_stride;
+    uint cap; uint xoff;
 } p;
+// KUNO: slots from `cap` on are in a second buffer (wx: the engine's extras, from word xoff).
+layout(set = 0, binding = 6) readonly buffer Wx { uint wx[]; };
+layout(set = 0, binding = 6) readonly buffer Wx4 { uvec4 wx4[]; };
+bool XS = false;
+#define WRD(i) (XS ? wx[i] : w[i])
+#define WRD4(i) (XS ? wx4[i] : w4[i])
 #include "quant.glsl"
+
+// The byte address of slot sl's record (selecting its buffer).
+uint record(uint sl) {
+    XS = sl >= p.cap;
+    return XS ? (p.xoff + (sl - p.cap) * p.rec_words) * 4u : sl * p.rec_words * 4u;
+}
+
 
 float row_dot(uint kind, uint row, uint cols, uint xv) {
     uint bv = block_values(kind), bw = block_bytes(kind), parts = bv / 32u;
@@ -47,7 +61,7 @@ void main() {
         if (sl == 0xffffffffu) return;
         uint drw = p.ff / block_values(p.dkind) * block_bytes(p.dkind);
         float v = uintBitsToFloat(route[rb + p.used + k])
-            * row_dot(p.dkind, sl * p.rec_words * 4u + p.down_off * 4u + r * drw, p.ff, (p.x_off + (tok * p.used + k) * p.ff) / 4u);
+            * row_dot(p.dkind, record(sl) + p.down_off * 4u + r * drw, p.ff, (p.x_off + (tok * p.used + k) * p.ff) / 4u);
         if (gl_SubgroupInvocationID == 0u) y[p.y_off + (tok * p.used + k) * p.d + r] = v;
         return;
     }
@@ -58,7 +72,7 @@ void main() {
         uint sl = slot[route[rb + k]];
         if (sl == 0xffffffffu) return;
         uint grw = p.d / block_values(p.gkind) * block_bytes(p.gkind);
-        uint row = sl * p.rec_words * 4u + (r < p.ff ? r * grw : p.up_off * 4u + (r - p.ff) * grw);
+        uint row = record(sl) + (r < p.ff ? r * grw : p.up_off * 4u + (r - p.ff) * grw);
         float v = row_dot(p.gkind, row, p.d, (p.x_off + tok * p.x_stride) / 4u);
         if (gl_SubgroupInvocationID == 0u) y[p.y_off + (tok * p.used + k) * 2u * p.ff + r] = v;
     } else {
@@ -70,7 +84,7 @@ void main() {
             uint sl = slot[route[rb + k]];
             if (sl == 0xffffffffu) continue;
             total += uintBitsToFloat(route[rb + p.used + k])
-                * row_dot(p.dkind, sl * p.rec_words * 4u + p.down_off * 4u + r * drw, p.ff, (p.x_off + (tok * p.used + k) * p.ff) / 4u);
+                * row_dot(p.dkind, record(sl) + p.down_off * 4u + r * drw, p.ff, (p.x_off + (tok * p.used + k) * p.ff) / 4u);
         }
         if (gl_SubgroupInvocationID == 0u) y[p.y_off + tok * p.y_stride + r] = total;
     }
