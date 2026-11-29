@@ -1591,18 +1591,10 @@ async fn native_inference(
     let prepared = crate::native_text::prepare_for(path, &value, format);
     crate::native_text::scrub_json(&mut value);
     drop(value);
-    let mut prepared = match prepared {
+    let prepared = match prepared {
         Ok(p) => p,
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    // The lab Qwen worker reads plain frames only: its continuations are rendered open but
-    // not flagged (it may end the reply at once). Kuno's own engine takes them.
-    if native == Native::Qwen
-        && !gateway.config.native_text.as_ref().is_some_and(|c| c.own_engine())
-        && let Some(request) = prepared.request.as_mut()
-    {
-        request.continuation = false;
-    }
     let (model, launch) = match native {
         Native::Qwen => match &gateway.config.native_text {
             Some(c) => (c.model.clone(), c.launch()),

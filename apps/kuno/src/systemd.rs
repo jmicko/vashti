@@ -905,27 +905,20 @@ fn native_text_artifacts(config: Option<&crate::native_text::Config>) -> Result<
     let Some(config) = config else {
         return Ok(Vec::new());
     };
-    trusted_file(&config.executable)?;
+    // The settings only: the worker is this executable (`kuno llm-worker`); the retired lab
+    // worker is no longer installed.
     trusted_file(&config.settings)?;
-    let worker = fs::read(&config.executable).map_err(|_| "native_runtime_read_failed")?;
     let settings = fs::read(&config.settings).map_err(|_| "native_settings_read_failed")?;
-    if worker.is_empty() || worker.len() > 256 * 1024 * 1024 || settings.len() > 64 * 1024 {
+    if settings.len() > 64 * 1024 {
         return Err("native_runtime_invalid");
     }
     let _: serde_json::Value =
         serde_json::from_slice(&settings).map_err(|_| "native_settings_invalid")?;
-    Ok(vec![
-        Artifact {
-            path: NATIVE_TEXT_WORKER.trim_start_matches('/').into(),
-            bytes: worker,
-            mode: 0o755,
-        },
-        Artifact {
-            path: NATIVE_TEXT_SETTINGS.trim_start_matches('/').into(),
-            bytes: settings,
-            mode: 0o644,
-        },
-    ])
+    Ok(vec![Artifact {
+        path: NATIVE_TEXT_SETTINGS.trim_start_matches('/').into(),
+        bytes: settings,
+        mode: 0o644,
+    }])
 }
 fn attest_native_models(
     native: &crate::native_text::Config,
