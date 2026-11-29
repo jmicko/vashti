@@ -604,3 +604,96 @@ impl Bank {
         })
     }
 }
+
+/// A planned trade: (bank, slot, expert in, expert out, the host slot the expert in comes from).
+pub type Trade = (usize, usize, usize, usize, usize);
+
+/// Plans up to `n` trades over the banks (one per bank at most, starting at `turn`); their
+/// copies run at the start of the next forward (`record_trades`).
+pub fn plan_trades(banks: &mut [Bank], pending: &mut Vec<Trade>, turn: &mut usize, n: usize) {
+    let blocks = banks.len();
+    if blocks == 0 {
+        return;
+    }
+    for i in 0..blocks {
+        if pending.len() >= n {
+            break;
+        }
+        let l = (*turn + i) % blocks;
+        if let Some((slot, e, out, hs)) = banks[l].plan_trade() {
+            pending.push((l, slot, e, out, hs));
+        }
+    }
+    *turn = (*turn + 1) % blocks;
+}
+
+/// The staged trades' device copies and slot-table updates (recorded first in a forward).
+/// Swaps (host_only banks, into a device slot) take three phases, a barrier after each:
+/// the device's records aside, every incoming record onto the device, the outgoing ones
+/// into the host slots the incoming left.
+pub fn record_trades<'a>(p: &mut crate::ops::Pass<'a>, banks: &'a [Bank], pending: &[Trade], trade_tmp: Option<&'a Buffer>, trade_rec_words: usize) {
+    p.label("trades");
+    let swaps: Vec<usize> = (0..pending.len()).filter(|&i| banks[pending[i].0].swaps(pending[i].1)).collect();
+    let tmp = trade_tmp.filter(|_| !swaps.is_empty());
+    let phase = |p: &mut crate::ops::Pass<'a>, ops: Vec<(usize, &'a Buffer, usize, &'a Buffer, usize)>| {
+        let n = ops.len();
+        for (i, (words, src, so, dst, d)) in ops.into_iter().enumerate() {
+            p.copyw(words, src, so, dst, d);
+            if i + 1 < n {
+                p.indep();
+            }
+        }
+    };
+    if let Some(tmp) = tmp {
+        let aside = swaps
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &i)| {
+                let (l, slot, ..) = pending[i];
+                let b = &banks[l];
+                Some((b.record_bytes() / 4, b.w.as_ref()?, slot * b.rec_words, tmp, k * trade_rec_words))
+            })
+            .collect();
+        phase(p, aside);
+    }
+    let incoming = pending
+        .iter()
+        .filter_map(|&(l, slot, _, _, hs)| {
+            let b = &banks[l];
+            let w = b.w.as_ref()?;
+            let (chunk, at) = b.host_slot_at(hs);
+            let (in_x, word) = b.slot_word(slot);
+            let dst = if in_x { b.xbuf.as_deref().unwrap_or(w) } else { w };
+            Some((b.record_bytes() / 4, b.arena[chunk].buffer(), at, dst, word))
+        })
+        .collect();
+    phase(p, incoming);
+    if let Some(tmp) = tmp {
+        let back = swaps
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                let (l, _, _, _, hs) = pending[i];
+                let b = &banks[l];
+                let (chunk, at) = b.host_slot_at(hs);
+                (b.record_bytes() / 4, tmp as &Buffer, k * trade_rec_words, b.arena[chunk].buffer(), at)
+            })
+            .collect::<Vec<_>>();
+        for (words, src, so, dst, d) in back {
+            p.copyw(words, src, so, dst, d);
+            p.indep();
+        }
+    }
+    for &(l, slot, e, out, _) in pending {
+        let bank = &banks[l];
+        if bank.w.is_none() {
+            continue;
+        }
+        p.word(&bank.slots, e, slot as u32);
+        p.indep();
+        p.word(&bank.slots, out, u32::MAX);
+        p.indep();
+        p.word(&bank.resident_buf, slot, e as u32);
+        p.indep();
+    }
+}

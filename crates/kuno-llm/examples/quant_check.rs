@@ -80,7 +80,7 @@ fn main() {
             let xs: Vec<f32> = (0..t).flat_map(|j| x.iter().map(move |v| v * (1.0 + j as f32 * 0.05))).collect();
             let xb3 = quant::upload(&gpu, kuno_image::engine::gpu::bytes_of(&xs)).unwrap();
             let yb3 = gpu.buffer((t.next_multiple_of(8) * rows * 4) as u64).unwrap();
-            let c3 = [rows as u32, m.cols as u32, qm.kind, 0, 0, 0, t as u32, m.cols as u32, rows as u32];
+            let c3 = [rows as u32, m.cols as u32, qm.kind, 0, 0, 0, t as u32, m.cols as u32, rows as u32, 0, 0];
             let bufs3 = [&qm.buffer, &xb3, &yb3, &k.tables];
             gpu.pass(&[kuno_image::engine::gpu::Step { kernel: kc, buffers: &bufs3, constants: &c3, groups: [(rows / 128) as u32, 1, 1] }]).expect("pass");
             let rb3 = gpu.readback((t * rows * 4) as u64).unwrap();

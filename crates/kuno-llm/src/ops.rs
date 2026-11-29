@@ -85,7 +85,7 @@ impl Ops {
         if let Some(k) = map.get(&kind) {
             return Some(k);
         }
-        let k = self.gpu.kernel_spec(include_bytes!("../shaders/qmmc.spv"), 4, 9, Some(16), &[kind]).ok()?;
+        let k = self.gpu.kernel_spec(include_bytes!("../shaders/qmmc.spv"), 4, 11, Some(16), &[kind]).ok()?;
         let k: &'static Kernel = Box::leak(Box::new(k));
         map.insert(kind, k);
         Some(k)
@@ -143,6 +143,9 @@ impl Ops {
         })
     }
 }
+
+/// Q6_K matrices of at least this many rows take llama.cpp's single-token kernel.
+const GGML_MIN_ROWS: usize = 4096;
 
 /// Rows per workgroup of the llama.cpp kernels (best on the B70 for the Q6_K head).
 const GGML_ROWS: u32 = 4;
@@ -286,6 +289,12 @@ impl<'a> Pass<'a> {
     }
     /// y[y_off..] (+)= m (expert `e`) . x[x_off..], one token.
     pub fn mv(&mut self, m: &'a QMat, e: usize, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize, add: bool) {
+        // Large Q6_K matrices: llama.cpp's kernel (faster there).
+        if e == 0 && !add && m.rows >= GGML_MIN_ROWS && std::env::var_os("KUNO_LLM_NO_GGML_MV").is_none() {
+            if m.kind == 14 {
+                return self.mv_large(m, x, x_off, y, y_off);
+            }
+        }
         let c = m.constants(e, x_off, y_off, add);
         let per = self.o.q.rows_per_group(&c);
         self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
@@ -356,6 +365,29 @@ impl<'a> Pass<'a> {
     }
     /// `mvt` of rows first..first + rows of `m` only (outputs y_off + r - first).
     #[allow(clippy::too_many_arguments)]
+    /// A batch's grouped product (rows [g*group, +group) read each token's input at
+    /// x_off + g*gstride; group a multiple of 128): on cooperative matrices for any batch,
+    /// else a token at a time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mvt_grouped(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, xs: usize, y: &'a Buffer, y_off: usize, ys: usize, tokens: usize, group: usize, gstride: usize) {
+        let padded = (y_off + tokens.next_multiple_of(8) * ys) * 4;
+        if tokens > 1
+            && group.is_multiple_of(128)
+            && m.cols.is_multiple_of(64)
+            && padded as u64 <= y.bytes()
+            && let Some(k) = self.o.qmmc_kind(m.kind)
+        {
+            let c = [m.rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, 0, tokens as u32, xs as u32, ys as u32, group as u32, gstride as u32];
+            self.push(k, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), [m.rows.div_ceil(128) as u32, tokens.div_ceil(64) as u32, 1]);
+            return;
+        }
+        for t in 0..tokens {
+            self.mv_grouped(m, x, x_off + t * xs, y, y_off + t * ys, group, gstride);
+            if t + 1 < tokens {
+                self.indep();
+            }
+        }
+    }
     pub fn mvt_rows(&mut self, m: &'a QMat, first: usize, rows: usize, x: &'a Buffer, x_off: usize, xs: usize, y: &'a Buffer, y_off: usize, ys: usize, tokens: usize) {
         let mut c = m.constants(0, x_off, y_off, false);
         c[0] = rows as u32;
@@ -367,7 +399,7 @@ impl<'a> Pass<'a> {
             && padded as u64 <= y.bytes()
             && let Some(k) = self.o.qmmc_kind(m.kind)
         {
-            let cc = [rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, c[5], tokens as u32, xs as u32, ys as u32];
+            let cc = [rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, c[5], tokens as u32, xs as u32, ys as u32, 0, 0];
             self.push(k, vec![&m.buffer, x, y, &self.o.q.tables], cc.to_vec(), [rows.div_ceil(128) as u32, tokens.div_ceil(64) as u32, 1]);
             return;
         }
@@ -404,7 +436,7 @@ impl<'a> Pass<'a> {
             && padded as u64 <= y.bytes()
             && let Some(k) = self.o.qmmc_kind(m.kind)
         {
-            let c = [m.rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, 0, tokens as u32, xs as u32, ys as u32];
+            let c = [m.rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, 0, tokens as u32, xs as u32, ys as u32, 0, 0];
             self.push(k, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), [m.rows.div_ceil(128) as u32, tokens.div_ceil(64) as u32, 1]);
             return;
         }

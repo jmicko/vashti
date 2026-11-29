@@ -27,6 +27,9 @@ layout(set = 0, binding = 3) readonly buffer Tables { uint tgrid2[2048]; uint tg
 layout(push_constant) uniform Constants {
     uint rows; uint cols; uint kind; uint x_off; uint y_off; uint w_word0; uint tokens;
     uint x_st; uint y_st;
+    // Grouped rows (group > 0, a multiple of 128): rows [g*group, +group) read the input at
+    // x_off + g*gstride (per-head products).
+    uint group; uint gstride;
 } p;
 shared uint grid2[KIND == 22u ? 2048 : 1];
 shared uint grid3s[KIND == 21u ? 512 : 1];
@@ -61,7 +64,8 @@ void main() {
     uint abase[2];
     for (uint i = 0u; i < 2u; i++) {
         uint t = t0 + lr + 32u * i;
-        abase[i] = t < p.tokens ? (t * p.x_st + p.x_off) / 4u : 0xffffffffu;
+        uint xo = p.x_off + (p.group > 0u ? (r0 / p.group) * p.gstride : 0u);
+        abase[i] = t < p.tokens ? (t * p.x_st + xo) / 4u : 0xffffffffu;
     }
     uint tg = sg / 8u, rg = sg % 8u;
     C c0 = C(0.0), c1 = C(0.0), c2 = C(0.0), c3 = C(0.0);

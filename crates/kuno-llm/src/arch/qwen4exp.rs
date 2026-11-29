@@ -820,91 +820,13 @@ impl<'g> Qwen4Exp<'g> {
     fn plan_trades(&mut self) -> Result<()> {
         // Plan up to `trades` (the copies, from the arenas, run at the start of the next
         // forward).
-        let blocks = self.banks.len();
-        let n = self.trades.min(MAX_TRADES);
-        for i in 0..blocks {
-            if self.pending.len() >= n {
-                break;
-            }
-            let l = (self.turn + i) % blocks;
-            if let Some((slot, e, out, hs)) = self.banks[l].plan_trade() {
-                self.pending.push((l, slot, e, out, hs));
-            }
-        }
-        self.turn = (self.turn + 1) % blocks;
+        crate::experts::plan_trades(&mut self.banks, &mut self.pending, &mut self.turn, self.trades.min(MAX_TRADES));
         Ok(())
     }
 
     /// The staged trades' device copies and slot-table updates (recorded first in a forward).
-    /// Swaps (host_only banks, into a device slot) take three phases, a barrier after each:
-    /// the device's records aside, every incoming record onto the device, the outgoing ones
-    /// into the host slots the incoming left.
     fn record_trades<'a>(&'a self, p: &mut Pass<'a>) {
-        p.label("trades");
-        let swaps: Vec<usize> = (0..self.pending.len()).filter(|&i| self.banks[self.pending[i].0].swaps(self.pending[i].1)).collect();
-        let tmp = self.trade_tmp.as_ref().filter(|_| !swaps.is_empty());
-        let phase = |p: &mut Pass<'a>, ops: Vec<(usize, &'a Buffer, usize, &'a Buffer, usize)>| {
-            let n = ops.len();
-            for (i, (words, src, so, dst, d)) in ops.into_iter().enumerate() {
-                p.copyw(words, src, so, dst, d);
-                if i + 1 < n {
-                    p.indep();
-                }
-            }
-        };
-        if let Some(tmp) = tmp {
-            let aside = swaps
-                .iter()
-                .enumerate()
-                .filter_map(|(k, &i)| {
-                    let (l, slot, ..) = self.pending[i];
-                    let b = &self.banks[l];
-                    Some((b.record_bytes() / 4, b.w.as_ref()?, slot * b.rec_words, tmp, k * self.trade_rec_words))
-                })
-                .collect();
-            phase(p, aside);
-        }
-        let incoming = self
-            .pending
-            .iter()
-            .filter_map(|&(l, slot, _, _, hs)| {
-                let b = &self.banks[l];
-                let w = b.w.as_ref()?;
-                let (chunk, at) = b.host_slot_at(hs);
-                let (in_x, word) = b.slot_word(slot);
-                let dst = if in_x { b.xbuf.as_deref().unwrap_or(w) } else { w };
-                Some((b.record_bytes() / 4, b.arena[chunk].buffer(), at, dst, word))
-            })
-            .collect();
-        phase(p, incoming);
-        if let Some(tmp) = tmp {
-            let back = swaps
-                .iter()
-                .enumerate()
-                .map(|(k, &i)| {
-                    let (l, _, _, _, hs) = self.pending[i];
-                    let b = &self.banks[l];
-                    let (chunk, at) = b.host_slot_at(hs);
-                    (b.record_bytes() / 4, tmp as &Buffer, k * self.trade_rec_words, b.arena[chunk].buffer(), at)
-                })
-                .collect::<Vec<_>>();
-            for (words, src, so, dst, d) in back {
-                p.copyw(words, src, so, dst, d);
-                p.indep();
-            }
-        }
-        for &(l, slot, e, out, _) in &self.pending {
-            let bank = &self.banks[l];
-            if bank.w.is_none() {
-                continue;
-            }
-            p.word(&bank.slots, e, slot as u32);
-            p.indep();
-            p.word(&bank.slots, out, u32::MAX);
-            p.indep();
-            p.word(&bank.resident_buf, slot, e as u32);
-            p.indep();
-        }
+        crate::experts::record_trades(p, &self.banks, &self.pending, self.trade_tmp.as_ref(), self.trade_rec_words);
     }
 
     /// Records hyper-connection `hc`'s read of `t` tokens' streams into `s.x`; its

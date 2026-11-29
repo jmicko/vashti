@@ -17,8 +17,15 @@ use crate::{Gguf, Result};
 
 /// Candidates read back after a forward (the most probable tokens, largest first).
 pub const TOP_CANDIDATES: usize = 64;
-/// Tokens a forward takes at most (for now: one at a time through the host's experts).
-pub const MAX_BATCH: usize = 4;
+/// Tokens a forward takes at most.
+pub const MAX_BATCH: usize = 512;
+/// Tokens a verification takes at most (its device experts read the router's choice).
+pub const MAX_VERIFY: usize = 4;
+/// Groups of the batch expert lists (`moe_batch`): ent = [count, 3 words a group], the
+/// entries, their weights.
+const GROUPS: usize = MAX_BATCH * 8;
+const ENT_OFF: usize = 1 + 3 * GROUPS;
+const WEIGHT_OFF: usize = ENT_OFF + GROUPS;
 /// Device memory kept free besides the experts.
 const RESERVE: u64 = 1536 << 20;
 
@@ -139,6 +146,14 @@ struct Kernels {
     idxscore: Kernel,
     idxselect: Kernel,
     fin: Kernel,
+    /// Batches.
+    kdab: Kernel,
+    dsanorm_b: Kernel,
+    idxstore_b: Kernel,
+    idxscore_b: Kernel,
+    idxselect_b: Kernel,
+    mlab: Kernel,
+    mlac: Kernel,
 }
 
 impl Kernels {
@@ -155,6 +170,13 @@ impl Kernels {
             idxscore: k(include_bytes!("../../shaders/glm/idxscore.spv"), 4, 3)?,
             idxselect: gpu.kernel(include_bytes!("../../shaders/glm/idxselect.spv"), 2, 4, None)?,
             fin: k(include_bytes!("../../shaders/glm/final.spv"), 3, 2)?,
+            kdab: k(include_bytes!("../../shaders/glm/kdab.spv"), 9, 10)?,
+            dsanorm_b: k(include_bytes!("../../shaders/glm/dsanorm_b.spv"), 4, 6)?,
+            idxstore_b: k(include_bytes!("../../shaders/glm/idxstore_b.spv"), 4, 4)?,
+            idxscore_b: k(include_bytes!("../../shaders/glm/idxscore_b.spv"), 4, 8)?,
+            idxselect_b: gpu.kernel(include_bytes!("../../shaders/glm/idxselect_b.spv"), 2, 5, None)?,
+            mlab: k(include_bytes!("../../shaders/glm/mlab.spv"), 5, 8)?,
+            mlac: k(include_bytes!("../../shaders/glm/mlac.spv"), 2, 4)?,
         })
     }
 }
@@ -240,6 +262,8 @@ struct Scratch {
     ib: Buffer,
     iscore: Buffer,
     iidx: Buffer,
+    /// mlab's partial results (small batches).
+    mpart: Buffer,
     logits: Buffer,
     top_a: Buffer,
     top_b: Buffer,
@@ -254,6 +278,8 @@ struct Host {
     route: Mapped,
     eh: Mapped,
     logits: Mapped,
+    /// A batch's device experts: groups, entries, weights (`moe_batch`).
+    ent: Mapped,
 }
 
 pub struct Glm<'g> {
@@ -276,6 +302,13 @@ pub struct Glm<'g> {
     seq: u32,
     /// Experts the host computed per token (statistics).
     pub host_runs: usize,
+    /// Trades planned after a forward (their copies open the next one), per forward at most
+    /// `trades` (a trade moves ~9 MB each way); room for the records swaps move aside.
+    pending: Vec<crate::experts::Trade>,
+    turn: usize,
+    pub trades: usize,
+    trade_tmp: Option<Buffer>,
+    trade_words: usize,
 }
 
 impl<'g> Glm<'g> {
@@ -366,6 +399,7 @@ impl<'g> Glm<'g> {
             a: zeros(&gpu, t * (3 * d).max(heads * qk))?,
             b: zeros(&gpu, t * (2 * d).max(heads * lora))?,
             c: zeros(&gpu, t * (dm.q_lora + lora).max(heads * lora).max(2 * 128 + heads))?,
+
             out: zeros(&gpu, t * d.max(heads * dm.v_head).max(dm.q_lora))?,
             blk: zeros(&gpu, t * n)?,
             shared: zeros(&gpu, t * n)?,
@@ -377,8 +411,9 @@ impl<'g> Glm<'g> {
             rl: zeros(&gpu, t * dm.experts)?,
             ia: zeros(&gpu, t * (256 + 32))?,
             ib: zeros(&gpu, t * 4096)?,
-            iscore: zeros(&gpu, max_positions / 4 + 4)?,
-            iidx: zeros(&gpu, dm.top_k + 2 * dm.kpool)?,
+            iscore: zeros(&gpu, t * (max_positions / 4).max(4))?,
+            iidx: zeros(&gpu, t * (dm.top_k + dm.kpool))?,
+            mpart: zeros(&gpu, MAX_VERIFY * heads * 16 * 514)?,
             logits: zeros(&gpu, dm.vocab)?,
             top_a: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
             top_b: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
@@ -389,6 +424,7 @@ impl<'g> Glm<'g> {
             route: gpu.mapped(((t * 2 * used + 4) * 4) as u64)?,
             eh: gpu.mapped((t * n * 4) as u64)?,
             logits: gpu.mapped((2 * TOP_CANDIDATES * 4) as u64)?,
+            ent: gpu.mapped(((WEIGHT_OFF + GROUPS) * 4) as u64)?,
         };
         // The experts: the device's memory left (less a reserve) split evenly between the MoE
         // blocks, the first experts of each placed there (trades follow their use); host
@@ -417,6 +453,8 @@ impl<'g> Glm<'g> {
             })?
         };
         let timeline = gpu.timeline()?;
+        let trades = std::env::var("KUNO_LLM_TRADES").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
+        let trade_tmp = if trades > 0 { Some(gpu.buffer((trades * rec) as u64)?) } else { None };
         Ok(Self {
             g,
             dims: dm,
@@ -436,6 +474,11 @@ impl<'g> Glm<'g> {
             released: 0,
             seq: 0,
             host_runs: 0,
+            pending: Vec::new(),
+            turn: 0,
+            trades,
+            trade_tmp,
+            trade_words: rec / 4,
         })
     }
 
@@ -463,8 +506,10 @@ impl<'g> Glm<'g> {
         p.op(&self.k.post, vec![&s.x, &s.coef, o1, o2, o3], vec![n as u32, n as u32, n as u32], [(n as u32).div_ceil(256), t as u32, 1]);
     }
 
-    /// Block `l`'s pass (or the output, l == layers), starting with the previous block's FFN
-    /// sum. `seq`: the word published after the router (the host waits for it).
+    /// Block `l`'s head pass (or the output, l == layers), starting with the previous block's
+    /// FFN sum and ending with the router's choice (`seq` published after it) and the shared
+    /// expert; with at most MAX_VERIFY tokens the device's experts follow (reading the route
+    /// themselves), else they are `record_experts`' pass (after the host's lists).
     fn record(&self, l: usize, pos: usize, t: usize, seq: u32) -> Result<Pass<'_>> {
         let (s, dm) = (&self.s, &self.dims);
         let n = dm.n;
@@ -487,7 +532,7 @@ impl<'g> Glm<'g> {
         }
         let b = &self.blocks[l];
         self.mix(&mut p, &b.attn_mix, t);
-        self.attention(&mut p, &b.attention, pos, t)?;
+        self.attention(&mut p, &b.attention, pos, t);
         self.post(&mut p, &s.blk, &s.zero, &s.zero, t);
         self.mix(&mut p, &b.ffn_mix, t);
         match &b.ffn {
@@ -513,88 +558,144 @@ impl<'g> Glm<'g> {
                 p.mvt(gu, &s.normed, 0, n, &s.gu, 0, 2 * fs, t);
                 p.glu(&s.gu, &s.act, fs, t, dm.clamp_shared[l]);
                 p.mvt(down, &s.act, 0, fs, &s.shared, 0, n, t);
-                // The device's experts read the router's choice themselves.
-                p.label("experts");
-                let bank = &self.banks[*bank];
-                p.moe_tokens(bank, &s.normed, 0, n, self.h.route.buffer(), 0, rs, &s.gu, &s.act, &s.eg, 0, n, dm.used, t, Some(&s.part));
+                if t <= MAX_VERIFY {
+                    // The device's experts read the router's choice themselves.
+                    p.label("experts");
+                    let bank = &self.banks[*bank];
+                    p.moe_tokens(bank, &s.normed, 0, n, self.h.route.buffer(), 0, rs, &s.gu, &s.act, &s.eg, 0, n, dm.used, t, Some(&s.part));
+                }
             }
         }
         Ok(p)
     }
 
-    fn attention<'a>(&'a self, p: &mut Pass<'a>, a: &'a Attention, pos: usize, t: usize) -> Result<()> {
+    /// A batch's device experts of bank `bi` (after the host's lists in `ent`).
+    fn record_experts(&self, bi: usize, t: usize) -> Pass<'_> {
         let (s, dm) = (&self.s, &self.dims);
-        let n = dm.n;
-        match a {
-            Attention::Kda { qkv, small, fg_b, conv, params, out, hist, state } => {
-                if t != 1 {
-                    return Err("native_batch_too_large");
-                }
-                let d = dm.d();
-                p.label("kda mv");
-                p.mv(qkv, 0, &s.normed, 0, &s.a, 0, false);
-                p.indep();
-                p.mv(small, 0, &s.normed, 0, &s.c, 0, false);
-                // f_b on f_a's 128, g_b on g_a's 128: [f | gate] in b.
-                p.mv_grouped(fg_b, &s.c, 0, &s.b, 0, d, 128);
-                p.label("kda");
-                p.op(&self.k.kda, vec![&s.a, conv, hist, &s.b, &s.c, params, state, &s.out], vec![d as u32, f(dm.lower), f(dm.eps), 256], [dm.heads as u32, 1, 1]);
-                p.label("kda mv");
-                p.mv(out, 0, &s.out, 0, &s.blk, 0, false);
-                let _ = n;
-            }
-            Attention::Dsa { q_a, kv_a, norms, q_b, k_b, v_b, out, latents, idx_kg, idx_proj, idx_qb, idx_params, idx_keys, idx_pooled } => {
-                if t != 1 {
-                    return Err("native_batch_too_large");
-                }
-                let (ql, lora) = (dm.q_lora, dm.kv_lora);
-                p.label("dsa mv");
-                // The indexer's key|gate and head weights, from the block's input.
-                p.mv(idx_kg, 0, &s.normed, 0, &s.ia, 0, false);
-                p.indep();
-                p.mv(idx_proj, 0, &s.normed, 0, &s.ia, 256, false);
-                p.indep();
-                p.mv(q_a, 0, &s.normed, 0, &s.c, 0, false);
-                p.indep();
-                p.mv(kv_a, 0, &s.normed, 0, &s.c, ql, false);
-                p.label("dsa");
-                p.op(&self.k.dsanorm, vec![&s.c, norms, &s.out, latents], vec![ql as u32, lora as u32, pos as u32, f(dm.eps)], [1, 1, 1]);
-                p.op(&self.k.idxstore, vec![&s.ia, idx_params, idx_keys, idx_pooled], vec![pos as u32, f(1e-6)], [1, 1, 1]);
-                // Past top_k + kpool - 1 positions the indexer chooses the pools attended.
-                let kpool = dm.kpool;
-                let pools = (pos + 1) / kpool;
-                let keep = dm.top_k / kpool;
-                let indexed = pools > keep;
-                let ntail = pos + 1 - pools * kpool;
-                if indexed {
-                    p.label("dsa mv");
-                    p.mv(idx_qb, 0, &s.out, 0, &s.ib, 0, false);
-                    p.label("dsa");
-                    p.op(&self.k.idxscore, vec![&s.ib, &s.ia, idx_pooled, &s.iscore], vec![pools as u32, f(1.0 / ((128 * 32) as f32).sqrt()), 256], [(pools as u32).div_ceil(128), 1, 1]);
-                    p.op(&self.k.idxselect, vec![&s.iscore, &s.iidx], vec![pools as u32, keep as u32, (pools * kpool) as u32, ntail as u32], [1, 1, 1]);
-                }
-                let count = if indexed { keep * kpool + ntail } else { pos + 1 };
-                // q [heads][qk] in a; absorbed [heads][lora] in b; mixed in c; values in out.
-                p.label("dsa mv");
-                p.mv(q_b, 0, &s.out, 0, &s.a, 0, false);
-                p.mv_grouped(k_b, &s.a, 0, &s.b, 0, lora, dm.qk_head);
-                p.label("dsa");
-                p.op(&self.k.mla, vec![&s.b, latents, &s.c, &s.iidx], vec![lora as u32, count as u32, f(1.0 / (dm.qk_head as f32).sqrt()), indexed as u32], [dm.heads as u32, 1, 1]);
-                p.label("dsa mv");
-                p.mv_grouped(v_b, &s.c, 0, &s.out, 0, dm.v_head, lora);
-                p.mv(out, 0, &s.out, 0, &s.blk, 0, false);
-            }
-        }
-        Ok(())
+        let mut p = Pass::new(&self.o);
+        p.label("experts");
+        p.moe_batch(&self.banks[bi], &s.normed, dm.n, self.h.ent.buffer(), t * dm.used, [ENT_OFF, WEIGHT_OFF], &s.gu, &s.act, &s.part, self.h.route.buffer(), 2 * dm.used, &s.eg, dm.used, t);
+        p
     }
 
-    /// Runs `tokens` (one, for now) at the next positions; then `candidates()` holds the last
-    /// token's most probable next tokens.
+    fn attention<'a>(&'a self, p: &mut Pass<'a>, a: &'a Attention, pos: usize, t: usize) {
+        let (s, dm) = (&self.s, &self.dims);
+        let n = dm.n;
+        let tu = t as u32;
+        match a {
+            Attention::Kda { qkv, small, fg_b, conv, params, out, hist, state } => {
+                let (d, sr) = (dm.d(), small.rows);
+                p.label("kda mv");
+                p.mvt(qkv, &s.normed, 0, n, &s.a, 0, 3 * d, t);
+                p.indep();
+                p.mvt(small, &s.normed, 0, n, &s.c, 0, sr, t);
+                // f_b on f_a's 128, g_b on g_a's 128: [f | gate] in b.
+                p.mvt_grouped(fg_b, &s.c, 0, sr, &s.b, 0, 2 * d, t, d, 128);
+                p.label("kda");
+                if t == 1 {
+                    p.op(&self.k.kda, vec![&s.a, conv, hist, &s.b, &s.c, params, state, &s.out], vec![d as u32, f(dm.lower), f(dm.eps), 256], [dm.heads as u32, 1, 1]);
+                } else {
+                    p.op(
+                        &self.k.kdab,
+                        vec![&s.a, conv, hist, &s.b, &s.c, params, state, &s.out, &s.zero],
+                        vec![d as u32, f(dm.lower), f(dm.eps), 256, tu, (3 * d) as u32, (2 * d) as u32, sr as u32, d as u32, 0],
+                        [dm.heads as u32, 1, 1],
+                    );
+                }
+                p.label("kda mv");
+                p.mvt(out, &s.out, 0, d, &s.blk, 0, n, t);
+            }
+            Attention::Dsa { q_a, kv_a, norms, q_b, k_b, v_b, out, latents, idx_kg, idx_proj, idx_qb, idx_params, idx_keys, idx_pooled } => {
+                let (ql, lora) = (dm.q_lora, dm.kv_lora);
+                let qa = ql + lora;
+                let (hq, hl, hv) = (dm.heads * dm.qk_head, dm.heads * lora, dm.heads * dm.v_head);
+                let kpool = dm.kpool;
+                let keep = dm.top_k / kpool;
+                let score_st = (self.max_positions / 4).max(4);
+                let idx_st = dm.top_k + kpool;
+                // The indexer's key|gate and head weights, from the block's input.
+                p.label("dsa mv");
+                p.mvt(idx_kg, &s.normed, 0, n, &s.ia, 0, 288, t);
+                p.indep();
+                p.mvt(idx_proj, &s.normed, 0, n, &s.ia, 256, 288, t);
+                p.indep();
+                p.mvt(q_a, &s.normed, 0, n, &s.c, 0, qa, t);
+                p.indep();
+                p.mvt(kv_a, &s.normed, 0, n, &s.c, ql, qa, t);
+                p.label("dsa");
+                if t == 1 {
+                    p.op(&self.k.dsanorm, vec![&s.c, norms, &s.out, latents], vec![ql as u32, lora as u32, pos as u32, f(dm.eps)], [1, 1, 1]);
+                    p.op(&self.k.idxstore, vec![&s.ia, idx_params, idx_keys, idx_pooled], vec![pos as u32, f(1e-6)], [1, 1, 1]);
+                    // Past top_k + kpool - 1 positions the indexer chooses the pools attended.
+                    let pools = (pos + 1) / kpool;
+                    let indexed = pools > keep;
+                    let ntail = pos + 1 - pools * kpool;
+                    if indexed {
+                        p.label("dsa mv");
+                        p.mv(idx_qb, 0, &s.out, 0, &s.ib, 0, false);
+                        p.label("dsa");
+                        p.op(&self.k.idxscore, vec![&s.ib, &s.ia, idx_pooled, &s.iscore], vec![pools as u32, f(1.0 / ((128 * 32) as f32).sqrt()), 256], [(pools as u32).div_ceil(128), 1, 1]);
+                        p.op(&self.k.idxselect, vec![&s.iscore, &s.iidx], vec![pools as u32, keep as u32, (pools * kpool) as u32, ntail as u32], [1, 1, 1]);
+                    }
+                    let count = if indexed { keep * kpool + ntail } else { pos + 1 };
+                    // q [heads][qk] in a; absorbed [heads][lora] in b; mixed in c; values in out.
+                    p.label("dsa mv");
+                    p.mv(q_b, 0, &s.out, 0, &s.a, 0, false);
+                    p.mv_grouped(k_b, &s.a, 0, &s.b, 0, lora, dm.qk_head);
+                    p.label("dsa");
+                    p.op(&self.k.mla, vec![&s.b, latents, &s.c, &s.iidx], vec![lora as u32, count as u32, f(1.0 / (dm.qk_head as f32).sqrt()), indexed as u32], [dm.heads as u32, 1, 1]);
+                    p.label("dsa mv");
+                    p.mv_grouped(v_b, &s.c, 0, &s.out, 0, dm.v_head, lora);
+                    p.mv(out, 0, &s.out, 0, &s.blk, 0, false);
+                    return;
+                }
+                p.op(&self.k.dsanorm_b, vec![&s.c, norms, &s.out, latents], vec![ql as u32, lora as u32, pos as u32, f(dm.eps), qa as u32, ql as u32], [1, 1, tu]);
+                for phase in [1u32, 2] {
+                    p.op(&self.k.idxstore_b, vec![&s.ia, idx_params, idx_keys, idx_pooled], vec![pos as u32, f(1e-6), 288, phase], [1, 1, tu]);
+                }
+                let last_pools = (pos + t) / kpool;
+                if last_pools > keep {
+                    p.label("dsa mv");
+                    p.mvt(idx_qb, &s.out, 0, ql, &s.ib, 0, 4096, t);
+                    p.label("dsa");
+                    p.op(
+                        &self.k.idxscore_b,
+                        vec![&s.ib, &s.ia, idx_pooled, &s.iscore],
+                        vec![0, f(1.0 / ((128 * 32) as f32).sqrt()), 256, pos as u32, keep as u32, kpool as u32, 288, score_st as u32],
+                        [(last_pools as u32).div_ceil(128), 1, tu],
+                    );
+                    p.op(&self.k.idxselect_b, vec![&s.iscore, &s.iidx], vec![pos as u32, keep as u32, kpool as u32, score_st as u32, idx_st as u32], [1, 1, tu]);
+                }
+                p.label("dsa mv");
+                p.mvt(q_b, &s.out, 0, ql, &s.a, 0, hq, t);
+                p.mvt_grouped(k_b, &s.a, 0, hq, &s.b, 0, hl, t, lora, dm.qk_head);
+                // Small batches: each token's positions in runs over several workgroups
+                // (merged by mlac), so the device has work for all its cores.
+                let splits = if t < 16 { (64 / (4 * t)).clamp(1, 16) as u32 } else { 1 };
+                p.label("dsa");
+                p.op(
+                    &self.k.mlab,
+                    vec![&s.b, latents, &s.c, &s.iidx, &s.mpart],
+                    vec![lora as u32, f(1.0 / (dm.qk_head as f32).sqrt()), pos as u32, dm.top_k as u32, kpool as u32, hl as u32, hl as u32, idx_st as u32],
+                    [(dm.heads / 16) as u32, tu, splits],
+                );
+                if splits > 1 {
+                    p.op(&self.k.mlac, vec![&s.mpart, &s.c], vec![lora as u32, splits, hl as u32, dm.heads as u32], [dm.heads as u32, tu, 1]);
+                }
+                p.label("dsa mv");
+                p.mvt_grouped(v_b, &s.c, 0, hl, &s.out, 0, hv, t, dm.v_head, lora);
+                p.mvt(out, &s.out, 0, hv, &s.blk, 0, n, t);
+            }
+        }
+    }
+
+    /// Runs `tokens` (at most MAX_BATCH) at the next positions; then `candidates()` holds the
+    /// last token's most probable next tokens.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<()> {
         let t = tokens.len();
         let dm = self.dims.clone();
         let n = dm.n;
-        if t == 0 || t > 1 || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= dm.vocab) {
+        if t == 0 || t > MAX_BATCH || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= dm.vocab) {
             return Err("native_context_exceeded");
         }
         let mut emb = Vec::with_capacity(t * 4 * n);
@@ -609,19 +710,84 @@ impl<'g> Glm<'g> {
         let pos = self.pos;
         let blocks = dm.layers;
         let seqs: Vec<u32> = (0..blocks).map(|_| self.next_seq()).collect();
+        // Passes: per block its head (and with a batch its device experts); per block two
+        // releases: the host's lists (the experts pass waits for them) and the host's experts
+        // (the next block's head waits). Block l's head waits for 2l, its experts for 2l + 1.
+        let single = t <= MAX_VERIFY;
         let base = self.released;
-        let mut passes = Vec::with_capacity(blocks + 1);
-        for l in 0..=blocks {
-            passes.push(self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0))?);
+        let mut passes: Vec<(Pass, u64)> = Vec::with_capacity(2 * blocks + 2);
+        if !self.pending.is_empty() {
+            // The trades' copies first (the host computes no expert of this forward before
+            // they ran: it waits for routes published after them).
+            let mut p = Pass::new(&self.o);
+            crate::experts::record_trades(&mut p, &self.banks, &self.pending, self.trade_tmp.as_ref(), self.trade_words);
+            passes.push((p, base));
         }
-        // Pass l + 1 waits for release base + l + 1 (the host's experts of block l).
+        for l in 0..=blocks {
+            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0))?, base + 2 * l as u64));
+            if !single && l < blocks {
+                if let Ffn::Moe { bank, .. } = &self.blocks[l].ffn {
+                    passes.push((self.record_experts(*bank, t), base + 2 * l as u64 + 1));
+                }
+            }
+        }
+        if Pass::profiling() {
+            // One pass at a time, the host's work timed apart ("host lists", "host experts").
+            let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); self.banks.len()];
+            let mut i = 0;
+            if !self.pending.is_empty() {
+                passes[0].0.run(&self.gpu)?;
+                i = 1;
+            }
+            for l in 0..=blocks {
+                passes[i].0.run(&self.gpu)?;
+                i += 1;
+                if l == blocks {
+                    break;
+                }
+                if let Ffn::Moe { bank, .. } = &self.blocks[l].ffn {
+                    let c = std::time::Instant::now();
+                    let routes = self.routes(t)?;
+                    let b = &self.banks[*bank];
+                    let (mut host, mut device) = (Vec::new(), Vec::new());
+                    for (j, r) in routes.iter().enumerate() {
+                        for (k, &(e, w)) in r.iter().enumerate() {
+                            chosen[*bank].push(e);
+                            if b.slot[e] == u32::MAX { host.push((j, e, w)) } else { device.push((b.slot[e], j * dm.used + k, w)) }
+                        }
+                    }
+                    if !single {
+                        self.write_lists(&mut device)?;
+                        passes[i].0.run(&self.gpu)?;
+                        i += 1;
+                    }
+                    let h = std::time::Instant::now();
+                    self.host_batch(*bank, &host, t)?;
+                    if let Ok(mut pr) = crate::ops::PROFILE.lock()
+                        && let Some(map) = pr.as_mut()
+                    {
+                        let e = map.entry("host experts").or_insert((0.0, 0));
+                        e.0 += h.elapsed().as_secs_f64() * 1e9;
+                        e.1 += 1;
+                        let e = map.entry("host lists").or_insert((0.0, 0));
+                        e.0 += (h - c).as_secs_f64() * 1e9;
+                        e.1 += 1;
+                    }
+                }
+            }
+            drop(passes);
+            self.pos += t;
+            self.history.extend_from_slice(tokens);
+            self.adapt(&chosen);
+            return Ok(());
+        }
         let mut pending = Vec::with_capacity(passes.len());
         let mut result = Ok(());
-        for (l, p) in passes.iter().enumerate() {
-            let waits = [(&self.timeline, base + l as u64)];
+        for (p, at) in &passes {
+            let waits = [(&self.timeline, *at)];
             // SAFETY: the buffers are the engine's; every pass is waited for below, after the
             // timeline is released to its end (also on failure).
-            match unsafe { p.submit(&self.gpu, if l == 0 { &[] } else { &waits }) } {
+            match unsafe { p.submit(&self.gpu, if *at == base { &[] } else { &waits }) } {
                 Ok(x) => pending.push(x),
                 Err(e) => {
                     result = Err(e);
@@ -632,17 +798,40 @@ impl<'g> Glm<'g> {
         let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); self.banks.len()];
         if result.is_ok() {
             for l in 0..blocks {
-                let r = match &self.blocks[l].ffn {
-                    Ffn::Dense { .. } => Ok(()),
-                    Ffn::Moe { bank, .. } => self.wait_route(t, seqs[l]).and_then(|_| self.host_experts(*bank)).map(|c| chosen[*bank] = c),
-                };
-                if let Err(e) = r.and_then(|_| self.timeline.signal(base + l as u64 + 1)) {
+                let r = (|| -> Result<()> {
+                    let Ffn::Moe { bank, .. } = &self.blocks[l].ffn else {
+                        self.timeline.signal(base + 2 * l as u64 + 1)?;
+                        return self.timeline.signal(base + 2 * l as u64 + 2);
+                    };
+                    self.wait_route(t, seqs[l])?;
+                    let routes = self.routes(t)?;
+                    let b = &self.banks[*bank];
+                    let mut host = Vec::new();
+                    let mut device: Vec<(u32, usize, f32)> = Vec::new();
+                    for (i, r) in routes.iter().enumerate() {
+                        for (k, &(e, w)) in r.iter().enumerate() {
+                            chosen[*bank].push(e);
+                            if b.slot[e] == u32::MAX {
+                                host.push((i, e, w));
+                            } else {
+                                device.push((b.slot[e], i * dm.used + k, w));
+                            }
+                        }
+                    }
+                    if !single {
+                        self.write_lists(&mut device)?;
+                    }
+                    self.timeline.signal(base + 2 * l as u64 + 1)?;
+                    self.host_batch(*bank, &host, t)?;
+                    self.timeline.signal(base + 2 * l as u64 + 2)
+                })();
+                if let Err(e) = r {
                     result = Err(e);
                     break;
                 }
             }
         }
-        let end = base + blocks as u64;
+        let end = base + 2 * blocks as u64;
         let release = self.timeline.signal(end);
         let mut waited = Ok(());
         for x in pending {
@@ -657,10 +846,86 @@ impl<'g> Glm<'g> {
         result?;
         self.pos += t;
         self.history.extend_from_slice(tokens);
-        for (bank, c) in self.banks.iter_mut().zip(&chosen) {
+        self.adapt(&chosen);
+        Ok(())
+    }
+
+    /// The banks learn the forward's choices; the next trades are planned.
+    fn adapt(&mut self, chosen: &[Vec<usize>]) {
+        self.pending.clear();
+        for (bank, c) in self.banks.iter_mut().zip(chosen) {
             bank.note(c);
         }
-        Ok(())
+        if self.trade_tmp.is_some() {
+            crate::experts::plan_trades(&mut self.banks, &mut self.pending, &mut self.turn, self.trades);
+        }
+    }
+
+    /// The router's choices for `t` tokens: (expert, weight) per token.
+    fn routes(&self, t: usize) -> Result<Vec<Vec<(usize, f32)>>> {
+        let used = self.dims.used;
+        let mut raw = vec![0f32; t * 2 * used];
+        self.gpu.read_mapped(&self.h.route, 0, &mut raw)?;
+        raw.chunks_exact(2 * used)
+            .map(|r| {
+                (0..used)
+                    .map(|k| {
+                        let e = r[k].to_bits() as usize;
+                        if e >= self.dims.experts { Err("router_failed") } else { Ok((e, r[used + k])) }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A batch's device choices (slot, assignment, weight), grouped by slot (at most 8 a
+    /// group), into `ent` for `moe_batch`.
+    fn write_lists(&self, device: &mut [(u32, usize, f32)]) -> Result<()> {
+        device.sort_by_key(|d| (d.0, d.1));
+        let mut groups = vec![0u32; ENT_OFF];
+        let mut entries = vec![0u32; GROUPS];
+        let mut weights = vec![0f32; GROUPS];
+        let (mut g, mut i) = (0, 0);
+        while i < device.len() {
+            let slot = device[i].0;
+            let mut c = 0;
+            while i + c < device.len() && device[i + c].0 == slot && c < 8 {
+                c += 1;
+            }
+            groups[1 + 3 * g] = slot;
+            groups[2 + 3 * g] = c as u32;
+            groups[3 + 3 * g] = i as u32;
+            for j in 0..c {
+                entries[i + j] = device[i + j].1 as u32;
+                weights[i + j] = device[i + j].2;
+            }
+            g += 1;
+            i += c;
+        }
+        groups[0] = g as u32;
+        let as_f = |v: &[u32]| v.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>();
+        self.gpu.write_mapped(&self.h.ent, 0, &as_f(&groups))?;
+        self.gpu.write_mapped(&self.h.ent, (ENT_OFF * 4) as u64, &as_f(&entries))?;
+        self.gpu.write_mapped(&self.h.ent, (WEIGHT_OFF * 4) as u64, &weights)
+    }
+
+    /// The host's experts of bank `bi` for a batch's picks (token, expert, weight) into `eh`.
+    fn host_batch(&self, bi: usize, picks: &[(usize, usize, f32)], t: usize) -> Result<()> {
+        let n = self.dims.n;
+        let bank = &self.banks[bi];
+        let out = if picks.is_empty() {
+            vec![0f32; t * n]
+        } else {
+            let mut xs = vec![0f32; t * n];
+            self.gpu.read_mapped(&self.h.xh, 0, &mut xs)?;
+            if t == 1 {
+                let c: Vec<(usize, f32)> = picks.iter().map(|p| (p.1, p.2)).collect();
+                bank.host_sum(&c, &xs)
+            } else {
+                bank.host_batch(picks, &xs, t)
+            }
+        };
+        self.gpu.write_mapped(&self.h.eh, 0, &out)
     }
 
     /// Spins until the router's word `seq` is published.
@@ -677,24 +942,6 @@ impl<'g> Glm<'g> {
             }
             std::hint::spin_loop();
         }
-    }
-
-    /// One token's host experts of bank `bi` into `eh`; returns every expert chosen.
-    fn host_experts(&self, bi: usize) -> Result<Vec<usize>> {
-        let used = self.dims.used;
-        let mut raw = vec![0f32; 2 * used];
-        self.gpu.read_mapped(&self.h.route, 0, &mut raw)?;
-        let route: Vec<(usize, f32)> = (0..used).map(|k| (raw[k].to_bits() as usize, raw[used + k])).collect();
-        let bank = &self.banks[bi];
-        let chosen: Vec<(usize, f32)> = route.iter().copied().filter(|(e, _)| bank.slot[*e] == u32::MAX).collect();
-        let n = self.dims.n;
-        if chosen.is_empty() {
-            return self.gpu.write_mapped(&self.h.eh, 0, &vec![0f32; n]).map(|_| route.iter().map(|c| c.0).collect());
-        }
-        let mut x = vec![0f32; n];
-        self.gpu.read_mapped(&self.h.xh, 0, &mut x)?;
-        self.gpu.write_mapped(&self.h.eh, 0, &bank.host_sum(&chosen, &x))?;
-        Ok(route.iter().map(|c| c.0).collect())
     }
 
     /// The last forward's most probable next tokens and their logits, largest first.
