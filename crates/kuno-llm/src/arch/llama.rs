@@ -296,6 +296,10 @@ impl<'g> Llama<'g> {
         // Batches' products from q8_1 rows on llama.cpp's mul_mmq (opt-in KUNO_LLM_MMQ: slower
         // than qmmc on the B70, 1.43 vs 0.88 s at 1.6K tokens).
         let mmq = t >= 16 && self.o.quantize.is_some() && std::env::var_os("KUNO_LLM_MMQ").is_some();
+        // Else from 128 tokens on llama.cpp's cooperative-matrix mul_mm (KUNO_LLM_NO_MMC: qmmc;
+        // B70, Llama 3.1 8B: 446 tokens 0.22 -> 0.15 s, 1.6K 0.89 -> 0.63 s, 6.5K 4.94 -> 3.82 s;
+        // qmmc stays faster below ~128).
+        let mmc = !mmq && t >= 128 && std::env::var_os("KUNO_LLM_NO_MMC").is_none();
         // Passes of CHUNK blocks, each submitted once recorded (the device starts while the
         // host records the rest), in order by the timeline.
         let profiling = Pass::profiling();
@@ -320,6 +324,7 @@ impl<'g> Llama<'g> {
             }
             match &b.qkv {
                 Qkv::One(m) if mmq && p.mm_q8(m, &s.xqb, &s.q, qr, t) => {}
+                Qkv::One(m) if mmc && p.mm_cm(m, &s.xn, &s.q, qr, t) => {}
                 Qkv::One(m) => prod(&mut p, m, &s.xn, 0, n, &s.q, 0, qr, t, ggml),
                 Qkv::Three(q, k, v) => {
                     prod(&mut p, q, &s.xn, 0, n, &s.q, 0, qr, t, ggml);
@@ -355,7 +360,7 @@ impl<'g> Llama<'g> {
                 if mmq {
                     p.quantize_q8(&s.att, &s.xqb, t * qd);
                 }
-                if !(mmq && p.mm_q8(&b.o, &s.xqb, &s.tmp, n, t)) {
+                if !(mmq && p.mm_q8(&b.o, &s.xqb, &s.tmp, n, t)) && !(mmc && p.mm_cm(&b.o, &s.att, &s.tmp, n, t)) {
                     prod(&mut p, &b.o, &s.att, 0, qd, &s.tmp, 0, n, t, ggml);
                 }
                 p.ew(6, n * t, &s.tmp, 0, &s.tmp, 0, &s.x, 0, 1.0);
@@ -369,6 +374,7 @@ impl<'g> Llama<'g> {
             }
             match &b.gu {
                 Gu::One(m) if mmq && p.mm_q8(m, &s.xqb, &s.gu, 2 * ff, t) => {}
+                Gu::One(m) if mmc && p.mm_cm(m, &s.xn, &s.gu, 2 * ff, t) => {}
                 Gu::One(m) => prod(&mut p, m, &s.xn, 0, n, &s.gu, 0, 2 * ff, t, ggml),
                 Gu::Two(gm, um) => {
                     prod(&mut p, gm, &s.xn, 0, n, &s.gu, 0, 2 * ff, t, ggml);
@@ -385,7 +391,7 @@ impl<'g> Llama<'g> {
                 if mmq {
                     p.quantize_q8(&s.g, &s.xqb, t * ff);
                 }
-                if !(mmq && p.mm_q8(&b.down, &s.xqb, &s.tmp, n, t)) {
+                if !(mmq && p.mm_q8(&b.down, &s.xqb, &s.tmp, n, t)) && !(mmc && p.mm_cm(&b.down, &s.g, &s.tmp, n, t)) {
                     prod(&mut p, &b.down, &s.g, 0, ff, &s.tmp, 0, n, t, ggml);
                 }
                 p.ew(6, n * t, &s.tmp, 0, &s.tmp, 0, &s.x, 0, 1.0);

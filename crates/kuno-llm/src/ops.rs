@@ -60,6 +60,8 @@ pub struct Ops {
     pub quantize: Option<Kernel>,
     /// llama.cpp's integer-dot matrix products (mul_mmq, q8_1 inputs) by format.
     mmq: std::sync::Mutex<std::collections::HashMap<u32, &'static Kernel>>,
+    /// llama.cpp's cooperative-matrix matrix products (mul_mm, f32 inputs) by format.
+    mmc: std::sync::Mutex<std::collections::HashMap<u32, &'static Kernel>>,
     /// RMS norm or SwiGLU with the result's q8_1 copy (normq.comp).
     pub normq: Option<Kernel>,
     /// qmec per weight format (a specialization constant).
@@ -129,6 +131,31 @@ impl Ops {
         let k: &'static Kernel = Box::leak(Box::new(k));
         map.insert(kind, k);
         Some(k)
+    }
+    /// mul_mm on cooperative matrices for a quantized format (ggml-new: half-precision sums, as
+    /// llama.cpp's default pipelines; llama.cpp's Xe2 tile: 512 invocations, 128 rows x 256
+    /// tokens); KUNO_LLM_MMC_SPEC
+    /// overrides the 12 specialization constants (BLOCK_SIZE, BM, BN, BK, WM, WN, WMITER, TM,
+    /// TN, TK, WARP, ALIGNED).
+    pub fn mmc_kernel(&self, kind: u32) -> Option<(&'static Kernel, u32, u32)> {
+        if self.q.qmmc.is_none() || self.gpu.subgroup() != Some(16) {
+            return None;
+        }
+        // The newer ggml's one quantized shader (format by specialization: MmTypeA, id 12).
+        if !matches!(kind, 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14) {
+            return None;
+        }
+        let spv: &[u8] = include_bytes!("../shaders/ggml-spv/mmn_quant.spv");
+        let mut spec: Vec<u32> = std::env::var("KUNO_LLM_MMC_SPEC").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).filter(|v: &Vec<u32>| v.len() == 12).unwrap_or(vec![512, 128, 256, 32, 32, 32, 2, 8, 16, 16, 16, 1]);
+        spec.push(kind);
+        let mut map = self.mmc.lock().ok()?;
+        if let Some(k) = map.get(&kind) {
+            return Some((k, spec[1], spec[2]));
+        }
+        let k = self.gpu.kernel_spec(spv, 3, 16, Some(16), &spec).ok()?;
+        let k: &'static Kernel = Box::leak(Box::new(k));
+        map.insert(kind, k);
+        Some((k, spec[1], spec[2]))
     }
     /// qmec compiled for one weight format.
     pub fn qmec_kind(&self, kind: u32) -> Option<&'static Kernel> {
@@ -209,6 +236,7 @@ impl Ops {
             ggml: Default::default(),
             mvq: Default::default(),
             mmq: Default::default(),
+            mmc: Default::default(),
             normq: if gpu.subgroup() == Some(16) { gpu.kernel_spec(include_bytes!("../shaders/normq.spv"), 4, 3, Some(16), &[]).ok() } else { None },
             quantize: if gpu.subgroup() == Some(16) && std::env::var_os("KUNO_LLM_NO_MVQ").is_none() {
                 gpu.kernel_spec(include_bytes!("../shaders/ggml-spv/quantize_q8_1_x4.spv"), 2, 2, Some(16), &[16]).ok()
@@ -413,6 +441,19 @@ impl<'a> Pass<'a> {
         let c = vec![r, t, c, c, c, ys as u32, r * c, t * c, t * ys as u32, 0, 1, c, 1, 1, 1, 1];
         let (bm, bn) = std::env::var("KUNO_LLM_MMQ_SPEC").ok().map(|v| { let x: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); (x[1], x[2]) }).unwrap_or((128, 128));
         self.push(k, vec![&m.buffer, xq, y, &self.o.dummy, &self.o.dummy], c, [r.div_ceil(bm), t.div_ceil(bn), 1]);
+        true
+    }
+    /// A batch's product y[t][..rows] (rows `ys` apart, offset 0) = W x[t] (x rows of `cols`
+    /// f32 at offset 0, cols a multiple of 128) on llama.cpp's cooperative-matrix mul_mm; false
+    /// (nothing recorded) without a kernel for the format.
+    pub fn mm_cm(&mut self, m: &'a QMat, x: &'a Buffer, y: &'a Buffer, ys: usize, tokens: usize) -> bool {
+        if m.cols % 128 != 0 {
+            return false;
+        }
+        let Some((k, bm, bn)) = self.o.mmc_kernel(m.kind) else { return false };
+        let (r, c, t) = (m.rows as u32, m.cols as u32, tokens as u32);
+        let pc = vec![r, t, c, c, c, ys as u32, r * c, t * c, t * ys as u32, 0, 1, c, 1, 1, 1, 1];
+        self.push(k, vec![&m.buffer, x, y], pc, [r.div_ceil(bm), t.div_ceil(bn), 1]);
         true
     }
     /// One token's RMS norm of x[..n] (gamma) into y, and its q8_1 copy into xq (normq.comp);
