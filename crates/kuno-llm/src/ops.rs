@@ -21,6 +21,9 @@ pub struct Ops {
     pub group: Kernel,
     pub qmec: Option<Kernel>,
     pub hostlist: Kernel,
+    /// flash.comp's batches on cooperative matrices (Xe2: subgroup 16; keys, values and
+    /// probabilities as halves, sums f32: relative error ~5e-4, 4.3x faster at 6.5K tokens).
+    pub flash2: Option<Kernel>,
     pub stage: Kernel,
     pub ecomb: Kernel,
     pub gdnout: Kernel,
@@ -96,6 +99,11 @@ impl Ops {
             },
             ecomb: k(include_bytes!("../shaders/ecomb.spv"), 4, 6)?,
             hostlist: k(include_bytes!("../shaders/hostlist.spv"), 3, 1)?,
+            flash2: if gpu.has_half8() && gpu.subgroup() == Some(16) && std::env::var_os("KUNO_LLM_NO_FLASH2").is_none() {
+                Some(gpu.kernel(include_bytes!("../shaders/flash2.spv"), 7, 11, Some(16))?)
+            } else {
+                None
+            },
             stage: k(include_bytes!("../shaders/stage.spv"), 4, 5)?,
             gdnout: k(include_bytes!("../shaders/gdnout.spv"), 4, 3)?,
             qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 7)?,
@@ -567,9 +575,58 @@ impl<'a> Pass<'a> {
         tokens: usize,
         sel: Option<(&'a Buffer, &'a Buffer, usize)>,
     ) {
+        self.flash_with(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, sel, true)
+    }
+    /// `flash_sel` on the f32 kernel always (checks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_ref(
+        &mut self,
+        q: &'a Buffer,
+        q_stride: usize,
+        k: &'a Buffer,
+        v: &'a Buffer,
+        out: &'a Buffer,
+        o_stride: usize,
+        gate: &'a Buffer,
+        gate_at: [usize; 3],
+        heads: usize,
+        kv_heads: usize,
+        dim: usize,
+        base: usize,
+        tokens: usize,
+        sel: Option<(&'a Buffer, &'a Buffer, usize)>,
+    ) {
+        self.flash_with(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, sel, false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn flash_with(
+        &mut self,
+        q: &'a Buffer,
+        q_stride: usize,
+        k: &'a Buffer,
+        v: &'a Buffer,
+        out: &'a Buffer,
+        o_stride: usize,
+        gate: &'a Buffer,
+        gate_at: [usize; 3],
+        heads: usize,
+        kv_heads: usize,
+        dim: usize,
+        base: usize,
+        tokens: usize,
+        sel: Option<(&'a Buffer, &'a Buffer, usize)>,
+        matrices: bool,
+    ) {
         let (sb, cb, stride) = sel.unwrap_or((&self.o.dummy, &self.o.dummy, 0));
+        // Batches: the query heads sharing a kv head together on matrices.
+        let g = heads / kv_heads.max(1);
+        let wide = matrices && tokens > crate::arch::qwen4exp::MAX_VERIFY && g <= 16 && heads % kv_heads.max(1) == 0 && dim % 32 == 0 && dim <= 256;
+        let (kernel, grid) = match (&self.o.flash2, wide) {
+            (Some(k2), true) => (k2, [kv_heads as u32, tokens as u32, 1]),
+            _ => (&self.o.flash, [heads as u32, tokens as u32, 1]),
+        };
         self.push(
-            &self.o.flash,
+            kernel,
             vec![q, k, v, out, gate, sb, cb],
             vec![
                 heads as u32,
@@ -584,7 +641,7 @@ impl<'a> Pass<'a> {
                 gate_at[2] as u32,
                 stride as u32,
             ],
-            [heads as u32, tokens as u32, 1],
+            grid,
         );
     }
     /// QSA's pooled keys of blocks b0 .. b0 + count (pool.comp).

@@ -1993,6 +1993,7 @@ impl<'g> Qwen4Exp<'g> {
         for chunk in tokens.chunks(size) {
             let start = self.pos;
             self.forward(chunk, false)?;
+
             if self.mtp.is_some() {
                 // Per sub-batch (as the forward split it): its final streams into the first
                 // rows of `res` (sub-batch 0's are there), then its cells.

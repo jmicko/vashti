@@ -1,0 +1,153 @@
+// Causal grouped-query attention for batches on cooperative matrices (Xe2 8x16x16 halves,
+// f32 sums): one workgroup per (kv head kh, token t) takes the G = heads / kv_heads query
+// heads sharing kh (G <= 16; rows padded to 16) over the positions token t attends: QSA's
+// choice sel[t*sel_stride ..][..cnt[t]] when sel_stride > 0, else 0..base+t. Per chunk of 32
+// positions the keys are gathered as halves, S = Q K^T on matrices, an online softmax per
+// head row (one subgroup per row), then O += P V. Layouts as flash.comp; dim a multiple of
+// 32, at most 256. Shared memory: about 43 KB.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_spirv_intrinsics : require
+
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], 4459, 16);
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { vec4 q[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec4 kc[]; };
+layout(set = 0, binding = 2) readonly buffer V { vec4 vc[]; };
+layout(set = 0, binding = 3) buffer O { float o[]; };
+layout(set = 0, binding = 4) readonly buffer G { float gate[]; };
+layout(set = 0, binding = 5) readonly buffer Sel { uint sel[]; };
+layout(set = 0, binding = 6) readonly buffer Cnt { uint cnt[]; };
+layout(push_constant) uniform Constants {
+    uint heads; uint kv_heads; uint dim; uint base; float scale; uint q_stride; uint o_stride;
+    uint gstride; uint g_off; uint g_tstride; uint sel_stride;
+} p;
+
+#define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>
+
+const uint KT = 32u;           // positions per chunk
+shared uvec4 qh[16u * 32u];    // Q: 16 rows x 256 halves (row stride 32 uvec4)
+shared uvec4 kv[KT * 32u];     // keys, then values: KT rows x 256 halves
+shared float ss[16u * KT];     // S
+shared uint sp[16u * KT / 2u]; // P as halves (row stride 16 uints)
+shared float os[16u * 256u];   // O
+shared float corr[16];
+shared float lsum[16];
+
+uvec4 pack8(vec4 a, vec4 b) {
+    return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
+
+void main() {
+    uint kh = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationIndex, sg = gl_SubgroupID, sl = gl_SubgroupInvocationID;
+    uint G = p.heads / p.kv_heads, dim = p.dim, dv = dim / 4u, rs = dim / 8u;
+    bool sparse = p.sel_stride > 0u;
+    uint n = sparse ? cnt[t] : p.base + t + 1u;
+    uint so = t * p.sel_stride;
+    // Q (scaled) as halves; O zeroed.
+    {
+        uint r = lane / 16u, part = lane % 16u;
+        for (uint c = part; c < rs; c += 16u) {
+            vec4 a = vec4(0.0), b = vec4(0.0);
+            if (r < G) {
+                uint i = (t * p.q_stride + (kh * G + r) * dim) / 4u + c * 2u;
+                a = q[i] * p.scale;
+                b = q[i + 1u] * p.scale;
+            }
+            qh[r * 32u + c] = pack8(a, b);
+        }
+        for (uint i = lane; i < 16u * dim; i += 256u) os[i] = 0.0;
+    }
+    float m = -1e30, l = 0.0;
+    for (uint c0 = 0u; c0 < n; c0 += KT) {
+        // Gather the chunk's keys: lane takes position lane / 8, dims [32 (lane % 8), +32).
+        uint kp = lane / 8u, part = lane % 8u;
+        uint pos = c0 + kp;
+        uint row = pos < n ? ((sparse ? sel[so + pos] : pos) * p.kv_heads + kh) * dv : 0u;
+        barrier();
+        for (uint c = part; c < rs / 2u; c += 8u) {
+            uvec4 x0 = uvec4(0u), x1 = uvec4(0u);
+            if (pos < n) {
+                uint i = row + c * 4u;
+                x0 = pack8(kc[i], kc[i + 1u]);
+                x1 = pack8(kc[i + 2u], kc[i + 3u]);
+            }
+            kv[kp * 32u + 2u * c] = x0;
+            kv[kp * 32u + 2u * c + 1u] = x1;
+        }
+        barrier();
+        // S tiles (2 row tiles x 2 position tiles) on subgroups 0..3.
+        if (sg < 4u) {
+            uint rt = sg / 2u, kt = sg % 2u;
+            C s = C(0.0);
+            A a;
+            B b;
+            for (uint kk = 0u; kk < dim / 16u; kk++) {
+                coopMatLoad(a, qh, rt * 8u * 32u + kk * 2u, 32, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, kv, kt * 16u * 32u + kk * 2u, 32, gl_CooperativeMatrixLayoutColumnMajor);
+                s = coopMatMulAdd(a, b, s);
+            }
+            coopMatStore(s, ss, rt * 8u * KT + kt * 16u, KT, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        // Online softmax: subgroup r takes head row r (2 positions a lane).
+        {
+            uint r = sg;
+            float s0 = (c0 + 2u * sl < n) ? ss[r * KT + 2u * sl] : -1e30;
+            float s1 = (c0 + 2u * sl + 1u < n) ? ss[r * KT + 2u * sl + 1u] : -1e30;
+            float mc = max(m, subgroupMax(max(s0, s1)));
+            float e0 = (c0 + 2u * sl < n && r < G) ? exp(s0 - mc) : 0.0;
+            float e1 = (c0 + 2u * sl + 1u < n && r < G) ? exp(s1 - mc) : 0.0;
+            float cr = exp(m - mc);
+            l = l * cr + subgroupAdd(e0 + e1);
+            m = mc;
+            sp[r * (KT / 2u) + sl] = packHalf2x16(vec2(e0, e1));
+            if (sl == 0u) corr[r] = r < G ? cr : 1.0;
+        }
+        // The chunk's values over the keys (S is in ss now).
+        for (uint c = part; c < rs / 2u; c += 8u) {
+            uvec4 x0 = uvec4(0u), x1 = uvec4(0u);
+            if (pos < n) {
+                uint i = row + c * 4u;
+                x0 = pack8(vc[i], vc[i + 1u]);
+                x1 = pack8(vc[i + 2u], vc[i + 3u]);
+            }
+            kv[kp * 32u + 2u * c] = x0;
+            kv[kp * 32u + 2u * c + 1u] = x1;
+        }
+        barrier();
+        for (uint i = lane; i < 16u * dim; i += 256u) os[i] *= corr[i / dim];
+        barrier();
+        // O += P V: subgroup sg takes dims [16 sg, +16) of both row tiles.
+        if (sg < dim / 16u) {
+            for (uint rt = 0u; rt < 2u; rt++) {
+                C acc;
+                coopMatLoad(acc, os, rt * 8u * dim + sg * 16u, dim, gl_CooperativeMatrixLayoutRowMajor);
+                A a;
+                B b;
+                for (uint kk = 0u; kk < KT / 16u; kk++) {
+                    coopMatLoad(a, sp, rt * 8u * (KT / 2u) + kk * 8u, KT / 2u, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, kv, kk * 16u * 32u + sg * 2u, 32, gl_CooperativeMatrixLayoutRowMajor);
+                    acc = coopMatMulAdd(a, b, acc);
+                }
+                coopMatStore(acc, os, rt * 8u * dim + sg * 16u, dim, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+    }
+    if (sl == 0u) lsum[sg] = l;
+    barrier();
+    for (uint i = lane; i < G * dim; i += 256u) {
+        uint r = i / dim, d = i % dim, h = kh * G + r;
+        float v = os[r * dim + d] / lsum[r];
+        if (p.gstride > 0u) v /= 1.0 + exp(-gate[p.g_off + t * p.g_tstride + h * p.gstride + d]);
+        o[t * p.o_stride + h * dim + d] = v;
+    }
+}
