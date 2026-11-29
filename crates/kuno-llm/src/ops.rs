@@ -1203,6 +1203,51 @@ impl<'a> Pass<'a> {
             groups(bank.d * tokens, 256),
         );
     }
+    /// Half of a hybrid moe_batch: the device's groups (`stream` None: the bank's slots and
+    /// extras), or groups whose slots index records in a buffer from a word (streamed
+    /// experts) and then the sum over the choices the mask marks (mask[e] != u32::MAX).
+    /// Each half's SwiGLU covers every row (the other half's are recomputed alike).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_batch_part(
+        &mut self,
+        bank: &'a crate::experts::Bank,
+        x: &'a Buffer,
+        xs: usize,
+        ent: &'a Buffer,
+        stream: Option<(&'a Buffer, usize, &'a Buffer)>,
+        groups_max: usize,
+        offsets: [usize; 2],
+        gu: &'a Buffer,
+        act: &'a Buffer,
+        part: &'a Buffer,
+        route: &'a Buffer,
+        rs: usize,
+        eg: &'a Buffer,
+        used: usize,
+        tokens: usize,
+    ) {
+        let per = 128 / self.o.q.lanes as usize;
+        let c = |mode: u32, extras: [u32; 2]| {
+            let mut v = bank.constants(mode, used).to_vec();
+            v.extend([xs as u32, offsets[0] as u32, offsets[1] as u32]);
+            v.extend(extras);
+            v
+        };
+        let g = groups_max.min(256) as u32;
+        let (w, wx, extras) = match stream {
+            Some((buf, off, _)) => (buf, buf, [0, off as u32]),
+            None => match &bank.w {
+                Some(w) => (w, bank.xbuf.as_deref().unwrap_or(w), bank.extras()),
+                None => return,
+            },
+        };
+        self.push(&self.o.qmoeb, vec![w, x, gu, &self.o.q.tables, ent, wx], c(0, extras), [(2 * bank.ff).div_ceil(per) as u32, g, 1]);
+        self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32, f(bank.clamp)], groups(bank.ff * used * tokens, 256));
+        self.push(&self.o.qmoeb, vec![w, act, part, &self.o.q.tables, ent, wx], c(1, extras), [bank.d.div_ceil(per) as u32, g, 1]);
+        if let Some((_, _, mask)) = stream {
+            self.push(&self.o.ksum, vec![part, eg, route, mask], vec![bank.d as u32, used as u32, tokens as u32, rs as u32], groups(bank.d * tokens, 256));
+        }
+    }
     /// A batch's routing grouped by expert (group.comp) into `lists`, counts into `usage`.
     #[allow(clippy::too_many_arguments)]
     pub fn group(&mut self, route: &'a Buffer, lists: &'a Buffer, usage: &'a Buffer, tokens: usize, used: usize, experts: usize, rs: usize, lp: usize) {

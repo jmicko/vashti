@@ -251,6 +251,8 @@ pub struct Qwen4Exp<'g> {
     /// The ring of device slots long batches stage host experts in (without a copy queue).
     stage: Option<Buffer>,
     pre: Option<Prefetch>,
+    /// Hybrid batches: the host's busiest experts streamed to the device, the rest on the CPU.
+    hy: Option<Hybrid>,
     /// Device room for the records swaps move aside (host_only banks), per trade.
     trade_tmp: Option<Buffer>,
     trade_rec_words: usize,
@@ -289,6 +291,23 @@ const DEV_PIECES: usize = 3;
 /// the host (in expert order), copied to one of two device slots while earlier blocks
 /// compute. Block l's pass waits for its copy; the copy into a slot waits for the pass two
 /// blocks back (the slot's last reader).
+/// A hybrid batch's state: per block (after its router) the host experts with the most
+/// choices are copied to a region at the start of the extras buffer (two halves, by block
+/// parity) and run there; the CPU runs the rest at the same time. Extras whose records lie in
+/// the region count as host experts during the batch and are copied back after it.
+struct Hybrid {
+    /// Copy completions (the host signals blocks without copies).
+    copied: Timeline,
+    base: u64,
+    /// Per expert u32::MAX unless the device sums its choices (ksum's mask), and the
+    /// streamed experts' groups (ent's layout).
+    mask: Mapped,
+    ent: Mapped,
+    /// Experts per half and the half's words.
+    cap: usize,
+    half_words: usize,
+}
+
 struct Prefetch {
     /// The extras buffer; slot k (block parity) from word k * slot_words.
     ext: std::sync::Arc<Buffer>,
@@ -685,6 +704,27 @@ impl<'g> Qwen4Exp<'g> {
             let _ = o.qmec_kind(b.gkind.gguf_id());
             let _ = o.qmec_kind(b.dkind.gguf_id());
         }
+        let hy = match &pre {
+            // (Every expert needs a host copy: extras in the region run from it.)
+            Some(pf) if banks.iter().all(|b| !b.host_only && !b.arena.is_empty()) && std::env::var_os("KUNO_LLM_NO_HYBRID").is_none() => {
+                let max_rec = banks.iter().map(|b| b.rec_words).max().unwrap_or(0);
+                let want: usize = std::env::var("KUNO_LLM_STREAM").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+                let cap = want.min(pf.ext.bytes() as usize / (2 * max_rec * 4).max(1));
+                if cap > 0 {
+                    Some(Hybrid {
+                        copied: gpu.timeline()?,
+                        base: 0,
+                        mask: gpu.mapped((EXPERTS * 4) as u64)?,
+                        ent: gpu.mapped(((WEIGHT_OFF + GROUPS) * 4) as u64)?,
+                        cap,
+                        half_words: cap * max_rec,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         Ok(Self {
             rows: g.file.positional_reader().map_err(|_| "model_read_failed")?,
             out_hc,
@@ -708,6 +748,7 @@ impl<'g> Qwen4Exp<'g> {
             pos: 0,
             banks,
             stage,
+            hy,
             pre,
             carry,
             trade_tmp: None,
@@ -835,6 +876,138 @@ impl<'g> Qwen4Exp<'g> {
         self.gpu.write_mapped(&self.h.ent, (WEIGHT_OFF * 4) as u64, &weights)?;
         self.host_count.fetch_add(host.len(), std::sync::atomic::Ordering::Relaxed);
         Ok((all, host))
+    }
+
+    /// A hybrid batch's lists for block `l`: the device's experts (not in the region) as
+    /// batch_lists writes them; of the host's (and the region's extras), the busiest copied
+    /// to the block's half of the region and listed in the hybrid groups, the rest returned
+    /// for the CPU. The copy signals `value` (the host does without one).
+    #[allow(clippy::type_complexity)]
+    fn hybrid_lists(&self, l: usize, routes: &[[(usize, f32); TOP_K]], clob: &[bool], value: u64) -> Result<(Vec<usize>, Vec<(usize, usize, f32)>, Option<kuno_image::engine::gpu::Copying>)> {
+        let (Some(hy), Some(pf)) = (self.hy.as_ref(), self.pre.as_ref()) else { return Err("gpu_failed") };
+        let bank = &self.banks[l];
+        let on_host = |e: usize| bank.slot[e] == u32::MAX || clob[e];
+        // Choices per host expert; the busiest streamed while the copies cost less than the
+        // CPU's remaining work (costs in choices: COPY per record, FIXED per CPU expert).
+        let mut count = vec![0usize; EXPERTS];
+        for r in routes {
+            for &(e, _) in r {
+                if on_host(e) {
+                    count[e] += 1;
+                }
+            }
+        }
+        let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (copy_cost, fixed) = (num("KUNO_LLM_STREAM_COST", 11.0), num("KUNO_LLM_CPU_FIXED", 1.5));
+        let mut busy: Vec<usize> = (0..EXPERTS).filter(|&e| count[e] > 0).collect();
+        busy.sort_by_key(|&e| std::cmp::Reverse(count[e]));
+        let mut cpu: f64 = busy.iter().map(|&e| count[e] as f64 + fixed).sum();
+        let mut copies = 0.0;
+        let mut stream = vec![u32::MAX; EXPERTS];
+        let mut streamed = Vec::new();
+        for &e in &busy {
+            let c = count[e] as f64 + fixed;
+            if streamed.len() >= hy.cap || copies + copy_cost > cpu - c {
+                break;
+            }
+            copies += copy_cost;
+            cpu -= c;
+            stream[e] = streamed.len() as u32;
+            streamed.push(e);
+        }
+        // The lists: device groups by slot, streamed groups by stream slot, host picks.
+        let mut device: Vec<(u32, usize, f32)> = Vec::new();
+        let mut sdev: Vec<(u32, usize, f32)> = Vec::new();
+        let mut host = Vec::new();
+        let mut all = Vec::new();
+        for (t, r) in routes.iter().enumerate() {
+            for (k, &(e, w)) in r.iter().enumerate() {
+                all.push(e);
+                if stream[e] != u32::MAX {
+                    sdev.push((stream[e], t * TOP_K + k, w));
+                } else if on_host(e) {
+                    host.push((t, e, w));
+                } else {
+                    device.push((bank.slot[e], t * TOP_K + k, w));
+                }
+            }
+        }
+        let as_f = |v: &[u32]| v.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>();
+        for (list, buf) in [(&mut device, &self.h.ent), (&mut sdev, &hy.ent)] {
+            list.sort_by_key(|d| (d.0, d.1));
+            let mut groups = vec![0u32; ENT_OFF];
+            let mut entries = vec![0u32; list.len()];
+            let mut weights = vec![0f32; list.len()];
+            let mut g = 0;
+            let mut i = 0;
+            while i < list.len() {
+                let slot = list[i].0;
+                let mut n = 0;
+                while i + n < list.len() && list[i + n].0 == slot && n < 8 {
+                    n += 1;
+                }
+                groups[1 + 3 * g] = slot;
+                groups[2 + 3 * g] = n as u32;
+                groups[3 + 3 * g] = i as u32;
+                for j in 0..n {
+                    entries[i + j] = list[i + j].1 as u32;
+                    weights[i + j] = list[i + j].2;
+                }
+                g += 1;
+                i += n;
+            }
+            groups[0] = g as u32;
+            self.gpu.write_mapped(buf, 0, &as_f(&groups[..1 + 3 * g]))?;
+            self.gpu.write_mapped(buf, (ENT_OFF * 4) as u64, &as_f(&entries))?;
+            self.gpu.write_mapped(buf, (WEIGHT_OFF * 4) as u64, &weights)?;
+        }
+        let mask: Vec<u32> = (0..EXPERTS).map(|e| if stream[e] != u32::MAX || !on_host(e) { 0 } else { u32::MAX }).collect();
+        self.gpu.write_mapped(&hy.mask, 0, &as_f(&mask))?;
+        self.host_count.fetch_add(host.len(), std::sync::atomic::Ordering::Relaxed);
+        // The copy (the region's half for this block's parity; its earlier reader, block
+        // l - 2, finished before this block's router ran).
+        let copy = if streamed.is_empty() {
+            // (The previous block's copy signalled before this router ran: values rise.)
+            hy.copied.signal(value)?;
+            None
+        } else {
+            let rec = (bank.rec_words * 4) as u64;
+            let at = ((l % 2) * hy.half_words * 4) as u64;
+            let mut runs: Vec<Vec<(u64, u64, u64)>> = vec![Vec::new(); bank.arena.len()];
+            for (k, &e) in streamed.iter().enumerate() {
+                let (c, w) = bank.host_at(e).ok_or("gpu_failed")?;
+                runs[c].push(((w * 4) as u64, at + k as u64 * rec, rec));
+            }
+            let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> =
+                bank.arena.iter().zip(&runs).filter(|(_, r)| !r.is_empty()).map(|(a, r)| (a.buffer(), &*pf.ext, r.as_slice())).collect();
+            // SAFETY: the arenas and the extras buffer are the engine's and outlive the copy
+            // (waited for at the batch's end); the half's last reader is done (above).
+            Some(unsafe { self.gpu.copy_regions_begin(&list, &[], &[(&hy.copied, value)]) }?)
+        };
+        Ok((all, host, copy))
+    }
+
+    /// The extras in the hybrid region copied back from their host records.
+    fn restore_region(&self, clob: &[Vec<bool>]) -> Result<()> {
+        let Some(pf) = self.pre.as_ref() else { return Ok(()) };
+        let mut lists: std::collections::BTreeMap<(usize, usize), Vec<(u64, u64, u64)>> = Default::default();
+        for (l, b) in self.banks.iter().enumerate() {
+            let rec = (b.rec_words * 4) as u64;
+            for i in 0..b.extra {
+                let e = b.resident[b.capacity + i];
+                if !clob[l][e] {
+                    continue;
+                }
+                let (c, at) = b.host_at(e).ok_or("gpu_failed")?;
+                lists.entry((l, c)).or_default().push(((at * 4) as u64, ((b.xoff + i * b.rec_words) * 4) as u64, rec));
+            }
+        }
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = lists.iter().map(|(&(l, c), r)| (self.banks[l].arena[c].buffer(), &*pf.ext, r.as_slice())).collect();
+        if copies.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: every pass is done; nothing reads the extras until this is waited for.
+        unsafe { self.gpu.copy_regions_begin(&copies, &[], &[]) }?.wait()
     }
 
     /// Records the token's choices and trades up to TRADES experts between host and device.
@@ -1196,10 +1369,39 @@ impl<'g> Qwen4Exp<'g> {
     }
 
     /// A batch's device experts of block `l` (after the host's lists).
-    fn record_experts(&self, l: usize, t: usize) -> Pass<'_> {
+    /// A hybrid batch's experts of block `l`: the device's (`streamed` false) or the streamed
+    /// ones and the sum (after the copy).
+    fn record_hybrid(&self, l: usize, t: usize, streamed: bool) -> Pass<'_> {
+        let s = &self.s;
+        let mut p = Pass::new(&self.o);
+        p.label(if streamed { "experts streamed" } else { "experts" });
+        let (Some(hy), Some(pf)) = (self.hy.as_ref(), self.pre.as_ref()) else { return p };
+        p.moe_batch_part(
+            &self.banks[l],
+            &s.x,
+            D,
+            if streamed { hy.ent.buffer() } else { self.h.ent.buffer() },
+            if streamed { Some((&*pf.ext, (l % 2) * hy.half_words, hy.mask.buffer())) } else { None },
+            t * TOP_K,
+            [ENT_OFF, WEIGHT_OFF],
+            &s.gu,
+            &s.act,
+            &s.part,
+            self.h.route.buffer(),
+            RS,
+            &s.eg,
+            TOP_K,
+            t,
+        );
+        p
+    }
+
+    fn record_experts(&self, l: usize, t: usize, hybrid: bool) -> Pass<'_> {
+        let _ = hybrid;
         let s = &self.s;
         let mut p = Pass::new(&self.o);
         p.label("experts");
+
         p.moe_batch(
             &self.banks[l],
             &s.x,
@@ -1446,7 +1648,7 @@ impl<'g> Qwen4Exp<'g> {
                     } else {
                         let routes = self.routes(t)?;
                         let (all, host) = self.batch_lists(l, &routes)?;
-                        self.record_experts(l, t).run(&self.gpu)?;
+                        self.record_experts(l, t, false).run(&self.gpu)?;
                         self.host_batch(l, &host, t)?;
                         chosen.push(all);
                     }
@@ -1479,23 +1681,50 @@ impl<'g> Qwen4Exp<'g> {
         }
         let base = self.released;
         let t1 = std::time::Instant::now();
-        let mut passes: Vec<(Pass, u64)> = Vec::with_capacity(per * blocks + 2);
+        let hybrid = !single && self.hy.is_some();
+        let hbase = self.hy.as_ref().map_or(0, |h| h.base);
+        // Per block the extras in the hybrid region (host experts for this batch).
+        let clob: Vec<Vec<bool>> = match self.hy.as_ref().filter(|_| hybrid) {
+            Some(hy) => self
+                .banks
+                .iter()
+                .map(|b| {
+                    let mut c = vec![false; EXPERTS];
+                    for i in 0..b.extra {
+                        if b.xoff + i * b.rec_words < 2 * hy.half_words {
+                            c[b.resident[b.capacity + i]] = true;
+                        }
+                    }
+                    c
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut passes: Vec<(Pass, u64, Option<u64>)> = Vec::with_capacity(per * blocks + 2);
         let first = usize::from(!self.pending.is_empty());
         if first == 1 {
             let mut p = Pass::new(&self.o);
             self.record_trades(&mut p);
-            passes.push((p, base));
+            passes.push((p, base, None));
         }
+        // (Hybrid: the device's experts, then the streamed ones after their copy.)
+        let mut heads = Vec::with_capacity(blocks + 1);
         for l in 0..=blocks {
-            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), &logits_rows, snap, 0)?, base + (per * l) as u64));
+            heads.push(passes.len());
+            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), &logits_rows, snap, 0)?, base + (per * l) as u64, None));
             if !single && l < blocks {
-                passes.push((self.record_experts(l, t), base + (per * l + 1) as u64));
+                if hybrid {
+                    passes.push((self.record_hybrid(l, t, false), base + (per * l + 1) as u64, None));
+                    passes.push((self.record_hybrid(l, t, true), base + (per * l + 1) as u64, Some(hbase + l as u64 + 1)));
+                } else {
+                    passes.push((self.record_experts(l, t, false), base + (per * l + 1) as u64, None));
+                }
             }
         }
         if std::env::var("KUNO_LLM_ONE_SUBMIT").is_ok() {
             // (Timing experiment: the whole token as one submission, host experts skipped.)
             let mut all = Pass::new(&self.o);
-            for (p, _) in passes.drain(..) {
+            for (p, _, _) in passes.drain(..) {
                 all.ops.extend(p.ops);
             }
             let c = std::time::Instant::now();
@@ -1511,13 +1740,19 @@ impl<'g> Qwen4Exp<'g> {
         let mut result = Ok(());
         let mut next = 0;
         let submit = |next: &mut usize, pending: &mut Vec<_>| -> Result<()> {
-            let (p, at) = &passes[*next];
-            let waits = [(&self.timeline, *at)];
+            let (p, at, h) = &passes[*next];
             let no_host = std::env::var("KUNO_LLM_NO_HOST").is_ok();
             let at = if no_host { &base } else { at };
+            let mut waits = Vec::with_capacity(2);
+            if *at != base {
+                waits.push((&self.timeline, *at));
+            }
+            if let (Some(v), Some(hy)) = (h, self.hy.as_ref()) {
+                waits.push((&hy.copied, *v));
+            }
             // SAFETY: the buffers are the engine's; every pass is waited for below, after
-            // the timeline is released to its end (also on failure).
-            let x = unsafe { p.submit(&self.gpu, if *at == base { &[] } else { &waits }) }?;
+            // the timelines are released to their ends (also on failure).
+            let x = unsafe { p.submit(&self.gpu, &waits) }?;
             pending.push(x);
             *next += 1;
             Ok(())
@@ -1526,6 +1761,8 @@ impl<'g> Qwen4Exp<'g> {
         let prep = [(t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), 0.0];
         let mut waits = 0.0;
         let no_host = std::env::var("KUNO_LLM_NO_HOST").is_ok();
+        let mut copies: Vec<kuno_image::engine::gpu::Copying> = Vec::new();
+        let mut streamed = false;
         for (l, seq) in seqs.iter().enumerate() {
             if no_host {
                 break;
@@ -1533,9 +1770,8 @@ impl<'g> Qwen4Exp<'g> {
             let w = std::time::Instant::now();
             let started = std::time::Instant::now();
             let mut word = [0f32; 1];
-            // The head of block l is pass (first + per * l).
             let ready = loop {
-                if next <= first + per * l {
+                if next <= heads[l] {
                     if let Err(e) = submit(&mut next, &mut pending) {
                         break Err(e);
                     }
@@ -1582,6 +1818,15 @@ impl<'g> Qwen4Exp<'g> {
                     self.host_batch(l, &host, t)?;
                     self.timeline.signal(base + (l + 1) as u64)?;
                     Ok(all)
+                } else if hybrid {
+                    let routes = self.routes(t)?;
+                    let (all, host, copy) = self.hybrid_lists(l, &routes, &clob[l], hbase + l as u64 + 1)?;
+                    streamed |= copy.is_some();
+                    copies.extend(copy);
+                    self.timeline.signal(base + (2 * l + 1) as u64)?;
+                    self.host_batch(l, &host, t)?;
+                    self.timeline.signal(base + (2 * l + 2) as u64)?;
+                    Ok(all)
                 } else {
                     let routes = self.routes(t)?;
                     let (all, host) = self.batch_lists(l, &routes)?;
@@ -1615,6 +1860,19 @@ impl<'g> Qwen4Exp<'g> {
         let host_time = t3.elapsed().as_secs_f64();
         let end = base + (per * blocks) as u64;
         let release = self.timeline.signal(end);
+        // (Copies may still be signalling below the end: those finish first.)
+        let hend = hbase + blocks as u64;
+        let mut hrelease = Ok(());
+        if let Some(hy) = self.hy.as_ref().filter(|_| hybrid) {
+            for x in copies.drain(..) {
+                if let Err(e) = x.wait() {
+                    hrelease = Err(e);
+                }
+            }
+            if hy.copied.value().map_or(true, |v| v < hend) {
+                hrelease = hrelease.and(hy.copied.signal(hend));
+            }
+        }
         let mut waited = Ok(());
         for x in pending {
             if let Err(e) = x.wait() {
@@ -1622,6 +1880,14 @@ impl<'g> Qwen4Exp<'g> {
             }
         }
         drop(passes);
+        if let Some(hy) = self.hy.as_mut().filter(|_| hybrid) {
+            hy.base = hend;
+        }
+        // The region's extras back (the streaming overwrote them).
+        if streamed && hrelease.is_ok() && waited.is_ok() {
+            waited = self.restore_region(&clob);
+        }
+        hrelease?;
         self.pending.clear();
         self.released = end;
         self.timing[1] += host_time;
