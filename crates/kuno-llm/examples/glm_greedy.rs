@@ -1,6 +1,7 @@
 //! GLM 5.3 Flash on the shared engine: a prompt (PROMPT, raw: the chat template applied by
 //! the caller) a token at a time, then N greedy tokens; prints the text and the speed.
 use kuno_image::engine::gpu::{Gpu, Select};
+use kuno_llm::model::Model;
 use kuno_llm::Gguf;
 use kuno_llm::arch::glm5next::Glm;
 

@@ -16,7 +16,7 @@ use crate::quant::{QMat, upload};
 use crate::{Gguf, Result};
 
 /// Candidates read back after a forward (the most probable tokens, largest first).
-pub const TOP_CANDIDATES: usize = 64;
+pub use crate::model::TOP_CANDIDATES;
 /// Tokens a forward takes at most.
 pub const MAX_BATCH: usize = 512;
 /// Tokens a verification takes at most (its device experts read the router's choice).
@@ -2090,64 +2090,52 @@ impl<'g> Glm<'g> {
         Ok(())
     }
 
-    /// Serves one request after the caller chose where it starts: `feed` (the prompt past the
-    /// live state) is read (point `save` saved at its end), then up to `count` tokens are
-    /// decided (speculating with up to `drafts` drafts), each handed to `emit` until it
-    /// returns false.
-    #[allow(clippy::too_many_arguments)]
-    pub fn decode(
-        &mut self,
-        feed: &[u32],
-        count: usize,
-        drafts: usize,
-        sampler: &mut crate::sample::Sampler,
-        save: Option<usize>,
-        first: crate::sample::First,
-        emit: &mut dyn FnMut(u32) -> bool,
-    ) -> Result<()> {
-        use crate::sample::First;
-        self.prompt(feed)?;
-        if let Some(k) = save {
-            self.save_point(k)?;
-        }
-        if count == 0 {
-            return Ok(());
-        }
-        let candidates = match first {
-            First::Any => self.candidates()?,
-            First::Not(stops) => self.candidates()?.into_iter().filter(|c| !stops.contains(&c.0)).collect(),
-            First::Only(allowed) => {
-                let logits = self.full_logits()?;
-                let mut c: Vec<(u32, f32)> = allowed.iter().map(|&t| (t, logits[t as usize])).collect();
-                c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                c.truncate(TOP_CANDIDATES);
-                c
-            }
-        };
-        let mut x = sampler.choose(&candidates);
-        let mut outputs = 1;
-        if !emit(x) {
-            return Ok(());
-        }
-        // Drafts per step: all of `drafts` while most are accepted (a recent average), else
-        // one (a rejected second draft costs a verification's extra host experts).
-        let mut rate = 1.0f32;
-        while outputs < count {
-            let room = count - outputs;
-            let k = if rate >= ACCEPT_ALL { drafts } else { drafts.min(1) }.min(room - 1);
-            let ys = self.speculate(x, k, &mut |c| sampler.choose(c))?;
-            if k > 0 && self.mtp.is_some() {
-                rate = 0.85 * rate + 0.15 * (ys.len().saturating_sub(1) as f32 / k as f32);
-            }
-            for &y in &ys {
-                outputs += 1;
-                if !emit(y) || outputs >= count {
-                    return Ok(());
-                }
-            }
-            x = *ys.last().ok_or("native_worker_failed")?;
-        }
-        Ok(())
-    }
 }
 
+impl crate::model::Model for Glm<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        Glm::prompt(self, tokens)
+    }
+    fn candidates(&self) -> Result<Vec<(u32, f32)>> {
+        Glm::candidates(self)
+    }
+    fn full_logits(&self) -> Result<Vec<f32>> {
+        Glm::full_logits(self)
+    }
+    fn speculate(&mut self, x: u32, drafts: usize, sample: &mut crate::model::Choose) -> Result<Vec<u32>> {
+        Glm::speculate(self, x, drafts, sample)
+    }
+    fn draft_threshold(&self) -> Option<f32> {
+        Some(ACCEPT_ALL)
+    }
+    fn draft_limit(&self) -> usize {
+        if self.mtp.is_some() { DRAFTS } else { 0 }
+    }
+    fn sequence(&self) -> &[u32] {
+        Glm::sequence(self)
+    }
+    fn position(&self) -> usize {
+        Glm::position(self)
+    }
+    fn max_positions(&self) -> usize {
+        Glm::max_positions(self)
+    }
+    fn holds(&self, tokens: &[u32]) -> bool {
+        Glm::holds(self, tokens)
+    }
+    fn point(&self, k: usize) -> Option<usize> {
+        Glm::point(self, k)
+    }
+    fn save_point(&mut self, k: usize) -> Result<()> {
+        Glm::save_point(self, k)
+    }
+    fn rewind(&mut self, k: usize) -> Result<bool> {
+        Glm::rewind(self, k)
+    }
+    fn reset(&mut self) -> Result<()> {
+        Glm::reset(self)
+    }
+    fn forget_points(&mut self) {
+        Glm::forget_points(self)
+    }
+}

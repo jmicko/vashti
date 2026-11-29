@@ -47,7 +47,7 @@ const PROFILE: &[u8] = include_bytes!("../../data/qwen4exp-expert-profile.bin");
 /// Trades staged per token at most.
 const MAX_TRADES: usize = 24;
 /// Logits the host receives (the most probable; the sampler's top_k is at most this).
-pub const TOP_CANDIDATES: usize = 64;
+pub use crate::model::TOP_CANDIDATES;
 /// Tokens a pass takes at most (with every expert on the device; CPU_BATCH when the host
 /// runs its own).
 pub const MAX_BATCH: usize = 2048;
@@ -2238,61 +2238,49 @@ impl<'g> Qwen4Exp<'g> {
         Ok(out)
     }
 
-    /// Serves one request after the caller chose where it starts: `feed` (the prompt past the
-    /// live state) is read (point `save` saved at its end), then up to `count` tokens are
-    /// decided (speculating with `drafts` drafts when the draft block is loaded), each handed
-    /// to `emit` until it returns false.
-    #[allow(clippy::too_many_arguments)]
-    pub fn decode(
-        &mut self,
-        feed: &[u32],
-        count: usize,
-        drafts: usize,
-        sampler: &mut crate::sample::Sampler,
-        save: Option<usize>,
-        first: crate::sample::First,
-        emit: &mut dyn FnMut(u32) -> bool,
-    ) -> Result<()> {
-        use crate::sample::First;
-        self.prompt(feed)?;
-        if let Some(k) = save {
-            self.save_point(k)?;
-        }
-        if count == 0 {
-            return Ok(());
-        }
-        let candidates = match first {
-            First::Any => self.candidates()?,
-            First::Not(stops) => self.candidates()?.into_iter().filter(|c| !stops.contains(&c.0)).collect(),
-            First::Only(allowed) => {
-                let logits = self.full_logits()?;
-                let mut c: Vec<(u32, f32)> = allowed.iter().map(|&t| (t, logits[t as usize])).collect();
-                c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                c.truncate(TOP_CANDIDATES);
-                c
-            }
-        };
-        let mut x = sampler.choose(&candidates);
-        let mut outputs = 1;
-        if !emit(x) {
-            return Ok(());
-        }
-        while outputs < count {
-            let room = count - outputs;
-            let ys = if self.mtp.is_some() && drafts > 0 {
-                self.speculate(x, drafts.min(room - 1).min(DRAFTS), &mut |c| sampler.choose(c))?
-            } else {
-                self.step(x)?;
-                vec![sampler.choose(&self.candidates()?)]
-            };
-            for &y in &ys {
-                outputs += 1;
-                if !emit(y) || outputs >= count {
-                    return Ok(());
-                }
-            }
-            x = *ys.last().ok_or("native_worker_failed")?;
-        }
-        Ok(())
+}
+
+impl crate::model::Model for Qwen4Exp<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        Qwen4Exp::prompt(self, tokens)
+    }
+    fn candidates(&self) -> Result<Vec<(u32, f32)>> {
+        Qwen4Exp::candidates(self)
+    }
+    fn full_logits(&self) -> Result<Vec<f32>> {
+        Qwen4Exp::full_logits(self)
+    }
+    fn speculate(&mut self, x: u32, drafts: usize, sample: &mut crate::model::Choose) -> Result<Vec<u32>> {
+        Qwen4Exp::speculate(self, x, drafts, sample)
+    }
+    fn draft_limit(&self) -> usize {
+        if self.mtp.is_some() { DRAFTS } else { 0 }
+    }
+    fn sequence(&self) -> &[u32] {
+        Qwen4Exp::sequence(self)
+    }
+    fn position(&self) -> usize {
+        Qwen4Exp::position(self)
+    }
+    fn max_positions(&self) -> usize {
+        Qwen4Exp::max_positions(self)
+    }
+    fn holds(&self, tokens: &[u32]) -> bool {
+        Qwen4Exp::holds(self, tokens)
+    }
+    fn point(&self, k: usize) -> Option<usize> {
+        Qwen4Exp::point(self, k)
+    }
+    fn save_point(&mut self, k: usize) -> Result<()> {
+        Qwen4Exp::save_point(self, k)
+    }
+    fn rewind(&mut self, k: usize) -> Result<bool> {
+        Qwen4Exp::rewind(self, k)
+    }
+    fn reset(&mut self) -> Result<()> {
+        Qwen4Exp::reset(self)
+    }
+    fn forget_points(&mut self) {
+        Qwen4Exp::forget_points(self)
     }
 }

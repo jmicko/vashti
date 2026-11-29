@@ -12,58 +12,11 @@ use zeroize::Zeroizing;
 
 use kuno_llm::arch::glm5next::Glm;
 use kuno_llm::arch::qwen4exp::{POINTS, Qwen4Exp};
+use kuno_llm::model::Model;
 use kuno_llm::sample::{First, Sampler};
 
 /// An architecture's engine (the serving calls they share).
-enum Engine<'g> {
-    Qwen(Qwen4Exp<'g>),
-    Glm(Glm<'g>),
-}
-
-macro_rules! each {
-    ($e:expr, $m:ident ( $($a:expr),* )) => {
-        match $e {
-            Engine::Qwen(x) => x.$m($($a),*),
-            Engine::Glm(x) => x.$m($($a),*),
-        }
-    };
-}
-
-impl Engine<'_> {
-    fn sequence(&self) -> &[u32] {
-        each!(self, sequence())
-    }
-    fn position(&self) -> usize {
-        each!(self, position())
-    }
-    fn holds(&self, t: &[u32]) -> bool {
-        each!(self, holds(t))
-    }
-    fn point(&self, k: usize) -> Option<usize> {
-        each!(self, point(k))
-    }
-    fn rewind(&mut self, k: usize) -> Result<bool, &'static str> {
-        each!(self, rewind(k))
-    }
-    fn reset(&mut self) -> Result<(), &'static str> {
-        each!(self, reset())
-    }
-    fn forget_points(&mut self) {
-        each!(self, forget_points())
-    }
-    /// Drafts a step takes at most (GLM's decode drafts one while few second drafts are
-    /// accepted; KUNO_LLM_SPEC=0 turns its draft block off).
-    fn drafts(&self) -> usize {
-        match self {
-            Engine::Qwen(_) => kuno_llm::arch::qwen4exp::DRAFTS,
-            Engine::Glm(_) => kuno_llm::arch::glm5next::DRAFTS,
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn decode(&mut self, feed: &[u32], count: usize, drafts: usize, sampler: &mut Sampler, save: Option<usize>, first: First, emit: &mut dyn FnMut(u32) -> bool) -> Result<(), &'static str> {
-        each!(self, decode(feed, count, drafts, sampler, save, first, emit))
-    }
-}
+type Engine<'g> = Box<dyn Model + 'g>;
 
 /// The model's files: a settings file (the native text model's: shards, MTP sidecar), or a
 /// directory of shards.
@@ -84,8 +37,8 @@ fn sources(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str> 
 /// Opens the engine the model's architecture takes.
 fn open_engine<'g>(model: &'g kuno_llm::Gguf, gpu: kuno_image::engine::gpu::Gpu, positions: usize, mtp: Option<&kuno_llm::Gguf>) -> Result<Engine<'g>, &'static str> {
     match model.arch.as_str() {
-        "qwen4exp" => Qwen4Exp::with_mtp(model, gpu, positions, mtp, None).map(Engine::Qwen),
-        "glm5-next" => Glm::new(model, gpu, positions).map(Engine::Glm),
+        "qwen4exp" => Qwen4Exp::with_mtp(model, gpu, positions, mtp, None).map(|e| Box::new(e) as Engine),
+        "glm5-next" => Glm::new(model, gpu, positions).map(|e| Box::new(e) as Engine),
         _ => Err("model_architecture_unsupported"),
     }
 }
@@ -350,7 +303,8 @@ fn serve(
     } else {
         First::Any
     };
-    let drafts = engine.drafts();
+    // (Every draft the engine can take: decode drafts fewer where they do not pay.)
+    let drafts = usize::MAX;
     let result = engine.decode(&feed, request.outputs as usize, drafts, &mut sampler, Some(slot), constraint, &mut |token| {
         first.get_or_insert_with(Instant::now);
         if stops.contains(&token) {

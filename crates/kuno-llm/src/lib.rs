@@ -11,6 +11,7 @@ pub mod arch {
 }
 pub mod cpu;
 pub mod experts;
+pub mod model;
 pub mod ops;
 pub mod quant;
 pub mod sample;
