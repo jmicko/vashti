@@ -29,10 +29,7 @@ fn main() {
     };
     prof(std::env::var_os("PROFILE_PROMPT").is_some());
     let t1 = std::time::Instant::now();
-    let batch: usize = std::env::var("BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
-    for c in ids.chunks(batch) {
-        m.forward(c).expect("forward");
-    }
+    m.prompt(&ids).expect("prompt");
     let top = m.candidates().unwrap();
     eprintln!("prompt {:.1}s; top {:?}", t1.elapsed().as_secs_f64(), &top[..4]);
     prof(false);

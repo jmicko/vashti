@@ -26,6 +26,33 @@ pub const MAX_VERIFY: usize = 4;
 const GROUPS: usize = MAX_BATCH * 8;
 const ENT_OFF: usize = 1 + 3 * GROUPS;
 const WEIGHT_OFF: usize = ENT_OFF + GROUPS;
+/// Sub-batches of MAX_BATCH a pass with streamed experts takes at most (each block's host
+/// experts cross the bus once per pass: ~98 GB, about the compute of 4096 tokens).
+pub const SUBS: usize = 8;
+/// The shortest batch whose experts are streamed (shorter: the host computes its own).
+const PREFETCH_MIN: usize = 256;
+
+/// Long batches' experts on the device: per MoE block every host expert and extra copied by
+/// the copy engine into one of two slots of the extras buffer while earlier blocks compute
+/// (qwen4exp's scheme; the extras copied back after).
+/// Two extras buffers (each under 4 GB: kernels address bytes in 32 bits): slot k is the
+/// start of buffer k; bank i's extras are in buffer i % 2.
+struct Prefetch {
+    exts: [std::sync::Arc<Buffer>; 2],
+    order: Vec<Mapped>,
+    host: Vec<Vec<u32>>,
+    copied: Timeline,
+    computed: Timeline,
+    base: u64,
+}
+
+/// The buffers one sub-batch carries from block to block.
+struct Carried<'a> {
+    x: &'a Buffer,
+    coef: &'a Buffer,
+    shared: &'a Buffer,
+    eg: &'a Buffer,
+}
 /// Device memory kept free besides the experts.
 const RESERVE: u64 = 1536 << 20;
 
@@ -264,6 +291,11 @@ struct Scratch {
     iidx: Buffer,
     /// mlab's partial results (small batches).
     mpart: Buffer,
+    /// A long batch's routing grouped by expert (group.comp), its experts' gate|up and down
+    /// results per assignment.
+    lists: Buffer,
+    gpos: Buffer,
+    ppos: Buffer,
     logits: Buffer,
     top_a: Buffer,
     top_b: Buffer,
@@ -309,6 +341,11 @@ pub struct Glm<'g> {
     pub trades: usize,
     trade_tmp: Option<Buffer>,
     trade_words: usize,
+    pre: Option<Prefetch>,
+    /// Per sub-batch after the first: x, coef, shared, eg.
+    carry: Vec<[Buffer; 4]>,
+    /// Per bank: a long batch's count of each expert's choices (group.comp's).
+    usage: Vec<Mapped>,
 }
 
 impl<'g> Glm<'g> {
@@ -391,6 +428,9 @@ impl<'g> Glm<'g> {
         let out_norm = floats(&gpu, &vec("output_norm.weight")?)?;
         let t = MAX_BATCH;
         let (heads, lora, qk, used, fe) = (dm.heads, dm.kv_lora, dm.qk_head, dm.used, dm.ff_expert);
+        // Positions of a batch's grouped choices at most (group.comp pads each run to 8).
+        let lp = t * used + 8 * dm.experts;
+        let prefetch = o.qmec.is_some() && gpu.has_copy_queue() && std::env::var_os("KUNO_LLM_NO_PREFETCH").is_none();
         let s = Scratch {
             x: zeros(&gpu, t * 4 * n)?,
             mix: zeros(&gpu, t * 24)?,
@@ -414,12 +454,15 @@ impl<'g> Glm<'g> {
             iscore: zeros(&gpu, t * (max_positions / 4).max(4))?,
             iidx: zeros(&gpu, t * (dm.top_k + dm.kpool))?,
             mpart: zeros(&gpu, MAX_VERIFY * heads * 16 * 514)?,
+            lists: zeros(&gpu, 2 * dm.experts + lp + t * used)?,
+            gpos: zeros(&gpu, lp * 2 * fe)?,
+            ppos: zeros(&gpu, lp * n)?,
             logits: zeros(&gpu, dm.vocab)?,
             top_a: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
             top_b: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
         };
         let h = Host {
-            emb: gpu.mapped((t * 4 * n * 4) as u64)?,
+            emb: gpu.mapped(((if prefetch { SUBS } else { 1 }) * t * 4 * n * 4) as u64)?,
             xh: gpu.mapped((t * n * 4) as u64)?,
             route: gpu.mapped(((t * 2 * used + 4) * 4) as u64)?,
             eh: gpu.mapped((t * n * 4) as u64)?,
@@ -433,18 +476,45 @@ impl<'g> Glm<'g> {
             .map(|l| (l, Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") }))
             .collect();
         let rec = names.iter().map(|(_, n)| record_bytes(g, n)).max().transpose()?.unwrap_or(1);
+        let carry = if prefetch {
+            (1..SUBS)
+                .map(|_| -> Result<[Buffer; 4]> { Ok([zeros(&gpu, t * 4 * n)?, zeros(&gpu, t * 32)?, zeros(&gpu, t * n)?, zeros(&gpu, t * n)?]) })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let free = gpu.free_memory().unwrap_or(0).saturating_sub(RESERVE) as usize;
         let budget = std::env::var("KUNO_LLM_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20).unwrap_or(free);
-        let per = (budget / rec / names.len().max(1)).min(dm.experts);
+        let blocks_moe = names.len().max(1);
+        let per = (budget / rec / blocks_moe).min(dm.experts);
+        // With streaming: `x` of each block's residents are extras, in the extras buffer
+        // between long batches, which needs room for two slots of the most host experts a
+        // block has: blocks * x >= 2 (experts - per + x).
+        let x = if prefetch && blocks_moe > 2 { (2 * (dm.experts - per)).div_ceil(blocks_moe - 2) } else { 0 };
+        let (keep, x) = if x < per { (per - x, x) } else { (per, 0) };
+        let host_most = dm.experts - keep;
+        let half = blocks_moe.div_ceil(2);
+        let exts = if x > 0 {
+            let size = (host_most.max(half * x) * rec) as u64;
+            if size > u32::MAX as u64 {
+                return Err("model_too_large");
+            }
+            Some([std::sync::Arc::new(gpu.buffer(size)?), std::sync::Arc::new(gpu.buffer(size)?)])
+        } else {
+            None
+        };
         let banks = {
             use rayon::prelude::*;
             let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
-            let base: Vec<usize> = (0..per).collect();
+            let base: Vec<usize> = (0..keep).collect();
+            let extra: Vec<usize> = (keep..keep + x).collect();
             pool.install(|| {
                 names
                     .par_iter()
-                    .map(|(l, nm)| {
-                        let mut b = Bank::load_split(&gpu, g, nm, &base, &[], None, true)?;
+                    .enumerate()
+                    .map(|(i, (l, nm))| {
+                        let xb = exts.as_ref().map(|e| (&e[i % 2], (i / 2) * x * rec / 4));
+                        let mut b = Bank::load_split(&gpu, g, nm, &base, &extra, xb, true)?;
                         b.clamp = dm.clamp_expert[*l];
                         b.used = used;
                         Ok(b)
@@ -452,6 +522,21 @@ impl<'g> Glm<'g> {
                     .collect::<Result<Vec<_>>>()
             })?
         };
+        let pre = match &exts {
+            Some(e) => Some(Prefetch {
+                exts: [e[0].clone(), e[1].clone()],
+                order: (0..banks.len()).map(|_| gpu.mapped((dm.experts * 4) as u64)).collect::<Result<Vec<_>>>()?,
+                host: vec![Vec::new(); banks.len()],
+                copied: gpu.timeline()?,
+                computed: gpu.timeline()?,
+                base: 0,
+            }),
+            None => None,
+        };
+        let usage = (0..banks.len()).map(|_| gpu.mapped((dm.experts * 4) as u64)).collect::<Result<Vec<_>>>()?;
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            eprintln!("experts: {per} per block on the device ({keep} + {x} extras), record {} KiB, streaming {}", rec >> 10, pre.is_some());
+        }
         let timeline = gpu.timeline()?;
         let trades = std::env::var("KUNO_LLM_TRADES").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
         let trade_tmp = if trades > 0 { Some(gpu.buffer((trades * rec) as u64)?) } else { None };
@@ -479,7 +564,236 @@ impl<'g> Glm<'g> {
             trades,
             trade_tmp,
             trade_words: rec / 4,
+            pre,
+            carry,
+            usage,
         })
+    }
+
+    fn carried(&self, sub: usize) -> Carried<'_> {
+        match sub.checked_sub(1).and_then(|k| self.carry.get(k)) {
+            Some([x, coef, shared, eg]) => Carried { x, coef, shared, eg },
+            None => Carried { x: &self.s.x, coef: &self.s.coef, shared: &self.s.shared, eg: &self.s.eg },
+        }
+    }
+
+    /// Tokens one prompt pass takes at most.
+    pub fn max_pass(&self) -> usize {
+        if self.pre.is_some() { MAX_BATCH * SUBS } else { MAX_BATCH }
+    }
+
+    /// A long batch's experts of bank `bi` on the device: grouped by expert, its residents
+    /// from the bank, the rest from the slot the copy engine filled (block parity), summed
+    /// per token into `eg`.
+    fn device_experts<'a>(&'a self, p: &mut Pass<'a>, bi: usize, t: usize, eg: &'a Buffer) {
+        let (s, dm) = (&self.s, &self.dims);
+        let (Some(pf), b) = (self.pre.as_ref(), &self.banks[bi]) else { return };
+        let (rs, lp) = (2 * dm.used, MAX_BATCH * dm.used + 8 * dm.experts);
+        p.label("experts");
+        p.group(self.h.route.buffer(), &s.lists, self.usage[bi].buffer(), t, dm.used, dm.experts, rs, lp);
+        let nh = pf.host[bi].len();
+        for mode in 0..2u32 {
+            let (x, xs, y) = if mode == 0 { (&s.normed, dm.n, &s.gpos) } else { (&s.gpos, 0, &s.ppos) };
+            if let Some(w) = &b.w {
+                p.label("experts dev");
+                p.qmec(b, mode, w, &b.resident_buf, 0, b.capacity, false, x, xs, y, &s.lists, t, dm.experts, 0);
+                if nh > 0 {
+                    p.indep();
+                }
+            }
+            if nh > 0 {
+                p.label("experts host");
+                p.qmec(b, mode, &pf.exts[bi % 2], pf.order[bi].buffer(), 0, nh, false, x, xs, y, &s.lists, t, dm.experts, 0);
+            }
+        }
+        p.ecomb(&s.ppos, eg, self.h.route.buffer(), &s.lists, dm.n, dm.used, t, rs, dm.experts, lp);
+    }
+
+    /// Reads a prompt: passes of up to `max_pass` tokens.
+    pub fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        for chunk in tokens.chunks(self.max_pass()) {
+            if self.pre.is_some() && chunk.len() >= PREFETCH_MIN {
+                self.forward_device(chunk)?;
+            } else {
+                for c in chunk.chunks(MAX_BATCH) {
+                    self.forward(c)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A long batch entirely on the device, its host experts streamed on the copy engine:
+    /// sub-batches of MAX_BATCH, block-major (a block's experts copied once for all).
+    fn forward_device(&mut self, tokens: &[u32]) -> Result<()> {
+        let t = tokens.len();
+        let dm = self.dims.clone();
+        let n = dm.n;
+        if t > self.max_pass() || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= dm.vocab) {
+            return Err("native_context_exceeded");
+        }
+        let nsub = t.div_ceil(MAX_BATCH);
+        let subs: Vec<(usize, usize)> = (0..nsub)
+            .map(|k| {
+                let a = k * t / nsub;
+                (a, (k + 1) * t / nsub - a)
+            })
+            .collect();
+        let mut row = vec![0f32; n];
+        for (k, &(a, len)) in subs.iter().enumerate() {
+            let mut emb = Vec::with_capacity(len * 4 * n);
+            for &tok in &tokens[a..a + len] {
+                self.g.rows("token_embd.weight", tok as usize, 1)?.decode_row(0, &mut row)?;
+                for _ in 0..4 {
+                    emb.extend_from_slice(&row);
+                }
+            }
+            self.gpu.write_mapped(&self.h.emb, (k * MAX_BATCH * 4 * n * 4) as u64, &emb)?;
+        }
+        // Pending trades first, alone: the copy engine reads host slots they rewrite.
+        if !self.pending.is_empty() {
+            let mut p = Pass::new(&self.o);
+            crate::experts::record_trades(&mut p, &self.banks, &self.pending, self.trade_tmp.as_ref(), self.trade_words);
+            p.run(&self.gpu)?;
+            drop(p);
+            self.pending.clear();
+        }
+        // Every bank's streamed experts: host and extras.
+        if let Some(pf) = self.pre.as_mut() {
+            for (i, b) in self.banks.iter().enumerate() {
+                pf.host[i] = (0..dm.experts as u32).filter(|&e| b.slot[e as usize] == u32::MAX || b.slot[e as usize] as usize >= b.capacity).collect();
+                let mut words = pf.host[i].clone();
+                words.resize(dm.experts, u32::MAX);
+                let f: Vec<f32> = words.iter().map(|w| f32::from_bits(*w)).collect();
+                self.gpu.write_mapped(&pf.order[i], 0, &f)?;
+            }
+        }
+        let pos = self.pos;
+        let blocks = dm.layers;
+        let mut passes = Vec::with_capacity(blocks * nsub + 1);
+        // Per pass: (bank, first of the block, last of the block) for MoE blocks.
+        let mut tags: Vec<Option<(usize, bool, bool)>> = Vec::new();
+        for l in 0..blocks {
+            let bank = match &self.blocks[l].ffn {
+                Ffn::Moe { bank, .. } => Some(*bank),
+                Ffn::Dense { .. } => None,
+            };
+            for (k, &(a, len)) in subs.iter().enumerate() {
+                passes.push(self.record(l, pos + a, len, 0, k, true)?);
+                tags.push(bank.map(|b| (b, k == 0, k + 1 == nsub)));
+            }
+        }
+        let (a, len) = subs[nsub - 1];
+        passes.push(self.record(blocks, pos + a, len, 0, nsub - 1, true)?);
+        tags.push(None);
+        let pf = self.pre.as_ref().ok_or("native_worker_failed")?;
+        let nb = self.banks.len();
+        // Bank b's copy: runs of consecutive host slots within an arena chunk, into slot b % 2.
+        let copy = |b: usize, waits: &[(&Timeline, u64)]| -> Result<kuno_image::engine::gpu::Copying> {
+            let bank = &self.banks[b];
+            let rec = (bank.rec_words * 4) as u64;
+            let mut runs: Vec<Vec<(u64, u64, u64)>> = vec![Vec::new(); bank.arena.len()];
+            let host = &pf.host[b];
+            let hs = |k: usize| bank.hslot[host[k] as usize] as usize;
+            let mut k = 0;
+            while k < host.len() {
+                let h = hs(k);
+                let c = h / bank.per_chunk;
+                let mut m = 1;
+                while k + m < host.len() && hs(k + m) == h + m && (h + m) / bank.per_chunk == c {
+                    m += 1;
+                }
+                runs[c].push((((h % bank.per_chunk) as u64) * rec, k as u64 * rec, m as u64 * rec));
+                k += m;
+            }
+            let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = bank.arena.iter().zip(&runs).map(|(a, r)| (a.buffer(), &*pf.exts[b % 2], r.as_slice())).collect();
+            // SAFETY: the arenas and the extras buffer outlive the copy (waited for below);
+            // the slot's earlier reader is waited for on the device.
+            unsafe { self.gpu.copy_regions_begin(&list, waits, &[(&pf.copied, pf.base + b as u64 + 1)]) }
+        };
+        let mut pending = Vec::with_capacity(passes.len());
+        let mut copies = Vec::new();
+        let mut result = Ok(());
+        let mut started = 0;
+        for (i, p) in passes.iter().enumerate() {
+            let submitted = match tags[i] {
+                Some((b, first, last)) => {
+                    // Copies run two banks ahead of the passes.
+                    let mut ok = Ok(());
+                    if first {
+                        while started < nb && started < b + 2 {
+                            let w = started.checked_sub(2).map(|k| (&pf.computed, pf.base + k as u64 + 1));
+                            let ws: Vec<(&Timeline, u64)> = w.into_iter().collect();
+                            match copy(started, &ws) {
+                                Ok(x) => copies.push(x),
+                                Err(e) => ok = Err(e),
+                            }
+                            started += 1;
+                        }
+                    }
+                    ok.and_then(|_| {
+                        let v = pf.base + b as u64 + 1;
+                        let waits = [(&pf.copied, v)];
+                        let signals = [(&pf.computed, v)];
+                        // SAFETY: the buffers are the engine's; every pass is waited for below.
+                        unsafe { p.submit_signal(&self.gpu, if first { &waits[..] } else { &[] }, if last { &signals[..] } else { &[] }) }
+                    })
+                }
+                // SAFETY: as above.
+                None => unsafe { p.submit(&self.gpu, &[]) },
+            };
+            match submitted {
+                Ok(x) => pending.push(x),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        for x in pending {
+            if let Err(e) = x.wait() {
+                result = Err(e);
+            }
+        }
+        for x in copies {
+            if let Err(e) = x.wait() {
+                result = Err(e);
+            }
+        }
+        // The extras back (the streaming overwrote them).
+        if result.is_ok() {
+            let mut lists: std::collections::BTreeMap<(usize, usize), Vec<(u64, u64, u64)>> = Default::default();
+            for (i, b) in self.banks.iter().enumerate() {
+                let rec = (b.rec_words * 4) as u64;
+                for j in 0..b.extra {
+                    let e = b.resident[b.capacity + j];
+                    let Some((c, at)) = b.host_at(e) else { continue };
+                    lists.entry((i, c)).or_default().push(((at * 4) as u64, ((b.xoff + j * b.rec_words) * 4) as u64, rec));
+                }
+            }
+            let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = lists.iter().map(|(&(i, c), r)| (self.banks[i].arena[c].buffer(), &*pf.exts[i % 2], r.as_slice())).collect();
+            // SAFETY: every pass is done; nothing reads the extras until this is waited for.
+            if let Err(e) = unsafe { self.gpu.copy_regions_begin(&list, &[], &[]) }.and_then(|x| x.wait()) {
+                result = Err(e);
+            }
+        }
+        drop(passes);
+        if let Some(pf) = self.pre.as_mut() {
+            pf.base += nb as u64;
+        }
+        result?;
+        self.pos += t;
+        self.history.extend_from_slice(tokens);
+        for (bank, u) in self.banks.iter_mut().zip(&self.usage) {
+            let mut counts = vec![0f32; dm.experts];
+            self.gpu.read_mapped(u, 0, &mut counts)?;
+            let counts: Vec<u32> = counts.iter().map(|v| v.to_bits()).collect();
+            bank.note_counts(&counts, subs[nsub - 1].1);
+        }
+        if self.trade_tmp.is_some() {
+            crate::experts::plan_trades(&mut self.banks, &mut self.pending, &mut self.turn, self.trades);
+        }
+        Ok(())
     }
 
     pub fn position(&self) -> usize {
@@ -492,55 +806,62 @@ impl<'g> Glm<'g> {
     }
 
     /// Mixer `m` over token rows of the streams: coef and the sublayer's normed input.
-    fn mix<'a>(&'a self, p: &mut Pass<'a>, m: &'a Mixer, t: usize) {
+    fn mix<'a>(&'a self, p: &mut Pass<'a>, m: &'a Mixer, t: usize, sub: usize) {
         let (s, n) = (&self.s, self.dims.n);
+        let c = self.carried(sub);
         p.label("hc");
-        p.mvt(&m.f, &s.x, 0, 4 * n, &s.mix, 0, 24, t);
-        p.op(&self.k.mix, vec![&s.mix, &s.x, &m.params, &m.norm, &s.coef, &s.normed], vec![n as u32, self.dims.sinkhorn as u32, f(self.dims.eps), f(self.dims.hc_eps)], [t as u32, 1, 1]);
+        p.mvt(&m.f, c.x, 0, 4 * n, &s.mix, 0, 24, t);
+        p.op(&self.k.mix, vec![&s.mix, c.x, &m.params, &m.norm, c.coef, &s.normed], vec![n as u32, self.dims.sinkhorn as u32, f(self.dims.eps), f(self.dims.hc_eps)], [t as u32, 1, 1]);
     }
 
     /// The mixer after a sublayer: streams += its output (o1 + o2 + o3).
-    fn post<'a>(&'a self, p: &mut Pass<'a>, o1: &'a Buffer, o2: &'a Buffer, o3: &'a Buffer, t: usize) {
-        let (s, n) = (&self.s, self.dims.n);
+    fn post<'a>(&'a self, p: &mut Pass<'a>, o1: &'a Buffer, o2: &'a Buffer, o3: &'a Buffer, t: usize, sub: usize) {
+        let n = self.dims.n;
+        let c = self.carried(sub);
         p.label("hc");
-        p.op(&self.k.post, vec![&s.x, &s.coef, o1, o2, o3], vec![n as u32, n as u32, n as u32], [(n as u32).div_ceil(256), t as u32, 1]);
+        p.op(&self.k.post, vec![c.x, c.coef, o1, o2, o3], vec![n as u32, n as u32, n as u32], [(n as u32).div_ceil(256), t as u32, 1]);
     }
 
     /// Block `l`'s head pass (or the output, l == layers), starting with the previous block's
     /// FFN sum and ending with the router's choice (`seq` published after it) and the shared
     /// expert; with at most MAX_VERIFY tokens the device's experts follow (reading the route
     /// themselves), else they are `record_experts`' pass (after the host's lists).
-    fn record(&self, l: usize, pos: usize, t: usize, seq: u32) -> Result<Pass<'_>> {
+    fn record(&self, l: usize, pos: usize, t: usize, seq: u32, sub: usize, dev: bool) -> Result<Pass<'_>> {
         let (s, dm) = (&self.s, &self.dims);
+        let c = self.carried(sub);
         let n = dm.n;
         let mut p = Pass::new(&self.o);
         if l == 0 {
             p.label("misc");
-            p.copy(4 * n * t, 1, self.h.emb.buffer(), 0, 0, &s.x, 0, 0);
+            p.copy(4 * n * t, 1, self.h.emb.buffer(), sub * MAX_BATCH * 4 * n, 0, c.x, 0, 0);
         } else {
             // The previous block's FFN: shared (or dense) + the device's and host's experts.
             let moe = matches!(self.blocks[l - 1].ffn, Ffn::Moe { .. });
-            let (o2, o3) = if moe { (&s.eg, self.h.eh.buffer()) } else { (&s.zero, &s.zero) };
-            self.post(&mut p, &s.shared, o2, o3, t);
+            let (o2, o3) = match (moe, dev) {
+                (true, false) => (c.eg, self.h.eh.buffer()),
+                (true, true) => (c.eg, &s.zero),
+                _ => (&s.zero, &s.zero),
+            };
+            self.post(&mut p, c.shared, o2, o3, t, sub);
         }
         if l == dm.layers {
             p.label("output");
-            p.op(&self.k.fin, vec![&s.x, &self.out_norm, &s.normed], vec![n as u32, f(dm.eps)], [1, 1, t as u32]);
+            p.op(&self.k.fin, vec![c.x, &self.out_norm, &s.normed], vec![n as u32, f(dm.eps)], [1, 1, t as u32]);
             p.mv_large(&self.output, &s.normed, (t - 1) * n, &s.logits, 0);
             p.topk(&s.logits, 0, dm.vocab, TOP_CANDIDATES, &s.top_a, &s.top_b, self.h.logits.buffer(), 0);
             return Ok(p);
         }
         let b = &self.blocks[l];
-        self.mix(&mut p, &b.attn_mix, t);
+        self.mix(&mut p, &b.attn_mix, t, sub);
         self.attention(&mut p, &b.attention, pos, t);
-        self.post(&mut p, &s.blk, &s.zero, &s.zero, t);
-        self.mix(&mut p, &b.ffn_mix, t);
+        self.post(&mut p, &s.blk, &s.zero, &s.zero, t, sub);
+        self.mix(&mut p, &b.ffn_mix, t, sub);
         match &b.ffn {
             Ffn::Dense { gu, down } => {
                 p.label("dense");
                 p.mvt(gu, &s.normed, 0, n, &s.gu, 0, 2 * dm.ff, t);
                 p.glu(&s.gu, &s.act, dm.ff, t, dm.clamp_shared[l]);
-                p.mvt(down, &s.act, 0, dm.ff, &s.shared, 0, n, t);
+                p.mvt(down, &s.act, 0, dm.ff, c.shared, 0, n, t);
             }
             Ffn::Moe { router, bias, gu, down, bank } => {
                 let rs = 2 * dm.used;
@@ -557,12 +878,15 @@ impl<'g> Glm<'g> {
                 let fs = gu.rows / 2;
                 p.mvt(gu, &s.normed, 0, n, &s.gu, 0, 2 * fs, t);
                 p.glu(&s.gu, &s.act, fs, t, dm.clamp_shared[l]);
-                p.mvt(down, &s.act, 0, fs, &s.shared, 0, n, t);
-                if t <= MAX_VERIFY {
+                p.mvt(down, &s.act, 0, fs, c.shared, 0, n, t);
+                if dev {
+                    // Every expert on the device: its own and the host's streamed in.
+                    self.device_experts(&mut p, *bank, t, c.eg);
+                } else if t <= MAX_VERIFY {
                     // The device's experts read the router's choice themselves.
                     p.label("experts");
                     let bank = &self.banks[*bank];
-                    p.moe_tokens(bank, &s.normed, 0, n, self.h.route.buffer(), 0, rs, &s.gu, &s.act, &s.eg, 0, n, dm.used, t, Some(&s.part));
+                    p.moe_tokens(bank, &s.normed, 0, n, self.h.route.buffer(), 0, rs, &s.gu, &s.act, c.eg, 0, n, dm.used, t, Some(&s.part));
                 }
             }
         }
@@ -724,7 +1048,7 @@ impl<'g> Glm<'g> {
             passes.push((p, base));
         }
         for l in 0..=blocks {
-            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0))?, base + 2 * l as u64));
+            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), 0, false)?, base + 2 * l as u64));
             if !single && l < blocks {
                 if let Ffn::Moe { bank, .. } = &self.blocks[l].ffn {
                     passes.push((self.record_experts(*bank, t), base + 2 * l as u64 + 1));
