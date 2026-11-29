@@ -562,6 +562,11 @@ impl<'g> Qwen4Exp<'g> {
             .zip(&resident)
             .map(|(n, r)| Bank::load_with(&gpu, g, n, r))
             .collect::<Result<Vec<_>>>()?;
+        // The expert kernels of the banks' formats, made now (not mid-prompt).
+        for b in &banks {
+            let _ = o.qmec_kind(b.gkind.gguf_id());
+            let _ = o.qmec_kind(b.dkind.gguf_id());
+        }
         Ok(Self {
             out_hc,
             output,

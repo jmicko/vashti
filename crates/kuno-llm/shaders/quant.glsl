@@ -505,3 +505,76 @@ void dequant32(uint kind, uint wb, uint ib, out vec4 v[8]) {
     }
     for (uint k = 0u; k < 8u; k++) v[k] = vec4(0.0);
 }
+
+// Values [8j, 8j + 8) of the block at byte wb, as two vec4s: one group a lane decodes beside
+// its neighbours' (lanes reading one block's bytes together). IQ4NLV: the IQ4_NL table (a
+// kernel may define it in shared memory).
+#ifndef IQ4NLV
+#define IQ4NLV IQ4NL
+#endif
+vec4 iq4(uint u) { return vec4(IQ4NLV[u & 15u], IQ4NLV[(u >> 8) & 15u], IQ4NLV[(u >> 16) & 15u], IQ4NLV[(u >> 24) & 15u]); }
+void dequant8(uint kind, uint wb, uint j, out vec4 v0, out vec4 v1) {
+    switch (kind) {
+    case K_IQ2_S: {
+        uint ib = j / 4u, o = j % 4u;
+        uint sc = u8at(wb, 74u + ib), qh = u8at(wb, 66u + ib);
+        uint idx = u8at(wb, 2u + ib * 4u + o) | ((qh << (8u - 2u * o)) & 0x300u);
+        uint sg = u8at(wb, 34u + ib * 4u + o);
+        float f = h16(wb, 0u) * 0.25 * (0.5 + float(o < 2u ? (sc & 15u) : (sc >> 4)));
+        v0 = bytes4(grid2[2u * idx]) * signs4(sg) * f;
+        v1 = bytes4(grid2[2u * idx + 1u]) * signs4(sg >> 4) * f;
+        return;
+    }
+    case K_IQ3_S: {
+        uint ib = j / 4u, o = j % 4u;
+        uint high = u8at(wb, 66u + ib);
+        uint sub = (u8at(wb, 106u + ib / 2u) >> (4u * (ib % 2u))) & 15u;
+        float d = h16(wb, 0u) * float(1u + 2u * sub);
+        uint first = 2u + ib * 8u + o * 2u;
+        uint a = grid3s[u8at(wb, first) | ((high << (8u - 2u * o)) & 256u)];
+        uint b = grid3s[u8at(wb, first + 1u) | ((high << (7u - 2u * o)) & 256u)];
+        uint sg = u8at(wb, 74u + ib * 4u + o);
+        v0 = bytes4(a) * signs4(sg) * d;
+        v1 = bytes4(b) * signs4(sg >> 4) * d;
+        return;
+    }
+    case K_IQ3_XXS: {
+        uint ib = j / 4u, l = j % 4u;
+        uint word = u32at(wb, 66u + 4u * ib);
+        float d = h16(wb, 0u) * (0.5 + float(word >> 28)) * 0.5;
+        uint code = (word >> (7u * l)) & 127u;
+        uint sg = code | ((bitCount(code) & 1u) << 7);
+        v0 = bytes4(grid3x[u8at(wb, 2u + ib * 8u + 2u * l)]) * signs4(sg) * d;
+        v1 = bytes4(grid3x[u8at(wb, 3u + ib * 8u + 2u * l)]) * signs4(sg >> 4) * d;
+        return;
+    }
+    case K_IQ4_XS: {
+        uint ib = j / 4u, g = j % 4u;
+        uint sh = u16at(wb, 2u);
+        uint sl = (u8at(wb, 4u + ib / 2u) >> (4u * (ib % 2u))) & 15u;
+        float d = h16(wb, 0u) * float(int(sl | (((sh >> (2u * ib)) & 3u) << 4)) - 32);
+        uint q = 2u * (g % 2u), s = g < 2u ? 0u : 4u;
+        v0 = iq4(u32at(wb, 4u * (2u + ib * 4u + q)) >> s) * d;
+        v1 = iq4(u32at(wb, 4u * (2u + ib * 4u + q + 1u)) >> s) * d;
+        return;
+    }
+    case K_IQ4_NL: {
+        float d = h16(wb, 0u);
+        uint q = 2u * (j % 2u), s = j < 2u ? 0u : 4u;
+        v0 = iq4(u32at(wb, 2u + 4u * q) >> s) * d;
+        v1 = iq4(u32at(wb, 2u + 4u * (q + 1u)) >> s) * d;
+        return;
+    }
+    case K_Q2_0: {
+        float d = h16(wb, 0u);
+        uint c0 = u8at(wb, 2u + 2u * j), c1 = u8at(wb, 3u + 2u * j);
+        v0 = (vec4(c0 & 3u, (c0 >> 2) & 3u, (c0 >> 4) & 3u, c0 >> 6) - 1.0) * d;
+        v1 = (vec4(c1 & 3u, (c1 >> 2) & 3u, (c1 >> 4) & 3u, c1 >> 6) - 1.0) * d;
+        return;
+    }
+    }
+    vec4 v[8];
+    dequant32(kind, wb, j / 4u, v);
+    v0 = v[2u * (j % 4u)];
+    v1 = v[2u * (j % 4u) + 1u];
+}

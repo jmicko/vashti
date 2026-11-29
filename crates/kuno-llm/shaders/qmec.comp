@@ -1,11 +1,10 @@
 // The routed experts of a batch on cooperative matrices (Xe2 8x16x16 halves, f32 sums), any
 // GGUF formats (quant.glsl), from one source of expert records (the device's bank, or a
-// host-visible arena chunk read across the bus): workgroup (x, y, z) takes rows [128x, +128)
+// staged copy): workgroup (x, y, z) takes rows [128x, +128)
 // of expert order[y] (record y of the source) and its assignments [64z, +64) (lists:
 // group.comp's). With `host`, experts held on the device (slot[e] set) are skipped.
-// Per step of up to 256 columns the 128 rows' bytes are copied to shared memory (one
-// contiguous run per row, so reads across the bus stay sequential), then decoded 32 values at
-// a time beside the assignments' inputs (as halves).
+// Per 128 columns the rows are decoded 8 values a lane, 16 lanes to a row (one block's bytes
+// read together), beside the assignments' inputs, as halves in shared memory.
 // mode 0: gate|up rows 2ff of cols d; x = the token's input (rows x_stride apart).
 // mode 1: down rows d of cols ff; x = the SwiGLU of the gate|up results at the position.
 // y at position * rows (rows of positions past the count, up to a multiple of 8, get zeros).
@@ -20,10 +19,18 @@
 spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], 4459, 16);
 
 layout(local_size_x = 256) in;
+// The weights' format, fixed per pipeline (only its decoding is compiled).
+layout(constant_id = 0) const uint KIND = 0u;
 layout(set = 0, binding = 0) readonly buffer Weights { uint wg[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
-layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };
+layout(set = 0, binding = 3) readonly buffer Tables { uint tgrid2[2048]; uint tgrid3s[512]; uint tgrid3x[256]; };
+// The format's grid in shared memory (loaded once per workgroup; others get one word).
+shared uint grid2[KIND == 22u ? 2048 : 1];
+shared uint grid3s[KIND == 21u ? 512 : 1];
+shared uint grid3x[KIND == 18u ? 256 : 1];
+shared float iq4s[16];
+#define IQ4NLV iq4s
 layout(set = 0, binding = 4) readonly buffer Order { uint order[]; };
 layout(set = 0, binding = 5) readonly buffer Lists { uint lists[]; };
 layout(set = 0, binding = 6) readonly buffer Slot { uint slot[]; };
@@ -33,14 +40,13 @@ layout(push_constant) uniform Constants {
 } p;
 
 // quant.glsl decodes from `w`: here the shared copy of the rows.
-#define ROW_WORDS 72u
-shared uint ws[128u * ROW_WORDS];
-#define WRD(i) ws[i]
-#define WRD4(i) uvec4(ws[4u * (i)], ws[4u * (i) + 1u], ws[4u * (i) + 2u], ws[4u * (i) + 3u])
+// Decoded straight from the weights (device memory; the caches serve the rows' reuse).
+#define WRD(i) wg[i]
+#define WRD4(i) uvec4(wg[4u * (i)], wg[4u * (i) + 1u], wg[4u * (i) + 2u], wg[4u * (i) + 3u])
 #include "quant.glsl"
 
-shared uvec4 sa[256];
-shared uvec4 sb[512];
+shared uvec4 sa[1024];
+shared uvec4 sb[2048];
 
 #define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
 #define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -58,94 +64,85 @@ void main() {
     uint start = gl_WorkGroupID.z * 64u;
     if (start >= count) return;
     uint first = lists[p.experts + e];
+    if (KIND == 22u) for (uint i = gl_LocalInvocationIndex; i < 2048u; i += 256u) grid2[i] = tgrid2[i];
+    if (KIND == 21u) for (uint i = gl_LocalInvocationIndex; i < 512u; i += 256u) grid3s[i] = tgrid3s[i];
+    if (KIND == 18u) for (uint i = gl_LocalInvocationIndex; i < 256u; i += 256u) grid3x[i] = tgrid3x[i];
     uint lane = gl_LocalInvocationIndex, sg = gl_SubgroupID;
+    if (lane < 16u) iq4s[lane] = IQ4NL[lane];
     uint r0 = gl_WorkGroupID.x * 128u;
     uint rows = p.mode == 0u ? 2u * p.ff : p.d;
     uint cols = p.mode == 0u ? p.d : p.ff;
-    uint bv = block_values(p.kind), bb = block_bytes(p.kind);
+    uint bv = block_values(KIND), bb = block_bytes(KIND);
     uint rb = cols / bv * bb;
     uint rec = (p.rec_base + gl_WorkGroupID.y * p.rec_words) * 4u;
-    // Lanes 128..255: assignment at (32 inputs per pair of lanes: half ah of them).
-    uint at = (lane - 128u) / 2u, ah = lane % 2u;
-    bool ain = lane >= 128u && start + at < count;
-    uint pos = first + start + at;
-    uint abase = 0u;
-    if (ain) {
-        if (p.mode == 0u) abase = (lists[2u * p.experts + pos] / p.used) * p.x_stride / 4u;
-        else abase = pos * 2u * p.ff / 4u;
+    // Per step of 128 columns: lane decodes 8 values (group g = lane % 16) of rows
+    // lane / 16 + 16 i, and loads 8 inputs (group g) of assignments lane / 16 + 16 i.
+    uint g = lane % 16u, lr = lane / 16u;
+    uint row0[8];
+    for (uint i = 0u; i < 8u; i++) {
+        uint gr = min(r0 + lr + 16u * i, rows - 1u);
+        row0[i] = rec + (p.mode == 0u ? (gr < p.ff ? gr * rb : p.up_off * 4u + (gr - p.ff) * rb)
+                                      : p.down_off * 4u + gr * rb);
+    }
+    uint abase[4];
+    for (uint i = 0u; i < 4u; i++) {
+        uint at = lr + 16u * i;
+        abase[i] = 0xffffffffu;
+        if (start + at < count) {
+            uint pos = first + start + at;
+            abase[i] = p.mode == 0u ? (lists[2u * p.experts + pos] / p.used) * p.x_stride / 4u : pos * 2u * p.ff / 4u;
+        }
     }
     uint tg = sg / 8u, rg = sg % 8u;
     C c0 = C(0.0), c1 = C(0.0), c2 = C(0.0), c3 = C(0.0);
     A a0, a1, a2, a3;
     B b;
-    for (uint k0 = 0u; k0 < cols; k0 += 256u) {
-        uint n = min(256u, cols - k0);
-        uint run = n / bv * bb;
-        barrier();
-        // Row i's run of bytes: its start rounded down to a word; the first byte's offset
-        // within it is the same for every row only when rb is a multiple of 4 (else per row).
-        for (uint i = lane; i < 128u * ROW_WORDS; i += 256u) {
-            uint r = i / ROW_WORDS, wi = i % ROW_WORDS;
-            uint gr = r0 + r;
-            uint byte0 = rec + (p.mode == 0u ? (gr < p.ff ? gr * rb : p.up_off * 4u + (gr - p.ff) * rb)
-                                             : p.down_off * 4u + gr * rb) + k0 / bv * bb;
-            uint w0 = byte0 >> 2;
-            if (wi * 4u < run + 4u && gr < rows) ws[i] = wg[w0 + wi];
+    barrier();
+    for (uint k0 = 0u; k0 < cols; k0 += 128u) {
+        uint kv = k0 + 8u * g;
+        uint boff = (kv / bv) * bb, j = (kv % bv) / 8u;
+        uvec4 dw[8];
+        for (uint i = 0u; i < 8u; i++) {
+            vec4 v0, v1;
+            dequant8(KIND, row0[i] + boff, j, v0, v1);
+            dw[i] = pack8(v0, v1);
+        }
+        uvec4 xw[4];
+        for (uint i = 0u; i < 4u; i++) {
+            vec4 v0 = vec4(0.0), v1 = vec4(0.0);
+            if (abase[i] != 0xffffffffu) {
+                uint xi = abase[i] + kv / 4u;
+                v0 = x[xi]; v1 = x[xi + 1u];
+                if (p.mode == 1u) {
+                    uint xj = xi + p.ff / 4u;
+                    v0 = v0 / (1.0 + exp(-v0)) * x[xj];
+                    v1 = v1 / (1.0 + exp(-v1)) * x[xj + 1u];
+                }
+            }
+            xw[i] = pack8(v0, v1);
         }
         barrier();
-        for (uint part = 0u; part < n / 32u; part++) {
-            uint k = k0 + part * 32u;
-            uvec4 d0, d1, d2, d3;
-            if (lane < 128u) {
-                uint gr = r0 + lane;
-                uint byte0 = rec + (p.mode == 0u ? (gr < p.ff ? gr * rb : p.up_off * 4u + (gr - p.ff) * rb)
-                                                 : p.down_off * 4u + gr * rb) + k0 / bv * bb;
-                uint sbyte = lane * ROW_WORDS * 4u + (byte0 & 3u);
-                uint parts = bv / 32u;
-                vec4 v[8];
-                dequant32(p.kind, sbyte + (part / parts) * bb, part % parts, v);
-                d0 = pack8(v[0], v[1]); d1 = pack8(v[2], v[3]); d2 = pack8(v[4], v[5]); d3 = pack8(v[6], v[7]);
-            } else {
-                vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
-                if (ain) {
-                    uint i = abase + k / 4u + ah * 4u;
-                    v0 = x[i]; v1 = x[i + 1u]; v2 = x[i + 2u]; v3 = x[i + 3u];
-                    if (p.mode == 1u) {
-                        uint j = i + p.ff / 4u;
-                        vec4 u0 = x[j], u1 = x[j + 1u], u2 = x[j + 2u], u3 = x[j + 3u];
-                        v0 = v0 / (1.0 + exp(-v0)) * u0;
-                        v1 = v1 / (1.0 + exp(-v1)) * u1;
-                        v2 = v2 / (1.0 + exp(-v2)) * u2;
-                        v3 = v3 / (1.0 + exp(-v3)) * u3;
-                    }
-                }
-                d0 = pack8(v0, v1); d1 = pack8(v2, v3);
-            }
-            barrier();
-            if (lane < 128u) {
-                sb[lane * 4u] = d0; sb[lane * 4u + 1u] = d1; sb[lane * 4u + 2u] = d2; sb[lane * 4u + 3u] = d3;
-            } else {
-                sa[at * 4u + ah * 2u] = d0; sa[at * 4u + ah * 2u + 1u] = d1;
-            }
-            barrier();
-            for (uint kk = 0u; kk < 2u; kk++) {
-                uint ao = tg * 32u * 4u + kk * 2u;
-                coopMatLoad(a0, sa, ao, 4, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(a1, sa, ao + 32u, 4, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(a2, sa, ao + 64u, 4, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(a3, sa, ao + 96u, 4, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b, sb, rg * 16u * 4u + kk * 2u, 4, gl_CooperativeMatrixLayoutColumnMajor);
-                c0 = coopMatMulAdd(a0, b, c0);
-                c1 = coopMatMulAdd(a1, b, c1);
-                c2 = coopMatMulAdd(a2, b, c2);
-                c3 = coopMatMulAdd(a3, b, c3);
-            }
+        for (uint i = 0u; i < 8u; i++) sb[(lr + 16u * i) * 16u + g] = dw[i];
+        for (uint i = 0u; i < 4u; i++) sa[(lr + 16u * i) * 16u + g] = xw[i];
+        barrier();
+        for (uint kk = 0u; kk < 8u; kk++) {
+            uint ao = tg * 32u * 16u + kk * 2u;
+            coopMatLoad(a0, sa, ao, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, sa, ao + 128u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a2, sa, ao + 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a3, sa, ao + 384u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, sb, rg * 16u * 16u + kk * 2u, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            c0 = coopMatMulAdd(a0, b, c0);
+            c1 = coopMatMulAdd(a1, b, c1);
+            c2 = coopMatMulAdd(a2, b, c2);
+            c3 = coopMatMulAdd(a3, b, c3);
         }
     }
-    uint j = start + tg * 32u;
-    uint o = (first + j) * rows + r0 + rg * 16u, st = rows;
-    if (j < count) coopMatStore(c0, y, o, st, gl_CooperativeMatrixLayoutRowMajor);
-    if (j + 8u < count) coopMatStore(c1, y, o + 8u * st, st, gl_CooperativeMatrixLayoutRowMajor);
-    if (j + 16u < count) coopMatStore(c2, y, o + 16u * st, st, gl_CooperativeMatrixLayoutRowMajor);
-    if (j + 24u < count) coopMatStore(c3, y, o + 24u * st, st, gl_CooperativeMatrixLayoutRowMajor);
+    if (r0 + rg * 16u >= rows) return;
+    uint jj = start + tg * 32u;
+    uint o = (first + jj) * rows + r0 + rg * 16u, st = rows;
+    if (jj < count) coopMatStore(c0, y, o, st, gl_CooperativeMatrixLayoutRowMajor);
+    if (jj + 8u < count) coopMatStore(c1, y, o + 8u * st, st, gl_CooperativeMatrixLayoutRowMajor);
+    if (jj + 16u < count) coopMatStore(c2, y, o + 16u * st, st, gl_CooperativeMatrixLayoutRowMajor);
+    if (jj + 24u < count) coopMatStore(c3, y, o + 24u * st, st, gl_CooperativeMatrixLayoutRowMajor);
 }

@@ -41,6 +41,8 @@ pub struct Ops {
     pub dummy: Buffer,
     /// llama.cpp kernels for few-token batches, by (type, columns), made on first use.
     ggml: std::sync::Mutex<std::collections::HashMap<(u32, u32), &'static Kernel>>,
+    /// qmec per weight format (a specialization constant).
+    qmec_kinds: std::sync::Mutex<std::collections::HashMap<u32, &'static Kernel>>,
     gpu: Gpu,
 }
 
@@ -56,6 +58,18 @@ impl Ops {
         let k = self.gpu.kernel_spec(spv, 5, 15, None, &[64, 2, cols]).ok()?;
         let k: &'static Kernel = Box::leak(Box::new(k));
         map.insert((kind, cols), k);
+        Some(k)
+    }
+    /// qmec compiled for one weight format.
+    pub fn qmec_kind(&self, kind: u32) -> Option<&'static Kernel> {
+        self.qmec.as_ref()?;
+        let mut map = self.qmec_kinds.lock().ok()?;
+        if let Some(k) = map.get(&kind) {
+            return Some(k);
+        }
+        let k = self.gpu.kernel_spec(include_bytes!("../shaders/qmec.spv"), 7, 13, Some(16), &[kind]).ok()?;
+        let k: &'static Kernel = Box::leak(Box::new(k));
+        map.insert(kind, k);
         Some(k)
     }
     pub fn new(gpu: &Gpu) -> Result<Self> {
@@ -99,6 +113,7 @@ impl Ops {
             ggml_q6k: gpu.kernel_spec(include_bytes!("../shaders/ggml-spv/mv_q6_k.spv"), 5, 15, Some(16), &[16, GGML_ROWS, 1])?,
             dummy: gpu.buffer(16)?,
             ggml: Default::default(),
+            qmec_kinds: Default::default(),
             gpu: gpu.clone(),
         })
     }
@@ -744,8 +759,8 @@ impl<'a> Pass<'a> {
         experts: usize,
         rec_base: usize,
     ) {
-        let Some(k) = &self.o.qmec else { return };
         let kind = if mode == 0 { bank.gkind } else { bank.dkind }.gguf_id();
+        let Some(k) = self.o.qmec_kind(kind) else { return };
         let rows = if mode == 0 { 2 * bank.ff } else { bank.d };
         self.push(
             k,
