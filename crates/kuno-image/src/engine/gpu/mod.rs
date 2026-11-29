@@ -74,6 +74,9 @@ struct Core {
     /// each other with `Timeline`s.
     side: Option<(u32, vk::Queue, vk::CommandPool)>,
     families: Vec<u32>,
+    /// Compiled kernels kept for reuse (`seed_pipeline_cache`, `pipeline_cache_data`): code
+    /// only. Null until seeded.
+    pipeline_cache: std::sync::Mutex<vk::PipelineCache>,
     /// Unsignaled fences for reuse: creating one costs about 250 us on NVIDIA's driver,
     /// far more than the submission it guards.
     fences: std::sync::Mutex<Vec<vk::Fence>>,
@@ -121,6 +124,11 @@ impl Drop for Core {
             }
             if let Some((_, _, pool)) = &self.side {
                 self.device.destroy_command_pool(*pool, None);
+            }
+            if let Ok(cache) = self.pipeline_cache.get_mut()
+                && *cache != vk::PipelineCache::null()
+            {
+                self.device.destroy_pipeline_cache(*cache, None);
             }
             self.device.destroy_descriptor_pool(self.descriptors, None);
             self.device.destroy_command_pool(self.pool, None);
@@ -368,6 +376,37 @@ impl Gpu {
     /// it already): `copy_regions_begin` then copies beside compute on the copy engine.
     pub fn open_copy(select: Select) -> Result<Self, &'static str> {
         Self::open_with(select, false, true)
+    }
+    /// Kernels made from now on use a pipeline cache seeded with `data` (an earlier
+    /// `pipeline_cache_data`, or empty): compiled code the driver reuses when it matches this
+    /// device and driver, else ignores.
+    pub fn seed_pipeline_cache(&self, data: &[u8]) -> Result<(), &'static str> {
+        let core = &self.core;
+        let mut slot = core.pipeline_cache.lock().map_err(|_| "gpu_failed")?;
+        // SAFETY: the cache is made here and replaces the old one only after no kernel is being
+        // made with it (the lock is held); the driver validates the data's header.
+        unsafe {
+            let made = core
+                .device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(data), None)
+                .or_else(|_| core.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
+                .map_err(|_| "gpu_failed")?;
+            if *slot != vk::PipelineCache::null() {
+                core.device.destroy_pipeline_cache(*slot, None);
+            }
+            *slot = made;
+        }
+        Ok(())
+    }
+    /// The pipeline cache's contents (compiled kernels), for a later `seed_pipeline_cache`.
+    pub fn pipeline_cache_data(&self) -> Result<Vec<u8>, &'static str> {
+        let core = &self.core;
+        let slot = core.pipeline_cache.lock().map_err(|_| "gpu_failed")?;
+        if *slot == vk::PipelineCache::null() {
+            return Ok(Vec::new());
+        }
+        // SAFETY: the cache is alive while the lock is held.
+        unsafe { core.device.get_pipeline_cache_data(*slot).map_err(|_| "gpu_failed") }
     }
     /// Whether copies run on a dedicated copy queue (beside compute).
     pub fn has_copy_queue(&self) -> bool {
@@ -670,6 +709,7 @@ impl Gpu {
                     families,
                     turn: std::sync::Mutex::new(()),
                     fences: std::sync::Mutex::new(Vec::new()),
+                    pipeline_cache: std::sync::Mutex::new(vk::PipelineCache::null()),
                 }),
             })
         }
@@ -1482,9 +1522,10 @@ impl Gpu {
                     .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
                     .push_next(&mut size);
             }
+            let cache = self.core.pipeline_cache.lock().map(|c| *c).unwrap_or(vk::PipelineCache::null());
             let pipelines = d
                 .create_compute_pipelines(
-                    vk::PipelineCache::null(),
+                    cache,
                     &[vk::ComputePipelineCreateInfo::default()
                         .stage(stage)
                         .layout(kernel.layout)],

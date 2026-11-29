@@ -40,6 +40,46 @@ fn settings(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str>
     Ok((shards, mtp))
 }
 
+/// The compiled-kernel cache beside the executable (code only; filled at installation by
+/// `kuno llm-cache-fill`, read-only to workers).
+fn code_cache() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("code-cache").join("kuno-llm.vkcache"))
+}
+
+/// Largest cache read.
+const CACHE_MAX: u64 = 512 << 20;
+
+/// `kuno llm-cache-fill <settings> <pci> <output>`: makes every kernel of the engine for the
+/// model and device and writes the pipeline cache to `output` (code only; the only writable
+/// place is the output's directory).
+pub fn fill_cache() -> Result<(), &'static str> {
+    crate::image_privacy::protect_process()?;
+    let mut args = std::env::args().skip(2);
+    let settings_path = args.next().ok_or("missing_llm_settings")?;
+    let pci = args.next().ok_or("missing_llm_device")?;
+    let out = PathBuf::from(args.next().ok_or("missing_cache_output")?);
+    if args.next().is_some() || !out.is_absolute() {
+        return Err("unknown_argument");
+    }
+    let dir = out.parent().ok_or("missing_cache_output")?.to_path_buf();
+    crate::image_privacy::restrict_filesystem_with_writable(Some(&dir))?;
+    let (shards, mtp) = settings(&settings_path)?;
+    let model = kuno_llm::Gguf::open(&shards).map_err(|_| "native_load_failed")?;
+    let mtp = match mtp {
+        Some(p) => Some(kuno_llm::Gguf::open(&[p]).map_err(|_| "native_load_failed")?),
+        None => None,
+    };
+    let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Pci(pci)).map_err(|_| "native_gpu_memory_busy")?;
+    gpu.seed_pipeline_cache(&[])?;
+    let engine = Qwen4Exp::with_mtp(&model, gpu.clone(), 64, mtp.as_ref(), None)?;
+    drop(engine);
+    let data = gpu.pipeline_cache_data()?;
+    let tmp = dir.join(".kuno-llm.vkcache.tmp");
+    std::fs::write(&tmp, &data).map_err(|_| "cache_write_failed")?;
+    std::fs::rename(&tmp, &out).map_err(|_| "cache_write_failed")?;
+    Ok(())
+}
+
 /// `kuno llm-worker <settings> <pci> <context>`: serves requests until stdin closes.
 pub fn run_worker() -> Result<(), &'static str> {
     crate::image_privacy::protect_process()?;
@@ -76,6 +116,20 @@ pub fn run_worker() -> Result<(), &'static str> {
     let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Pci(pci.clone()));
     let engine = gpu
         .map_err(|_| "native_gpu_memory_busy")
+        .and_then(|gpu| {
+            // Compiled kernels from the installed cache, when there is one.
+            if let Some(data) = code_cache()
+                .and_then(|p| std::fs::File::open(p).ok())
+                .and_then(|f| {
+                    use std::io::Read;
+                    let mut d = Vec::new();
+                    f.take(CACHE_MAX).read_to_end(&mut d).ok().map(|_| d)
+                })
+            {
+                let _ = gpu.seed_pipeline_cache(&data);
+            }
+            Ok(gpu)
+        })
         .and_then(|gpu| Qwen4Exp::with_mtp(&model, gpu, context + SLACK, mtp.as_ref(), None).map_err(|e| engine_error(e, "native_load_failed")));
     let mut engine = match engine {
         Ok(e) => e,

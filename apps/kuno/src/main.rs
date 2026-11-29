@@ -29,6 +29,8 @@ fn main() {
         kuno::glm::run_worker()
     } else if std::env::args().nth(1).as_deref() == Some("llm-worker") {
         kuno::llm::run_worker()
+    } else if std::env::args().nth(1).as_deref() == Some("llm-cache-fill") {
+        kuno::llm::fill_cache()
     } else if std::env::args().nth(1).as_deref() == Some("image-worker") {
         run_image_worker()
     } else if std::env::args().nth(1).as_deref() == Some("image-worker-resident") {
