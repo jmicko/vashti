@@ -51,6 +51,34 @@ pub struct QMat {
 }
 
 impl QMat {
+    /// The tensors `names` (rows stacked; one format and width) read from the file straight
+    /// into the upload's staging memory (positional reads: callers may load in parallel).
+    pub fn load(gpu: &Gpu, g: &crate::Gguf, reader: &kuno_text::gguf::PositionalReader<'_>, names: &[&str]) -> Result<Self> {
+        let views = names.iter().map(|n| g.file.tensor(n).ok_or("model_tensor_missing")).collect::<Result<Vec<_>>>()?;
+        let first = views.first().ok_or("model_tensor_missing")?.info();
+        let (dtype, cols) = (first.dtype(), first.row_len() as usize);
+        let mut rows = 0;
+        let mut total = 0;
+        for v in &views {
+            let i = v.info();
+            if i.dtype() != dtype || i.row_len() as usize != cols {
+                return Err("model_file_invalid");
+            }
+            rows += i.row_count() as usize;
+            total += i.byte_len() as usize;
+        }
+        let buffer = gpu.filled(total.max(4).next_multiple_of(4) as u64, |out| {
+            let mut at = 0;
+            for v in &views {
+                let n = v.info().byte_len() as usize;
+                reader.read_range_direct(*v, 0, &mut out[at..at + n]).map_err(|_| "model_read_failed")?;
+                at += n;
+            }
+            out[at..].fill(0);
+            Ok(())
+        })?;
+        Ok(Self { kind: dtype.gguf_id(), rows, cols, experts: 1, buffer })
+    }
     pub fn upload(gpu: &Gpu, m: &Matrix, experts: usize) -> Result<Self> {
         Ok(Self {
             kind: m.dtype.gguf_id(),

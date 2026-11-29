@@ -58,6 +58,8 @@ pub struct Ops {
     /// input quantizer (q8_1, blocks of four).
     mvq: std::sync::Mutex<std::collections::HashMap<(u32, u32, u32), &'static Kernel>>,
     pub quantize: Option<Kernel>,
+    /// llama.cpp's integer-dot matrix products (mul_mmq, q8_1 inputs) by format.
+    mmq: std::sync::Mutex<std::collections::HashMap<u32, &'static Kernel>>,
     /// RMS norm or SwiGLU with the result's q8_1 copy (normq.comp).
     pub normq: Option<Kernel>,
     /// qmec per weight format (a specialization constant).
@@ -105,6 +107,27 @@ impl Ops {
         let k = self.gpu.kernel_spec(spv, 5, 15, Some(16), &[wg, rows, 1]).ok()?;
         let k: &'static Kernel = Box::leak(Box::new(k));
         map.insert((kind, wg, rows), k);
+        Some(k)
+    }
+    /// mul_mmq for a format (Q8_0, Q4_K, Q6_K): 128 x 128 tiles, 128 invocations (llama.cpp's
+    /// large integer warptile for subgroups of 16).
+    pub fn mmq_kernel(&self, kind: u32) -> Option<&'static Kernel> {
+        self.quantize.as_ref()?;
+        let spv: &[u8] = match kind {
+            8 => include_bytes!("../shaders/ggml-spv/mmq_q8_0.spv"),
+            12 => include_bytes!("../shaders/ggml-spv/mmq_q4_k.spv"),
+            14 => include_bytes!("../shaders/ggml-spv/mmq_q6_k.spv"),
+            _ => return None,
+        };
+        let mut map = self.mmq.lock().ok()?;
+        if let Some(k) = map.get(&kind) {
+            return Some(k);
+        }
+        // BLOCK_SIZE, BM, BN, BK, WM, WN, WMITER, TM, TN, TK, WARP.
+        let spec: Vec<u32> = std::env::var("KUNO_LLM_MMQ_SPEC").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).filter(|v: &Vec<u32>| v.len() == 11).unwrap_or(vec![128, 128, 128, 32, 32, 64, 2, 4, 4, 1, 16]);
+        let k = self.gpu.kernel_spec(spv, 5, 16, Some(16), &spec).ok()?;
+        let k: &'static Kernel = Box::leak(Box::new(k));
+        map.insert(kind, k);
         Some(k)
     }
     /// qmec compiled for one weight format.
@@ -185,6 +208,7 @@ impl Ops {
             dummy: gpu.buffer(16)?,
             ggml: Default::default(),
             mvq: Default::default(),
+            mmq: Default::default(),
             normq: if gpu.subgroup() == Some(16) { gpu.kernel_spec(include_bytes!("../shaders/normq.spv"), 4, 3, Some(16), &[]).ok() } else { None },
             quantize: if gpu.subgroup() == Some(16) && std::env::var_os("KUNO_LLM_NO_MVQ").is_none() {
                 gpu.kernel_spec(include_bytes!("../shaders/ggml-spv/quantize_q8_1_x4.spv"), 2, 2, Some(16), &[16]).ok()
@@ -376,6 +400,20 @@ impl<'a> Pass<'a> {
         let Some(k) = self.o.quantize.as_ref() else { return };
         let groups = n.div_ceil(64) as u32;
         self.push(k, vec![x, out], vec![n as u32, groups], [groups.min(65535), 1, 1]);
+    }
+    /// A batch's product y[t][..rows] (rows `ys` apart, at offset 0) = W x[t] from the batch's
+    /// q8_1 rows (`quantize_q8` of tokens * cols values; cols a multiple of 128) on llama.cpp's
+    /// mul_mmq; false (nothing recorded) without a kernel for the format.
+    pub fn mm_q8(&mut self, m: &'a QMat, xq: &'a Buffer, y: &'a Buffer, ys: usize, tokens: usize) -> bool {
+        if m.cols % 128 != 0 {
+            return false;
+        }
+        let Some(k) = self.o.mmq_kernel(m.kind) else { return false };
+        let (r, c, t) = (m.rows as u32, m.cols as u32, tokens as u32);
+        let c = vec![r, t, c, c, c, ys as u32, r * c, t * c, t * ys as u32, 0, 1, c, 1, 1, 1, 1];
+        let (bm, bn) = std::env::var("KUNO_LLM_MMQ_SPEC").ok().map(|v| { let x: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); (x[1], x[2]) }).unwrap_or((128, 128));
+        self.push(k, vec![&m.buffer, xq, y, &self.o.dummy, &self.o.dummy], c, [r.div_ceil(bm), t.div_ceil(bn), 1]);
+        true
     }
     /// One token's RMS norm of x[..n] (gamma) into y, and its q8_1 copy into xq (normq.comp);
     /// false (nothing recorded) without the kernel.

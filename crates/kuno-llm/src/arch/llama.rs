@@ -65,6 +65,12 @@ impl Dims {
     }
 }
 
+/// The feed-forward's gate and up products: one stacked matrix, else two.
+enum Gu {
+    One(QMat),
+    Two(QMat, QMat),
+}
+
 /// The attention's input products: one q|k|v matrix where their formats agree, else three.
 enum Qkv {
     One(QMat),
@@ -76,8 +82,8 @@ struct Block {
     qkv: Qkv,
     o: QMat,
     ffn_norm: Buffer,
-    gate: QMat,
-    up: QMat,
+    /// gate|up stacked (rows [0, ff) gate, [ff, 2ff) up) where their formats agree.
+    gu: Gu,
     down: QMat,
     kc: Buffer,
     vc: Buffer,
@@ -92,6 +98,8 @@ struct Scratch {
     gu: Buffer,
     g: Buffer,
     logits: Buffer,
+    /// A batch's product inputs as q8_1 (mm_q8).
+    xqb: Buffer,
     /// A single token's product input as q8_1 (blocks of four: 144 bytes per 128 values).
     xq: Buffer,
     /// Decoding attention's partial sums per head and 256-position split.
@@ -149,35 +157,46 @@ fn mvx<'a>(p: &mut Pass<'a>, m: &'a QMat, x: &'a Buffer, xq: &'a Buffer, y: &'a 
 
 impl<'g> Llama<'g> {
     pub fn new(g: &'g Gguf, gpu: Gpu, max_positions: usize) -> Result<Self> {
+        let t0 = std::time::Instant::now();
+        let stamp = |what: &str| if std::env::var_os("KUNO_LLM_LOAD_TIMES").is_some() { eprintln!("load {what}: {:.2}s", t0.elapsed().as_secs_f64()) };
         let dm = Dims::read(g)?;
         if dm.head_dim > 256 || dm.rot > dm.head_dim || dm.heads % dm.kv_heads != 0 {
             return Err("model_architecture_unsupported");
         }
         let o = Ops::new(&gpu)?;
-        let mat = |name: &str| -> Result<QMat> { QMat::upload(&gpu, &g.matrix(name)?, 1) };
+        stamp("kernels");
+        let reader = g.file.positional_reader().map_err(|_| "model_read_failed")?;
+        let mat = |name: &str| -> Result<QMat> { QMat::load(&gpu, g, &reader, &[name]) };
         let vec = |name: &str| -> Result<Buffer> { upload(&gpu, bytes_of(&g.vector(name)?)) };
         // f16 caches where the attention kernels take them (KUNO_LLM_KV32: f32).
         let kv16 = o.flash2.is_some() && crate::ops::flash_decode_groups(dm.heads, dm.kv_heads, dm.head_dim) && std::env::var_os("KUNO_LLM_KV32").is_none();
         let cache = (max_positions + PAD) * dm.kv() / if kv16 { 2 } else { 1 };
-        let blocks = (0..dm.layers)
+        // Blocks read in parallel (positional reads straight into the staging memory).
+        use rayon::prelude::*;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().map_err(|_| "native_load_failed")?;
+        let blocks = pool.install(|| (0..dm.layers)
+            .into_par_iter()
             .map(|l| {
                 let b = |s: &str| format!("blk.{l}.{s}.weight");
                 Ok(Block {
                     attn_norm: vec(&b("attn_norm"))?,
-                    qkv: match g.concat(&[&b("attn_q"), &b("attn_k"), &b("attn_v")]) {
-                        Ok(m) if std::env::var_os("KUNO_LLM_NO_QKV").is_none() => Qkv::One(QMat::upload(&gpu, &m, 1)?),
+                    qkv: match QMat::load(&gpu, g, &reader, &[&b("attn_q"), &b("attn_k"), &b("attn_v")]) {
+                        Ok(m) if std::env::var_os("KUNO_LLM_NO_QKV").is_none() => Qkv::One(m),
                         _ => Qkv::Three(mat(&b("attn_q"))?, mat(&b("attn_k"))?, mat(&b("attn_v"))?),
                     },
                     o: mat(&b("attn_output"))?,
                     ffn_norm: vec(&b("ffn_norm"))?,
-                    gate: mat(&b("ffn_gate"))?,
-                    up: mat(&b("ffn_up"))?,
+                    gu: match QMat::load(&gpu, g, &reader, &[&b("ffn_gate"), &b("ffn_up")]) {
+                        Ok(m) => Gu::One(m),
+                        _ => Gu::Two(mat(&b("ffn_gate"))?, mat(&b("ffn_up"))?),
+                    },
                     down: mat(&b("ffn_down"))?,
                     kc: zeros(&gpu, cache)?,
                     vc: zeros(&gpu, cache)?,
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>())?;
+        stamp("blocks");
         let output = if g.has("output.weight") { mat("output.weight")? } else { mat("token_embd.weight")? };
         // cos/sin per position; Llama 3's frequency factors (rope_freqs) divide the
         // frequencies when the file has them.
@@ -194,6 +213,7 @@ impl<'g> Llama<'g> {
             }
         }
         let rope = upload(&gpu, bytes_of(&table))?;
+        stamp("output, rope");
         let t = MAX_BATCH + PAD;
         let s = Scratch {
             x: zeros(&gpu, t * dm.n)?,
@@ -204,6 +224,7 @@ impl<'g> Llama<'g> {
             gu: zeros(&gpu, t * 2 * dm.ff)?,
             g: zeros(&gpu, t * dm.ff)?,
             logits: zeros(&gpu, dm.vocab)?,
+            xqb: zeros(&gpu, (MAX_BATCH + PAD) * (dm.ff.max(dm.n).max(dm.q()).div_ceil(128) + 1) * 36)?,
             xq: zeros(&gpu, (dm.ff.max(dm.n).max(dm.q()).div_ceil(128) + 1) * 36)?,
             part: zeros(&gpu, dm.heads * max_positions.div_ceil(16) * (dm.head_dim + 2))?,
             top_a: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
@@ -272,6 +293,9 @@ impl<'g> Llama<'g> {
         let ggml = std::env::var_os("KUNO_LLM_OWN_MV").is_none();
         // Single tokens' products from q8_1 inputs (llama.cpp's integer-dot kernels).
         let q8 = t == 1 && ggml && self.o.quantize.is_some();
+        // Batches' products from q8_1 rows on llama.cpp's mul_mmq (opt-in KUNO_LLM_MMQ: slower
+        // than qmmc on the B70, 1.43 vs 0.88 s at 1.6K tokens).
+        let mmq = t >= 16 && self.o.quantize.is_some() && std::env::var_os("KUNO_LLM_MMQ").is_some();
         // Passes of CHUNK blocks, each submitted once recorded (the device starts while the
         // host records the rest), in order by the timeline.
         let profiling = Pass::profiling();
@@ -291,7 +315,11 @@ impl<'g> Llama<'g> {
             p.rmsnorm(&s.x, 0, n, &s.xn, 0, n, &b.attn_norm, n, t, 0, dm.eps, 1);
             // q|k|v rows (qr apart), k and v then copied into the caches.
             p.label("qkv");
+            if mmq {
+                p.quantize_q8(&s.xn, &s.xqb, t * n);
+            }
             match &b.qkv {
+                Qkv::One(m) if mmq && p.mm_q8(m, &s.xqb, &s.q, qr, t) => {}
                 Qkv::One(m) => prod(&mut p, m, &s.xn, 0, n, &s.q, 0, qr, t, ggml),
                 Qkv::Three(q, k, v) => {
                     prod(&mut p, q, &s.xn, 0, n, &s.q, 0, qr, t, ggml);
@@ -324,23 +352,42 @@ impl<'g> Llama<'g> {
             if t == 1 && ggml {
                 p.mv_ggml_add(&b.o, &s.att, 0, &s.x, 0);
             } else {
-                prod(&mut p, &b.o, &s.att, 0, qd, &s.tmp, 0, n, t, ggml);
+                if mmq {
+                    p.quantize_q8(&s.att, &s.xqb, t * qd);
+                }
+                if !(mmq && p.mm_q8(&b.o, &s.xqb, &s.tmp, n, t)) {
+                    prod(&mut p, &b.o, &s.att, 0, qd, &s.tmp, 0, n, t, ggml);
+                }
                 p.ew(6, n * t, &s.tmp, 0, &s.tmp, 0, &s.x, 0, 1.0);
             }
             p.label("ffn");
             p.label("norm");
             p.rmsnorm(&s.x, 0, n, &s.xn, 0, n, &b.ffn_norm, n, t, 0, dm.eps, 1);
             p.label("gate up");
-            prod(&mut p, &b.gate, &s.xn, 0, n, &s.gu, 0, 2 * ff, t, ggml);
-            p.indep();
-            prod(&mut p, &b.up, &s.xn, 0, n, &s.gu, ff, 2 * ff, t, ggml);
+            if mmq {
+                p.quantize_q8(&s.xn, &s.xqb, t * n);
+            }
+            match &b.gu {
+                Gu::One(m) if mmq && p.mm_q8(m, &s.xqb, &s.gu, 2 * ff, t) => {}
+                Gu::One(m) => prod(&mut p, m, &s.xn, 0, n, &s.gu, 0, 2 * ff, t, ggml),
+                Gu::Two(gm, um) => {
+                    prod(&mut p, gm, &s.xn, 0, n, &s.gu, 0, 2 * ff, t, ggml);
+                    p.indep();
+                    prod(&mut p, um, &s.xn, 0, n, &s.gu, ff, 2 * ff, t, ggml);
+                }
+            }
             p.label("glu");
             p.glu(&s.gu, &s.g, ff, t, 0.0);
             p.label("down");
             if t == 1 && ggml {
                 p.mv_ggml_add(&b.down, &s.g, 0, &s.x, 0);
             } else {
-                prod(&mut p, &b.down, &s.g, 0, ff, &s.tmp, 0, n, t, ggml);
+                if mmq {
+                    p.quantize_q8(&s.g, &s.xqb, t * ff);
+                }
+                if !(mmq && p.mm_q8(&b.down, &s.xqb, &s.tmp, n, t)) {
+                    prod(&mut p, &b.down, &s.g, 0, ff, &s.tmp, 0, n, t, ggml);
+                }
                 p.ew(6, n * t, &s.tmp, 0, &s.tmp, 0, &s.x, 0, 1.0);
             }
         }
@@ -415,9 +462,14 @@ impl<'g> Llama<'g> {
             }
         }
         p.label("gate up");
-        mvx(p, &b.gate, &s.xn, &s.xq, &s.gu, 0, false, q8);
-        p.indep();
-        mvx(p, &b.up, &s.xn, &s.xq, &s.gu, ff, false, q8);
+        match &b.gu {
+            Gu::One(m) => mvx(p, m, &s.xn, &s.xq, &s.gu, 0, false, q8),
+            Gu::Two(gm, um) => {
+                mvx(p, gm, &s.xn, &s.xq, &s.gu, 0, false, q8);
+                p.indep();
+                mvx(p, um, &s.xn, &s.xq, &s.gu, ff, false, q8);
+            }
+        }
         p.label("glu");
         if !(q8 && p.glu_q8(&s.gu, &s.g, &s.xq, ff)) {
             p.glu(&s.gu, &s.g, ff, 1, 0.0);
