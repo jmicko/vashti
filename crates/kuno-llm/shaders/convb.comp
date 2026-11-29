@@ -1,0 +1,36 @@
+// conv.comp for a batch without snapshots, its tokens in parallel (the convolution reads only
+// inputs: no recurrence). phase 1: invocation (channel, token = workgroup y) writes the
+// output from the inputs at t - (kernel-1-tap)*dilation (the history before the batch);
+// phase 2: invocation per channel moves the history on by the batch's last inputs. x and y
+// are different buffers.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Y { float y[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(set = 0, binding = 3) buffer H { float hist[]; };
+layout(push_constant) uniform Constants {
+    uint channels; uint kernel; uint dilation; uint flags; uint x_off; uint y_off; uint tokens; uint stride; uint phase;
+} p;
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.channels) return;
+    uint past = (p.kernel - 1u) * p.dilation, hb = c * past;
+    if (p.phase == 1u) {
+        uint t = gl_WorkGroupID.y;
+        float s = x[p.x_off + t * p.stride + c] * w[c * p.kernel + p.kernel - 1u];
+        for (uint k = 0u; k + 1u < p.kernel; k++) {
+            uint at = t + k * p.dilation;   // the input's token + past
+            float v = at >= past ? x[p.x_off + (at - past) * p.stride + c] : hist[hb + at];
+            s += v * w[c * p.kernel + k];
+        }
+        y[p.y_off + t * p.stride + c] = (p.flags & 1u) != 0u ? s / (1.0 + exp(-s)) : s;
+        return;
+    }
+    float v[16];
+    for (uint i = 0u; i < past; i++) {
+        uint at = p.tokens + i;
+        v[i] = at >= past ? x[p.x_off + (at - past) * p.stride + c] : hist[hb + at];
+    }
+    for (uint i = 0u; i < past; i++) hist[hb + i] = v[i];
+}

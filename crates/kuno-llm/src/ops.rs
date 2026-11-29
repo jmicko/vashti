@@ -33,6 +33,7 @@ pub struct Ops {
     pub word: Kernel,
     pub ple: Kernel,
     pub pleb: Kernel,
+    pub convb: Kernel,
     pub qmoe: Kernel,
     pub qmoeb: Kernel,
     pub ksum: Kernel,
@@ -128,6 +129,7 @@ impl Ops {
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
             ple: k(include_bytes!("../shaders/ple.spv"), 7, 7)?,
             pleb: k(include_bytes!("../shaders/pleb.spv"), 7, 7)?,
+            convb: k(include_bytes!("../shaders/convb.spv"), 4, 9)?,
             qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 7, 18, lanes)?,
             qmoeb: gpu.kernel(include_bytes!("../shaders/qmoeb.spv"), 6, 14, lanes)?,
             ksum: k(include_bytes!("../shaders/ksum.spv"), 4, 4)?,
@@ -535,6 +537,13 @@ impl<'a> Pass<'a> {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn conv(&mut self, x: &'a Buffer, y: &'a Buffer, w: &'a Buffer, hist: &'a Buffer, channels: usize, kernel: usize, dilation: usize, silu: bool, tokens: usize, stride: usize, snap: Option<&'a Buffer>) {
+        // Batches without snapshots: tokens in parallel (convb.comp; x and y differ).
+        if snap.is_none() && tokens > 4 && kernel > 1 && (kernel - 1) * dilation <= 16 && !std::ptr::eq(x, y) {
+            let c = |phase: u32| vec![channels as u32, kernel as u32, dilation as u32, silu as u32, 0, 0, tokens as u32, stride as u32, phase];
+            self.push(&self.o.convb, vec![x, y, w, hist], c(1), [channels.div_ceil(256) as u32, tokens as u32, 1]);
+            self.push(&self.o.convb, vec![x, y, w, hist], c(2), [channels.div_ceil(256) as u32, 1, 1]);
+            return;
+        }
         self.push(
             &self.o.conv,
             vec![x, y, w, hist, snap.unwrap_or(&self.o.dummy)],
