@@ -95,15 +95,6 @@ pub struct Bank {
 /// Tokens for a use's weight to halve.
 pub const HALF_LIFE: f32 = 64.0;
 
-/// One expert's device record into `out` (its exact size): gate, up and down bytes, each
-/// part on 16 bytes (padding left as it is).
-fn record_into(gate: &[u8], up: &[u8], down: &[u8], out: &mut [u8]) {
-    let g = gate.len().next_multiple_of(16);
-    out[..gate.len()].copy_from_slice(gate);
-    out[g..g + up.len()].copy_from_slice(up);
-    out[2 * g..2 * g + down.len()].copy_from_slice(down);
-}
-
 /// A ranking of (block, expert) pairs by routing frequency (Strata's `STRP` profile).
 pub fn read_profile(bytes: &[u8], blocks: usize, experts: usize) -> Result<Vec<(usize, usize)>> {
     let word = |i: usize| bytes.get(4 + 4 * i..8 + 4 * i).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
@@ -148,17 +139,20 @@ impl Bank {
     /// `load_with`, and `extra` experts in slots from `resident.len()` on, held in the shared
     /// extras buffer from word `x.1` (records back to back).
     pub fn load_split(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>) -> Result<Self> {
-        let gate = g.matrix(&n.gate)?;
-        let up = g.matrix(&n.up)?;
-        let down = g.matrix(&n.down)?;
-        let experts = g.file.tensors()[&n.gate].dimensions()[2] as usize;
-        let (d, ff) = (gate.cols, down.cols);
-        if gate.rows != ff * experts || up.dtype != gate.dtype || down.rows != d * experts {
+        // Records are read from the file straight into place (no copy of whole tensors).
+        let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
+        let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
+        let (gi, ui, di) = (gv.info(), uv.info(), dv.info());
+        let experts = gi.dimensions()[2] as usize;
+        let (d, ff) = (gi.row_len() as usize, di.row_len() as usize);
+        if gi.row_count() as usize != ff * experts || ui.dtype() != gi.dtype() || ui.row_count() != gi.row_count() || di.row_count() as usize != d * experts {
             return Err("model_file_invalid");
         }
+        let (gate_row_bytes, down_row_bytes) = (gi.row_bytes() as usize, di.row_bytes() as usize);
+        let (gkind, dkind) = (gi.dtype(), di.dtype());
         let capacity = resident.len().min(experts);
-        let gate_bytes = ff * gate.row_bytes;
-        let down_bytes = d * down.row_bytes;
+        let gate_bytes = ff * gate_row_bytes;
+        let down_bytes = d * down_row_bytes;
         // Every expert stays in host memory (the device's are copies): trades then only copy
         // up, never back.
         let host_need = (experts * (2 * gate_bytes + down_bytes)) as u64;
@@ -172,13 +166,11 @@ impl Bank {
         let down_off = 2 * gseg / 4;
         let rec_words = (2 * gseg + dseg) / 4;
         let rec = rec_words * 4;
-        let rec_of = |e: usize, out: &mut [u8]| {
-            record_into(
-                &gate.bytes[e * gate_bytes..][..gate_bytes],
-                &up.bytes[e * gate_bytes..][..gate_bytes],
-                &down.bytes[e * down_bytes..][..down_bytes],
-                out,
-            )
+        let rec_of = |e: usize, out: &mut [u8]| -> Result<()> {
+            let fail = |_| "model_read_failed";
+            gv.read_range((e * gate_bytes) as u64, &mut out[..gate_bytes]).map_err(fail)?;
+            uv.read_range((e * gate_bytes) as u64, &mut out[gseg..gseg + gate_bytes]).map_err(fail)?;
+            dv.read_range((e * down_bytes) as u64, &mut out[2 * gseg..2 * gseg + down_bytes]).map_err(fail)
         };
         let per_chunk = (CHUNK_BYTES / rec).max(1);
         let mut arena = Vec::new();
@@ -187,9 +179,9 @@ impl Bank {
             let m = gpu.mapped((n * rec) as u64)?;
             // SAFETY: just made; no pass uses it yet.
             let bytes = unsafe { m.bytes_mut() };
-            for i in 0..n {
-                rec_of(c * per_chunk + i, &mut bytes[i * rec..][..rec]);
-            }
+            // In parallel: the records' reads fault the mapped file in, page by page.
+            use rayon::prelude::*;
+            bytes[..n * rec].par_chunks_mut(rec).enumerate().try_for_each(|(i, out)| rec_of(c * per_chunk + i, out))?;
             arena.push(m);
         }
         let mut slot = vec![u32::MAX; experts];
@@ -204,8 +196,17 @@ impl Bank {
         let all: Vec<usize> = resident[..capacity].iter().chain(extra).copied().collect();
         let w = if capacity > 0 {
             let mut bytes = vec![0u8; capacity * rec];
+            {
+                use rayon::prelude::*;
+                // From the arena (already read).
+                let arena = &arena;
+                bytes.par_chunks_mut(rec).zip(&resident[..capacity]).for_each(|(out, &e)| {
+                    // SAFETY: the arenas are filled and not yet used by any pass.
+                    let a = unsafe { arena[e / per_chunk].bytes() };
+                    out.copy_from_slice(&a[(e % per_chunk) * rec..][..rec]);
+                });
+            }
             for (i, &e) in resident.iter().take(capacity).enumerate() {
-                rec_of(e, &mut bytes[i * rec..][..rec]);
                 slot[e] = i as u32;
             }
             Some(upload(gpu, &bytes)?)
@@ -213,8 +214,8 @@ impl Bank {
             None
         };
         Ok(Self {
-            gkind: gate.dtype,
-            dkind: down.dtype,
+            gkind,
+            dkind,
             ff,
             d,
             rec_words,
@@ -233,8 +234,8 @@ impl Bank {
             slot,
             arena,
             per_chunk,
-            gate_row_bytes: gate.row_bytes,
-            down_row_bytes: down.row_bytes,
+            gate_row_bytes,
+            down_row_bytes,
         })
     }
 

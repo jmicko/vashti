@@ -326,7 +326,14 @@ impl<'g> Qwen4Exp<'g> {
         if g.arch != "qwen4exp" {
             return Err("model_architecture_unsupported");
         }
+        let lt = std::time::Instant::now();
+        let mark = |what: &str| {
+            if std::env::var_os("KUNO_LLM_LOADTIME").is_some() {
+                eprintln!("load {what}: {:.1} s", lt.elapsed().as_secs_f64());
+            }
+        };
         let o = Ops::new(&gpu)?;
+        mark("kernels");
         let mat = |name: &str| -> Result<QMat> { QMat::upload(&gpu, &g.matrix(name)?, 1) };
         let vecb = |name: &str| -> Result<Buffer> { floats(&gpu, &g.vector(name)?) };
         let hc = |base: &str, inject: bool| -> Result<Hc> {
@@ -497,6 +504,7 @@ impl<'g> Qwen4Exp<'g> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        mark("blocks");
         let out_hc = hc("output_hc", false)?;
         let output = mat("output.weight")?;
         // The few-token kernels of every weight format in the model, made now (not mid-reply).
@@ -514,6 +522,7 @@ impl<'g> Qwen4Exp<'g> {
                 down: format!("blk.{l}.ffn_down_exps.weight"),
             })
             .collect();
+        mark("output and few-token kernels");
         let mtp = match mtp_file {
             Some(m) => {
                 let dv = draft_vocab.unwrap_or_else(|| {
@@ -526,6 +535,7 @@ impl<'g> Qwen4Exp<'g> {
             }
             None => None,
         };
+        mark("draft block");
         let records: Vec<usize> = names.iter().map(|n| record_bytes(g, n)).collect::<Result<_>>()?;
         // Long batches' host experts: streamed on the copy engine into two device slots of a
         // block's host experts each, else staged by shaders through a ring.
@@ -619,11 +629,19 @@ impl<'g> Qwen4Exp<'g> {
             None => None,
         };
         let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
-        let banks = names
-            .iter()
-            .enumerate()
-            .map(|(l, n)| Bank::load_split(&gpu, g, n, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l]))))
-            .collect::<Result<Vec<_>>>()?;
+        // Four banks at a time (their reads, page pinning and uploads overlap).
+        let banks = {
+            use rayon::prelude::*;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
+            pool.install(|| {
+                names
+                    .par_iter()
+                    .enumerate()
+                    .map(|(l, n)| Bank::load_split(&gpu, g, n, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l]))))
+                    .collect::<Result<Vec<_>>>()
+            })?
+        };
+        mark("banks");
         // The expert kernels of the banks' formats, made now (not mid-prompt).
         for b in &banks {
             let _ = o.qmec_kind(b.gkind.gguf_id());
