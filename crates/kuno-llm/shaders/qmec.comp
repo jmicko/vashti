@@ -3,7 +3,7 @@
 // staged copy): workgroup (x, y, z) takes rows [128x, +128)
 // of expert order[y] (record y of the source) and its assignments [64z, +64) (lists:
 // group.comp's). With `host`, experts held on the device (slot[e] set) are skipped.
-// Per 128 columns the rows are decoded 8 values a lane, 16 lanes to a row (one block's bytes
+// Per 64 columns the rows are decoded 8 values a lane, 8 lanes to a row (one block's bytes
 // read together), beside the assignments' inputs, as halves in shared memory.
 // mode 0: gate|up rows 2ff of cols d; x = the token's input (rows x_stride apart).
 // mode 1: down rows d of cols ff; x = the SwiGLU of the gate|up results at the position.
@@ -39,14 +39,13 @@ layout(push_constant) uniform Constants {
     uint down_off; uint x_stride; uint host; uint order_off; uint rec_base;
 } p;
 
-// quant.glsl decodes from `w`: here the shared copy of the rows.
 // Decoded straight from the weights (device memory; the caches serve the rows' reuse).
 #define WRD(i) wg[i]
 #define WRD4(i) uvec4(wg[4u * (i)], wg[4u * (i) + 1u], wg[4u * (i) + 2u], wg[4u * (i) + 3u])
 #include "quant.glsl"
 
-shared uvec4 sa[1024];
-shared uvec4 sb[2048];
+shared uvec4 sa[512];
+shared uvec4 sb[1024];
 
 #define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
 #define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -75,18 +74,19 @@ void main() {
     uint bv = block_values(KIND), bb = block_bytes(KIND);
     uint rb = cols / bv * bb;
     uint rec = (p.rec_base + gl_WorkGroupID.y * p.rec_words) * 4u;
-    // Per step of 128 columns: lane decodes 8 values (group g = lane % 16) of rows
-    // lane / 16 + 16 i, and loads 8 inputs (group g) of assignments lane / 16 + 16 i.
-    uint g = lane % 16u, lr = lane / 16u;
-    uint row0[8];
-    for (uint i = 0u; i < 8u; i++) {
-        uint gr = min(r0 + lr + 16u * i, rows - 1u);
+    // Per step of 64 columns: lane decodes 8 values (group g = lane % 8) of rows
+    // lane / 8 + 32 i, and loads 8 inputs (group g) of assignments lane / 8 + 32 i.
+    // (Shared memory: 24 KB of tiles, within the 48 KB devices promise.)
+    uint g = lane % 8u, lr = lane / 8u;
+    uint row0[4];
+    for (uint i = 0u; i < 4u; i++) {
+        uint gr = min(r0 + lr + 32u * i, rows - 1u);
         row0[i] = rec + (p.mode == 0u ? (gr < p.ff ? gr * rb : p.up_off * 4u + (gr - p.ff) * rb)
                                       : p.down_off * 4u + gr * rb);
     }
-    uint abase[4];
-    for (uint i = 0u; i < 4u; i++) {
-        uint at = lr + 16u * i;
+    uint abase[2];
+    for (uint i = 0u; i < 2u; i++) {
+        uint at = lr + 32u * i;
         abase[i] = 0xffffffffu;
         if (start + at < count) {
             uint pos = first + start + at;
@@ -98,17 +98,17 @@ void main() {
     A a0, a1, a2, a3;
     B b;
     barrier();
-    for (uint k0 = 0u; k0 < cols; k0 += 128u) {
+    for (uint k0 = 0u; k0 < cols; k0 += 64u) {
         uint kv = k0 + 8u * g;
         uint boff = (kv / bv) * bb, j = (kv % bv) / 8u;
-        uvec4 dw[8];
-        for (uint i = 0u; i < 8u; i++) {
+        uvec4 dw[4];
+        for (uint i = 0u; i < 4u; i++) {
             vec4 v0, v1;
             dequant8(KIND, row0[i] + boff, j, v0, v1);
             dw[i] = pack8(v0, v1);
         }
-        uvec4 xw[4];
-        for (uint i = 0u; i < 4u; i++) {
+        uvec4 xw[2];
+        for (uint i = 0u; i < 2u; i++) {
             vec4 v0 = vec4(0.0), v1 = vec4(0.0);
             if (abase[i] != 0xffffffffu) {
                 uint xi = abase[i] + kv / 4u;
@@ -122,16 +122,16 @@ void main() {
             xw[i] = pack8(v0, v1);
         }
         barrier();
-        for (uint i = 0u; i < 8u; i++) sb[(lr + 16u * i) * 16u + g] = dw[i];
-        for (uint i = 0u; i < 4u; i++) sa[(lr + 16u * i) * 16u + g] = xw[i];
+        for (uint i = 0u; i < 4u; i++) sb[(lr + 32u * i) * 8u + g] = dw[i];
+        for (uint i = 0u; i < 2u; i++) sa[(lr + 32u * i) * 8u + g] = xw[i];
         barrier();
-        for (uint kk = 0u; kk < 8u; kk++) {
-            uint ao = tg * 32u * 16u + kk * 2u;
-            coopMatLoad(a0, sa, ao, 16, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a1, sa, ao + 128u, 16, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a2, sa, ao + 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a3, sa, ao + 384u, 16, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b, sb, rg * 16u * 16u + kk * 2u, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        for (uint kk = 0u; kk < 4u; kk++) {
+            uint ao = tg * 32u * 8u + kk * 2u;
+            coopMatLoad(a0, sa, ao, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, sa, ao + 64u, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a2, sa, ao + 128u, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a3, sa, ao + 192u, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, sb, rg * 16u * 8u + kk * 2u, 8, gl_CooperativeMatrixLayoutColumnMajor);
             c0 = coopMatMulAdd(a0, b, c0);
             c1 = coopMatMulAdd(a1, b, c1);
             c2 = coopMatMulAdd(a2, b, c2);

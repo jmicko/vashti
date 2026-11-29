@@ -978,9 +978,12 @@ impl<'g> Qwen4Exp<'g> {
                 }
                 p.rope(kc, pos * kv, kv, &self.rope, KVH, HD, ROT, pos, t);
                 if sparse {
+                    p.label("qsa select");
                     p.qsel(&s.iq, IH * ID, pooled, &s.sel, &s.cnt, IH, ID, BS, pos, BUDGET / BS, SEL, t);
                 }
+                p.label("qsa attend");
                 p.flash_sel(&s.b, QH * HD, kc, vc, &s.d, QH * HD, &s.a, [HD, 2 * HD, 2 * QH * HD], QH, KVH, HD, pos, t, if sparse { Some((&s.sel, &s.cnt, SEL)) } else { None });
+                p.label("qsa");
                 p.mvt(out, &s.d, 0, QH * HD, &s.blk, 0, D, t);
                 let _ = (IH, ID);
             }
