@@ -271,38 +271,52 @@ impl Encoder {
         let mut pass = Pass::new(&self.o);
         let pa = &mut pass;
         // Patch embedding (an f32 product on matrices), its bias, the positions.
+        pa.label("patches");
         if !pa.mm_f32(&self.patch_w, w, pd, &xp, 0, pd, &h, 0, w, n) {
             return Err("gpu_unsupported");
         }
         pa.ew(13, n * w, &h, 0, &self.patch_b, 0, &h, 0, f32::from_bits(w as u32));
         pa.ew(6, n * w, &posb, 0, &posb, 0, &h, 0, 1.0);
         for b in &self.blocks {
+            pa.label("norms");
             pa.layernorm(&h, &xn, &b.ln1.0, &b.ln1.1, w, n, self.eps);
+            pa.label("qkv");
             pa.mvt(&b.qkv, &xn, 0, w, &qkv, 0, 3 * w, n);
             pa.ew(13, n * 3 * w, &qkv, 0, &b.qkv_b, 0, &qkv, 0, f32::from_bits((3 * w) as u32));
+            pa.label("rope + copies");
             pa.rope_vision(&qkv, 0, 3 * w, &rcb, self.heads, dim, n, 10000.0);
             pa.indep();
             pa.rope_vision(&qkv, w, 3 * w, &rcb, self.heads, dim, n, 10000.0);
             // (Copies of one group run together; the step after waits for all of them.)
+            // (Keys and values as halves on flash2: half the reads.)
+            let kv16 = self.o.flash2.is_some() && std::env::var_os("KUNO_LLM_VISION_KV32").is_none();
             for (i, dst) in [&qb, &kb, &vb].into_iter().enumerate() {
                 for hd in 0..self.heads {
                     if i + hd > 0 {
                         pa.indep();
                     }
-                    pa.copy(dim, n, &qkv, i * w + hd * dim, 3 * w, dst, hd * dp, wp);
+                    if i > 0 && kv16 {
+                        pa.copy_half(dim, n, &qkv, i * w + hd * dim, 3 * w, dst, hd * dp, wp);
+                    } else {
+                        pa.copy(dim, n, &qkv, i * w + hd * dim, 3 * w, dst, hd * dp, wp);
+                    }
                 }
             }
-            pa.attend_all(&qb, wp, &kb, &vb, &attp, wp, self.heads, dp, dim, n);
+            pa.label("attention");
+            pa.attend_all(&qb, wp, &kb, &vb, &attp, wp, self.heads, dp, dim, n, kv16);
             for hd in 0..self.heads {
                 if hd > 0 {
                     pa.indep();
                 }
                 pa.copy(dim, n, &attp, hd * dp, wp, &att, hd * dim, w);
             }
+            pa.label("o");
             pa.mvt(&b.o, &att, 0, w, &tmp, 0, w, n);
             pa.ew(13, n * w, &tmp, 0, &b.o_b, 0, &tmp, 0, f32::from_bits(w as u32));
             pa.ew(6, n * w, &tmp, 0, &tmp, 0, &h, 0, 1.0);
+            pa.label("norms");
             pa.layernorm(&h, &xn, &b.ln2.0, &b.ln2.1, w, n, self.eps);
+            pa.label("mlp");
             pa.mvt(&b.up, &xn, 0, w, &up, 0, ff, n);
             // (Columns past the up rows stay zero: their bias is zero, gelu(0) = 0.)
             pa.ew(13, n * ff, &up, 0, &b.up_b, 0, &up, 0, f32::from_bits(ff as u32));
@@ -313,6 +327,7 @@ impl Encoder {
         }
         pa.layernorm(&h, &xn, &self.post_ln.0, &self.post_ln.1, w, n, self.eps);
         // The merger: each cell's m*m consecutive rows as one row.
+        pa.label("merger");
         let mw = m * m * w;
         pa.mvt(&self.mm0, &xn, 0, mw, &up, 0, mw, cells);
         pa.ew(13, cells * mw, &up, 0, &self.mm0_b, 0, &up, 0, f32::from_bits(mw as u32));

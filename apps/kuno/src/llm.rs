@@ -121,6 +121,12 @@ pub fn fill_cache() -> Result<(), &'static str> {
     // Seeded with the cache already there: a fill per model adds to it (one file for all).
     let old = std::fs::read(&out).unwrap_or_default();
     gpu.seed_pipeline_cache(&old)?;
+    // The vision encoder's kernels too (a small picture compiles the lazily made ones).
+    if let Some(path) = std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten() {
+        let g = kuno_llm::Gguf::open(&[path]).map_err(|_| "native_load_failed")?;
+        let encoder = kuno_llm::vision::Encoder::new(&g, gpu.clone())?;
+        encoder.encode_picture(&vec![128u8; 64 * 64 * 3], 64, 64, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS)?;
+    }
     let engine = open_engine(&model, gpu.clone(), 64, mtp.as_ref())?;
     drop(engine);
     let data = gpu.pipeline_cache_data()?;
@@ -165,25 +171,8 @@ pub fn run_worker() -> Result<(), &'static str> {
             return Err(code);
         }
     };
-    // The vision encoder first (its memory before the language model's placement).
-    let vision = match std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten() {
-        Some(path) => {
-            let opened = kuno_llm::Gguf::open(&[path]).map_err(|_| "native_load_failed").and_then(|g| {
-                let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Pci(pci.clone())).map_err(|_| "native_gpu_memory_busy")?;
-                kuno_llm::vision::Encoder::new(&g, gpu)
-            });
-            match opened {
-                Ok(e) => Some(e),
-                Err(code) => {
-                    respond(&mut output, wire::ERROR, code.as_bytes())?;
-                    return Err(code);
-                }
-            }
-        }
-        None => None,
-    };
     let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Pci(pci.clone()));
-    let engine = gpu
+    let gpu = gpu
         .map_err(|_| "native_gpu_memory_busy")
         .and_then(|gpu| {
             // Compiled kernels from the installed cache, when there is one.
@@ -198,8 +187,20 @@ pub fn run_worker() -> Result<(), &'static str> {
                 let _ = gpu.seed_pipeline_cache(&data);
             }
             Ok(gpu)
-        })
-        .and_then(|gpu| open_engine(&model, gpu, context + SLACK, mtp.as_ref()).map_err(|e| engine_error(e, "native_load_failed")));
+        });
+    // The vision encoder first (its memory before the language model's placement), on the
+    // same device handle (its kernels from the same cache).
+    let vision = match (&gpu, std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten()) {
+        (Ok(gpu), Some(path)) => match kuno_llm::Gguf::open(&[path]).map_err(|_| "native_load_failed").and_then(|g| kuno_llm::vision::Encoder::new(&g, gpu.clone())) {
+            Ok(e) => Some(e),
+            Err(code) => {
+                respond(&mut output, wire::ERROR, code.as_bytes())?;
+                return Err(code);
+            }
+        },
+        _ => None,
+    };
+    let engine = gpu.and_then(|gpu| open_engine(&model, gpu, context + SLACK, mtp.as_ref()).map_err(|e| engine_error(e, "native_load_failed")));
     let mut engine = match engine {
         Ok(e) => e,
         Err(code) => {
@@ -292,22 +293,23 @@ fn serve(
         if tokens.iter().filter(|&&t| t == pad).count() != request.images.len() {
             return respond(output, wire::REJECTED, b"native_images_invalid");
         }
+        // Decoded and sized now (encoded later, only past what the caches already hold).
+        let align = encoder.patch * encoder.merge;
         for bytes in &request.images {
-            let picture = kuno_llm::vision::decode_image(bytes, 16384).and_then(|(rgb, w, h)| {
-                let rgb = Zeroizing::new(rgb);
-                encoder.encode_picture(&rgb, w, h, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS)
-            });
-            match picture {
-                Ok(p) => images.push(p),
-                Err("vision_image_invalid") => return respond(output, wire::REJECTED, b"native_images_invalid"),
-                Err(_) => return failed(output, "native_worker_failed"),
+            match kuno_llm::vision::decode_image(bytes, 16384) {
+                Ok((rgb, w, h)) => {
+                    let (tw, th) = kuno_llm::vision::target_size(w, h, align, IMAGE_MIN_TOKENS * align * align, IMAGE_MAX_TOKENS * align * align);
+                    let hash = picture_hash(bytes);
+                    images.push(Picture { rgb: Zeroizing::new(rgb), width: w, height: h, cells: (tw / align) * (th / align), hash });
+                }
+                Err(_) => return respond(output, wire::REJECTED, b"native_images_invalid"),
             }
         }
-        let mut wide = Zeroizing::new(Vec::with_capacity(tokens.len() + images.iter().map(|i| i.nx * i.ny).sum::<usize>()));
+        let mut wide = Zeroizing::new(Vec::with_capacity(tokens.len() + images.iter().map(|i| i.cells).sum::<usize>()));
         let mut k = 0;
         for &t in tokens.iter() {
             if t == pad {
-                wide.extend(std::iter::repeat(pad).take(images[k].nx * images[k].ny));
+                wide.extend(std::iter::repeat(pad).take(images[k].cells));
                 k += 1;
             } else {
                 wide.push(t);
@@ -343,14 +345,15 @@ fn serve(
     // Where the request starts, checked token for token (state holding more than the request,
     // a reply edited shorter, is never continued): the live state when the request extends it
     // exactly, else the longest saved point it extends that the caches still hold, else 0.
-    let live = engine.sequence().to_vec();
+    // Per position a key: its token, or for a picture's position the picture's hash and the
+    // position within it (the same tokens with another picture are another sequence).
+    let pad = tokenizer.encode("<|image_pad|>", true).ok().filter(|p| p.len() == 1).map(|p| p[0]);
+    let keys = position_keys(&tokens, pad, &images);
+    let live = saved.live.clone();
     let mut used = None;
-    // (A request with pictures starts over: tokens alone cannot tell pictures apart.)
-    let from = if !images.is_empty() {
-        0
-    } else if !live.is_empty() && tokens.len() > live.len() && tokens.starts_with(&live) {
+    let from = if !live.is_empty() && keys.len() > live.len() && keys.starts_with(&live) && engine.sequence().len() == live.len() {
         live.len()
-    } else if let Some(slot) = saved.best(engine, &tokens) {
+    } else if let Some(slot) = saved.best(engine, &keys, &tokens) {
         match engine.rewind(slot) {
             Ok(true) => {
                 used = Some(slot);
@@ -370,7 +373,35 @@ fn serve(
             return failed(output, "native_worker_failed");
         }
     }
-    let slot = saved.slot_for(&tokens, used);
+    let slot = saved.slot_for(&keys, used);
+    // The pictures past what is reused: encoded now (a reused prefix holds its own).
+    let mut encoded = Vec::new();
+    if !images.is_empty() {
+        let Some(encoder) = vision else {
+            return respond(output, wire::REJECTED, b"native_images_unsupported");
+        };
+        let mut start = 0;
+        let mut i = 0;
+        for img in &images {
+            // The picture's run: the next run of pad tokens.
+            while i < tokens.len() && Some(tokens[i]) != pad {
+                i += 1;
+            }
+            start = i;
+            i += img.cells;
+            if start >= from {
+                match encoder.encode_picture(&img.rgb, img.width, img.height, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS) {
+                    Ok(e) if e.nx * e.ny == img.cells => encoded.push(e),
+                    Ok(_) | Err("vision_image_invalid") => return respond(output, wire::REJECTED, b"native_images_invalid"),
+                    Err(_) => return failed(output, "native_worker_failed"),
+                }
+            } else if start + img.cells > from {
+                // (A reused prefix never ends inside a picture: prompts cannot end in one.)
+                return failed(output, "native_worker_failed");
+            }
+        }
+        let _ = start;
+    }
     let feed = tokens[from..].to_vec();
     let read = feed.len() as u64;
     let load_ns = started.elapsed().as_nanos() as u64;
@@ -393,7 +424,7 @@ fn serve(
     };
     // (Every draft the engine can take: decode drafts fewer where they do not pay.)
     let drafts = usize::MAX;
-    if !images.is_empty() && engine.set_images(std::mem::take(&mut images)).is_err() {
+    if !encoded.is_empty() && engine.set_images(std::mem::take(&mut encoded)).is_err() {
         return respond(output, wire::REJECTED, b"native_images_unsupported");
     }
     let result = engine.decode(&feed, request.outputs as usize, drafts, &mut sampler, Some(slot), constraint, &mut |token| {
@@ -432,7 +463,11 @@ fn serve(
     if let Err(e) = result {
         return failed(output, engine_error(e, "native_worker_failed"));
     }
-    saved.set(slot, tokens);
+    saved.set(slot, keys.clone());
+    // The live state: the prompt's keys, then the reply's tokens (text).
+    let mut live = keys;
+    live.extend(engine.sequence().get(tokens.len()..).unwrap_or(&[]).iter().map(|&t| t as u64));
+    saved.live = live;
     let rest = Zeroizing::new(decoder.finish());
     if !rest.is_empty() {
         respond(output, wire::TEXT, rest.as_bytes())?;
@@ -446,24 +481,65 @@ fn serve(
 /// The prompts of the engine's saved points, per slot, with their last use.
 #[derive(Default)]
 struct Saved {
-    slots: [Option<Zeroizing<Vec<u32>>>; POINTS],
+    slots: [Option<Zeroizing<Vec<u64>>>; POINTS],
     used: [u64; POINTS],
     clock: u64,
+    /// The live state's position keys (the prompt's, then the reply's tokens).
+    live: Vec<u64>,
 }
 
+/// A request's picture, decoded and sized (`cells` image tokens), and its content hash.
+struct Picture {
+    rgb: Zeroizing<Vec<u8>>,
+    width: usize,
+    height: usize,
+    cells: usize,
+    hash: u64,
+}
+
+/// Keys of picture positions start here (token ids are below 2^32).
+const IMAGE_KEY: u64 = 1 << 63;
+
+fn picture_hash(bytes: &[u8]) -> u64 {
+    use sha2::{Digest, Sha256};
+    u64::from_le_bytes(Sha256::digest(bytes)[..8].try_into().unwrap_or([0; 8]))
+}
+
+/// Position keys: a token's id, or for the k-th run of `pad` tokens (the k-th picture) the
+/// picture's hash mixed with the position within it.
+fn position_keys(tokens: &[u32], pad: Option<u32>, images: &[Picture]) -> Vec<u64> {
+    let mut keys = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    let mut k = 0;
+    while i < tokens.len() {
+        if Some(tokens[i]) == pad && k < images.len() {
+            for j in 0..images[k].cells {
+                keys.push(IMAGE_KEY | ((images[k].hash ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 1));
+            }
+            i += images[k].cells;
+            k += 1;
+        } else {
+            keys.push(tokens[i] as u64);
+            i += 1;
+        }
+    }
+    keys
+}
+
+
 impl Saved {
-    fn best(&self, engine: &Engine, tokens: &[u32]) -> Option<usize> {
+    fn best(&self, engine: &Engine, keys: &[u64], tokens: &[u32]) -> Option<usize> {
         self.slots
             .iter()
             .enumerate()
             .filter_map(|(k, p)| p.as_ref().map(|p| (k, p)))
-            .filter(|(k, p)| p.len() < tokens.len() && tokens.starts_with(p) && engine.point(*k) == Some(p.len()) && engine.holds(p))
+            .filter(|(k, p)| p.len() < keys.len() && keys.starts_with(p) && engine.point(*k) == Some(p.len()) && engine.holds(&tokens[..p.len()]))
             .max_by_key(|(_, p)| p.len())
             .map(|(k, _)| k)
     }
 
-    fn slot_for(&self, tokens: &[u32], keep: Option<usize>) -> usize {
-        if let Some(k) = self.slots.iter().position(|p| p.as_ref().is_some_and(|p| **p == *tokens)) {
+    fn slot_for(&self, keys: &[u64], keep: Option<usize>) -> usize {
+        if let Some(k) = self.slots.iter().position(|p| p.as_ref().is_some_and(|p| **p == *keys)) {
             return k;
         }
         (0..self.slots.len())
@@ -477,10 +553,10 @@ impl Saved {
         self.used[slot] = self.clock;
     }
 
-    fn set(&mut self, slot: usize, tokens: Zeroizing<Vec<u32>>) {
+    fn set(&mut self, slot: usize, keys: Vec<u64>) {
         self.clock += 1;
         self.used[slot] = self.clock;
-        self.slots[slot] = Some(tokens);
+        self.slots[slot] = Some(Zeroizing::new(keys));
     }
 
     fn clear(&mut self) {

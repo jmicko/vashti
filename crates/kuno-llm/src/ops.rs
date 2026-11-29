@@ -962,10 +962,11 @@ impl<'a> Pass<'a> {
     /// (On flash2's matrices, 16 queries a workgroup, when dim is a multiple of 32: callers pad,
     /// giving the head's own size as `real_dim` for the 1/sqrt(dim) scale.)
     #[allow(clippy::too_many_arguments)]
-    pub fn attend_all(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, dim: usize, real_dim: usize, tokens: usize) {
+    /// With `kv16` k and v hold halves (flash2 only).
+    pub fn attend_all(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, dim: usize, real_dim: usize, tokens: usize, kv16: bool) {
         let gate = &self.o.dummy;
         let matrices = dim % 32 == 0 && self.o.flash2.is_some();
-        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, heads, dim, tokens | 0x8000_0000, tokens, None, matrices, matrices, false, Some(1.0 / (real_dim as f32).sqrt()))
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, heads, dim, tokens | 0x8000_0000, tokens, None, matrices, matrices, kv16 && matrices, Some(1.0 / (real_dim as f32).sqrt()))
     }
     /// f32 rows into f16 storage (tohalf.comp): `rows` rows of n values, offsets and strides
     /// in values (all even).

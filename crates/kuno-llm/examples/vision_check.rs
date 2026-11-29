@@ -37,11 +37,21 @@ fn main() {
     eprintln!("loaded in {:.2}s", t0.elapsed().as_secs_f64());
     let (rgb, w, h) = ppm(&a[1]);
     for round in 0..2 {
+        if round == 1 && std::env::var_os("PROFILE").is_some() {
+            *kuno_llm::ops::PROFILE.lock().unwrap() = Some(Default::default());
+        }
         let t = std::time::Instant::now();
         // (MAX_TOKENS: the most image tokens, default 300 as strata-vision's.)
         let max: usize = std::env::var("MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
         let e = enc.encode_picture(&rgb, w, h, 8, max).unwrap();
         eprintln!("encode {round}: {}x{} cells in {:.3}s", e.nx, e.ny, t.elapsed().as_secs_f64());
+        if let Some(map) = kuno_llm::ops::PROFILE.lock().unwrap().take() {
+            let mut v: Vec<_> = map.into_iter().collect();
+            v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+            for (k, (ns, c)) in v {
+                eprintln!("  {k:16} {:8.1} ms ({c} steps)", ns / 1e6);
+            }
+        }
         if round == 1 && a.len() > 2 {
             let r = std::fs::read(&a[2]).unwrap();
             let word = |i: usize| i32::from_le_bytes(r[4 * i..4 * i + 4].try_into().unwrap()) as usize;
