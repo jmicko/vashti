@@ -196,6 +196,18 @@ pub struct Qwen4Exp<'g> {
     output: QMat,
     ple: Ple,
     rope: Buffer,
+    /// The rotary table's base (M-RoPE entries for image prompts are written from it).
+    rope_theta: f32,
+    /// Interleaved M-RoPE (rope.dimension_sections): pair i rotates by stream i % 3 (time,
+    /// height, width) of its cell. Per cell, the rotary position after it (text after an image
+    /// continues at p + max(nx, ny)) and whether its table entry differs from the identity.
+    rot_next: Vec<u32>,
+    rot_dirty: Vec<bool>,
+    /// The image token (`.ple.image_token_id`) and the next prompt's images: their rows
+    /// replace the embeddings of the image tokens' runs (first cell, nx, ny, rows).
+    image_token: Option<u32>,
+    pending_images: Vec<crate::vision::Encoded>,
+    images: Vec<(usize, usize, usize, Vec<f32>)>,
     s: Scratch,
     h: Host,
     vocab: usize,
@@ -683,6 +695,12 @@ impl<'g> Qwen4Exp<'g> {
             layers,
             ple,
             rope,
+            rope_theta: g.float(".rope.freq_base")?,
+            rot_next: vec![0; max_positions],
+            rot_dirty: vec![false; max_positions],
+            image_token: g.uint(".ple.image_token_id").ok().map(|v| v as u32),
+            pending_images: Vec::new(),
+            images: Vec::new(),
             s,
             h,
             vocab,
@@ -1361,6 +1379,23 @@ impl<'g> Qwen4Exp<'g> {
                 Ok(())
             })?;
         }
+        // Image rows in place of their tokens' embeddings (every stream), and the cells'
+        // rotary positions (M-RoPE) where an image changes them.
+        let pos0 = self.pos;
+        for (start, nx, _ny, rows) in &self.images {
+            let cells = rows.len() / D;
+            for j in 0..cells {
+                let c = start + j;
+                if c >= pos0 && c < pos0 + t {
+                    let e4 = &mut emb[(c - pos0) * HC * D..][..HC * D];
+                    for k in 0..HC {
+                        e4[k * D..][..D].copy_from_slice(&rows[j * D..][..D]);
+                    }
+                }
+            }
+            let _ = nx;
+        }
+        self.place_rotary(pos0, t)?;
         for &(st, n) in &subs {
             let k = subs.iter().position(|x| x.0 == st).unwrap_or(0);
             self.gpu.write_mapped(&self.h.emb, (k * MAX_BATCH * HC * D * 4) as u64, &emb[st * HC * D..(st + n) * HC * D])?;
@@ -2032,9 +2067,100 @@ impl<'g> Qwen4Exp<'g> {
     /// Prompt processing with the draft block: `forward` in batches, the draft block's cache
     /// written for every cell whose next token is known (all but the last position's, which
     /// the first draft runs). Afterwards `candidates()` holds the next token's.
+    /// Images for the next prompt, in order: each fills the next run of image tokens.
+    pub fn set_images(&mut self, images: Vec<crate::vision::Encoded>) -> Result<()> {
+        if self.image_token.is_none() && !images.is_empty() {
+            return Err("native_images_unsupported");
+        }
+        self.pending_images = images;
+        Ok(())
+    }
+
+    /// The pending images matched to `tokens`' runs of image tokens (from cell `base`).
+    fn bind_images(&mut self, base: usize, tokens: &[u32]) -> Result<()> {
+        self.images.clear();
+        let pending = std::mem::take(&mut self.pending_images);
+        let Some(pad) = self.image_token else {
+            return if pending.is_empty() { Ok(()) } else { Err("native_images_unsupported") };
+        };
+        let mut queue = pending.into_iter();
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens[i] != pad {
+                i += 1;
+                continue;
+            }
+            let run = tokens[i..].iter().take_while(|&&x| x == pad).count();
+            let img = queue.next().ok_or("native_image_count_mismatch")?;
+            if img.nx * img.ny != run || img.rows.len() != run * D {
+                return Err("native_image_count_mismatch");
+            }
+            self.images.push((base + i, img.nx, img.ny, img.rows));
+            i += run;
+        }
+        if queue.next().is_some() || tokens.last() == Some(&pad) {
+            return Err("native_image_count_mismatch");
+        }
+        Ok(())
+    }
+
+    /// The rotary positions of cells pos .. pos + t (and a few after, for drafts): text at
+    /// the next position, an image's cells at (p, p + y, p + x); table entries rewritten
+    /// where they differ from the identity (or did before).
+    fn place_rotary(&mut self, pos: usize, t: usize) -> Result<()> {
+        let half = ROT / 2;
+        let end = (pos + t + MAX_VERIFY + 2).min(self.max_positions);
+        let mut cell_pos = Vec::with_capacity(end - pos);
+        let mut next = if pos == 0 { 0 } else { self.rot_next[pos - 1] };
+        let mut c = pos;
+        while c < end {
+            let img = self.images.iter().find(|(s, nx, ny, _)| c >= *s && c < s + nx * ny);
+            match img {
+                Some(&(s, nx, ny, _)) => {
+                    let j = c - s;
+                    let (y, x) = ((j / nx) as u32, (j % nx) as u32);
+                    cell_pos.push([next, next + y, next + x]);
+                    self.rot_next[c] = if j + 1 == nx * ny { next + nx.max(ny) as u32 } else { next };
+                    if j + 1 == nx * ny {
+                        next += nx.max(ny) as u32;
+                    }
+                }
+                None => {
+                    cell_pos.push([next; 3]);
+                    // (cells past this forward are provisional: rewritten when they run)
+                    if c < pos + t {
+                        self.rot_next[c] = next + 1;
+                    }
+                    next += 1;
+                }
+            }
+            c += 1;
+        }
+        let needs = (pos..end).any(|c| self.rot_dirty[c] || cell_pos[c - pos] != [c as u32; 3]);
+        if !needs {
+            return Ok(());
+        }
+        let mut table = Vec::with_capacity((end - pos) * half * 2);
+        for (k, tw) in cell_pos.iter().enumerate() {
+            for i in 0..half {
+                let angle = tw[i % 3] as f32 * self.rope_theta.powf(-(i as f32) / half as f32);
+                let (s, c) = angle.sin_cos();
+                table.push(c);
+                table.push(s);
+            }
+            self.rot_dirty[pos + k] = *tw != [(pos + k) as u32; 3];
+        }
+        self.gpu.upload(&self.rope, (pos * half * 2 * 4) as u64, bytes_of(&table))
+    }
+
     pub fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
         if tokens.is_empty() {
             return Err("native_prompt_empty");
+        }
+        let bound = self.bind_images(self.pos, tokens);
+        if let Err(e) = bound {
+            self.images.clear();
+            return Err(e);
         }
         let base = self.pos;
         let total = base + tokens.len();
