@@ -94,6 +94,8 @@ pub struct Bank {
     /// `host_only` the device's own residents have none.
     pub hslot: Vec<u32>,
     pub host_only: bool,
+    /// With `load_host`: every record in plain host memory (no arena).
+    pub plain: Vec<u8>,
     pub xbuf: Option<std::sync::Arc<Buffer>>,
     /// Recent use per expert (a count decaying by half every HALF_LIFE tokens; in memory
     /// only: nothing about requests is kept).
@@ -158,6 +160,17 @@ impl Bank {
     /// records (models larger than host memory holds twice).
     #[allow(clippy::too_many_arguments)]
     pub fn load_split(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>, host_only: bool) -> Result<Self> {
+        Self::load_full(gpu, g, n, resident, extra, x, host_only, false)
+    }
+
+    /// A bank only the host computes from (a draft block's): its records in plain host
+    /// memory (not device-visible: the driver caps that).
+    pub fn load_host(gpu: &Gpu, g: &Gguf, n: &Names) -> Result<Self> {
+        Self::load_full(gpu, g, n, &[], &[], None, true, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_full(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>, host_only: bool, plain: bool) -> Result<Self> {
         // Records are read from the file straight into place (no copy of whole tensors).
         let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
         let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
@@ -195,15 +208,24 @@ impl Bank {
         let down_off = 2 * gseg / 4;
         let rec_words = (2 * gseg + dseg) / 4;
         let rec = rec_words * 4;
+        // Positional reads in parallel; past the page cache (O_DIRECT) when the model is
+        // larger than free memory (it would only evict itself).
+        let reader = g.file.positional_reader().map_err(|_| "model_read_failed")?;
         let rec_of = |e: usize, out: &mut [u8]| -> Result<()> {
             let fail = |_| "model_read_failed";
-            gv.read_range((e * gate_bytes) as u64, &mut out[..gate_bytes]).map_err(fail)?;
-            uv.read_range((e * gate_bytes) as u64, &mut out[gseg..gseg + gate_bytes]).map_err(fail)?;
-            dv.read_range((e * down_bytes) as u64, &mut out[2 * gseg..2 * gseg + down_bytes]).map_err(fail)
+            reader.read_range_direct(gv, (e * gate_bytes) as u64, &mut out[..gate_bytes]).map_err(fail)?;
+            reader.read_range_direct(uv, (e * gate_bytes) as u64, &mut out[gseg..gseg + gate_bytes]).map_err(fail)?;
+            reader.read_range_direct(dv, (e * down_bytes) as u64, &mut out[2 * gseg..2 * gseg + down_bytes]).map_err(fail)
         };
         let per_chunk = (CHUNK_BYTES / rec).max(1);
         let mut arena = Vec::new();
-        for c in 0..hosts.len().div_ceil(per_chunk) {
+        let mut plain_bytes = Vec::new();
+        if plain {
+            use rayon::prelude::*;
+            plain_bytes = vec![0u8; hosts.len() * rec];
+            plain_bytes.par_chunks_mut(rec).enumerate().try_for_each(|(i, out)| rec_of(hosts[i], out))?;
+        }
+        for c in 0..if plain { 0 } else { hosts.len().div_ceil(per_chunk) } {
             let n = per_chunk.min(hosts.len() - c * per_chunk);
             let m = gpu.mapped((n * rec) as u64)?;
             // SAFETY: just made; no pass uses it yet.
@@ -267,6 +289,7 @@ impl Bank {
             used: 10,
             hslot,
             host_only,
+            plain: plain_bytes,
             xoff: x.map_or(0, |x| x.1),
             xbuf: x.map(|x| x.0.clone()),
             uses: vec![0.0; experts],
@@ -281,8 +304,9 @@ impl Bank {
     /// Expert `e`'s weights in host memory (None for banks wholly on the device).
     pub fn host_expert(&self, e: usize) -> Option<HostExpert<'_>> {
         let (chunk, at) = self.host_at(e)?;
-        // SAFETY: the arena is only written at load; the device only reads it.
-        let bytes = unsafe { self.arena[chunk].bytes() };
+        // SAFETY: the arena is written at load and by trade passes the host waits for
+        // before it computes from the slots they touch.
+        let bytes = if self.plain.is_empty() { unsafe { self.arena[chunk].bytes() } } else { &self.plain[..] };
         let r = &bytes[at * 4..][..self.rec_words * 4];
         let rows = |dtype, rows: usize, cols, row_bytes: usize, at: usize| Rows { dtype, rows, cols, row_bytes, bytes: &r[at..at + rows * row_bytes] };
         Some(HostExpert {
@@ -294,7 +318,7 @@ impl Bank {
 
     /// Expert `e`'s record in the arena: (chunk, word offset).
     pub fn host_at(&self, e: usize) -> Option<(usize, usize)> {
-        if self.arena.is_empty() {
+        if self.arena.is_empty() && self.plain.is_empty() {
             return None;
         }
         let h = *self.hslot.get(e)?;
@@ -306,6 +330,9 @@ impl Bank {
 
     /// Host slot `h`'s record: (chunk, word offset).
     pub fn host_slot_at(&self, h: usize) -> (usize, usize) {
+        if !self.plain.is_empty() {
+            return (0, h * self.rec_words);
+        }
         (h / self.per_chunk, (h % self.per_chunk) * self.rec_words)
     }
 
@@ -598,6 +625,7 @@ impl Bank {
             used: 10,
             hslot: Vec::new(),
             host_only: false,
+            plain: Vec::new(),
             xoff: 0,
             xbuf: None,
             uses: vec![0.0; experts],

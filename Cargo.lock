@@ -2772,7 +2772,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kuno-audio",
- "kuno-glm",
  "kuno-image",
  "kuno-llm",
  "kuno-protocol",
@@ -2795,15 +2794,6 @@ dependencies = [
  "kuno-image",
  "kuno-text",
  "libc",
- "rayon",
-]
-
-[[package]]
-name = "kuno-glm"
-version = "0.1.0"
-dependencies = [
- "kuno-image",
- "kuno-text",
  "rayon",
 ]
 

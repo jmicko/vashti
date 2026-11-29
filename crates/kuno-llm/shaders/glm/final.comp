@@ -1,18 +1,18 @@
 // The model's output norm (one workgroup): the mean of the four streams X [4][n], RMS-normed
-// times weight, into out [n]. Workgroup z takes token z (X at z*4n, out at z*n).
+// times weight, into out [n]. Workgroup z takes token z (X at z*4n, out at o_off + z*n).
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer X { float x[]; };
 layout(set = 0, binding = 1) readonly buffer Weight { float weight[]; };
 layout(set = 0, binding = 2) writeonly buffer Out { float o[]; };
-layout(push_constant) uniform Constants { uint n; float eps; } p;
+layout(push_constant) uniform Constants { uint n; float eps; uint o_off; } p;
 
 shared float red[32];
 
 void main() {
     uint lane = gl_LocalInvocationIndex;
-    uint xb = gl_WorkGroupID.z * 4 * p.n, ob = gl_WorkGroupID.z * p.n;
+    uint xb = gl_WorkGroupID.z * 4 * p.n, ob = p.o_off + gl_WorkGroupID.z * p.n;
     float v[16];
     float s2 = 0.0;
     for (uint k = 0; k < 16; k++) {

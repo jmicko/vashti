@@ -104,7 +104,7 @@ pub fn input_block(kind: TensorType) -> usize {
         return 0;
     }
     match kind {
-        TensorType::Iq2S | TensorType::Iq3S | TensorType::Iq4Xs | TensorType::Iq3Xxs => 256,
+        TensorType::Iq2S | TensorType::Iq3S | TensorType::Iq4Xs | TensorType::Iq3Xxs | TensorType::Q2K | TensorType::Q3K => 256,
         TensorType::Iq4Nl | TensorType::Q2_0 => 32,
         _ => 0,
     }
@@ -121,6 +121,9 @@ fn avx2() -> bool {
 
 /// One raw GGUF row dotted with the input (quantized as `input_block(kind)` says).
 pub fn dot(kind: TensorType, row: &[u8], x: &Q8, scratch: &mut Vec<f32>) -> f32 {
+    if x.block == 256 && matches!(kind, TensorType::Q2K | TensorType::Q3K) {
+        return dot_k(kind, row, x);
+    }
     #[cfg(target_arch = "x86_64")]
     if x.block == input_block(kind) && x.block != 0 {
         // SAFETY: AVX2 and FMA were detected (input_block); the kernels read only within
@@ -827,6 +830,38 @@ mod tests {
     /// Random rows of each format against the decoded rows' f64 sums with the quantized
     /// input (the kernels must agree with decode-then-dot to rounding).
     #[test]
+    fn k_quants_match_decoding() {
+        let mut seed = 0x0fed_cba9_8765_4321u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (kind, scale_at) in [(TensorType::Q2K, [80usize, 82]), (TensorType::Q3K, [108, 108])] {
+            let cols = 2048;
+            let bb = kind.block_bytes() as usize;
+            let mut row = vec![0u8; cols / 256 * bb];
+            for b in row.iter_mut() {
+                *b = next() as u8;
+            }
+            for blk in row.chunks_exact_mut(bb) {
+                for at in scale_at {
+                    blk[at..at + 2].copy_from_slice(&0x2c00u16.to_le_bytes());
+                }
+            }
+            let x: Vec<f32> = (0..cols).map(|_| (next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5).collect();
+            let q = Q8::new(&x, 256);
+            let mut dec = vec![0f32; cols];
+            kind.decode(&row, &mut dec).unwrap();
+            let want: f64 = dec.iter().enumerate().map(|(i, &w)| f64::from(w) * f64::from(q.d[i / 256]) * f64::from(q.q[i])).sum();
+            let got = dot(kind, &row, &q, &mut Vec::new());
+            let scale = dec.iter().map(|v| v.abs() as f64).sum::<f64>() / cols as f64 * (cols as f64).sqrt();
+            assert!(((got as f64) - want).abs() <= 1e-4 * scale.max(1.0), "{kind:?}: {got} vs {want}");
+        }
+    }
+
+    #[test]
     fn kernels_match_decoding() {
         if !avx2() {
             return;
@@ -872,4 +907,83 @@ mod tests {
             assert!(((got2 as f64) - want).abs() <= 1e-4 * scale.max(1.0), "{kind:?} row: {got2} vs {want}");
         }
     }
+}
+
+/// Q2_K and Q3_K rows against a Q8_K input (integer sums per 16 values; kuno-glm's kernels,
+/// the draft block's experts' formats).
+pub fn dot_k(kind: TensorType, row: &[u8], x: &Q8) -> f32 {
+    const QK: usize = 256;
+    let bb = if kind == TensorType::Q2K { 84 } else { 110 };
+    let mut total = 0f32;
+    for (i, b) in row.chunks_exact(bb).enumerate() {
+        let q8 = &x.q[i * QK..][..QK];
+        if kind == TensorType::Q2K {
+            let (scales, packed) = (&b[..16], &b[16..80]);
+            let (d, dmin) = (half(&b[80..]), half(&b[82..]));
+            let (mut isum, mut msum) = (0i32, 0i32);
+            let mut is = 0;
+            for h in 0..2 {
+                let q = &packed[h * 32..][..32];
+                for j in 0..4 {
+                    let shift = 2 * j;
+                    for part in 0..2 {
+                        let sc = scales[is];
+                        is += 1;
+                        let at = h * 128 + j * 32 + part * 16;
+                        let (mut dot, mut sum) = (0i32, 0i32);
+                        for l in 0..16 {
+                            let x8 = i32::from(q8[at + l]);
+                            dot += i32::from((q[part * 16 + l] >> shift) & 3) * x8;
+                            sum += x8;
+                        }
+                        isum += i32::from(sc & 15) * dot;
+                        msum += i32::from(sc >> 4) * sum;
+                    }
+                }
+            }
+            total += x.d[i] * (d * isum as f32 - dmin * msum as f32);
+        } else {
+            let (hmask, packed, raw) = (&b[..32], &b[32..96], &b[96..108]);
+            let d = half(&b[108..]);
+            let word = |k: usize| u32::from_le_bytes([raw[4 * k], raw[4 * k + 1], raw[4 * k + 2], raw[4 * k + 3]]);
+            let (k1, k2) = (0x0303_0303u32, 0x0f0f_0f0fu32);
+            let (a0, a1, tmp) = (word(0), word(1), word(2));
+            let aux = [
+                (a0 & k2) | ((tmp & k1) << 4),
+                (a1 & k2) | (((tmp >> 2) & k1) << 4),
+                ((a0 >> 4) & k2) | (((tmp >> 4) & k1) << 4),
+                ((a1 >> 4) & k2) | (((tmp >> 6) & k1) << 4),
+            ];
+            let mut scales = [0i8; 16];
+            for (k, w) in aux.iter().enumerate() {
+                for (j, byte) in w.to_le_bytes().iter().enumerate() {
+                    scales[k * 4 + j] = *byte as i8;
+                }
+            }
+            let mut isum = 0i32;
+            let mut is = 0;
+            let mut m = 1u8;
+            for h in 0..2 {
+                let q = &packed[h * 32..][..32];
+                for j in 0..4 {
+                    let shift = 2 * j;
+                    for part in 0..2 {
+                        let sc = i32::from(scales[is]) - 32;
+                        is += 1;
+                        let at = h * 128 + j * 32 + part * 16;
+                        let mut dot = 0i32;
+                        for l in 0..16 {
+                            let low = i32::from((q[part * 16 + l] >> shift) & 3);
+                            let high = if hmask[part * 16 + l] & m != 0 { 0 } else { 4 };
+                            dot += (low - high) * i32::from(q8[at + l]);
+                        }
+                        isum += sc * dot;
+                    }
+                    m <<= 1;
+                }
+            }
+            total += x.d[i] * d * isum as f32;
+        }
+    }
+    total
 }

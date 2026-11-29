@@ -25,8 +25,6 @@ fn main() {
     // threads must inherit its filesystem policy from this initial thread.
     let result = if std::env::args().nth(1).as_deref() == Some("audio-worker") {
         kuno::audio::run_worker()
-    } else if std::env::args().nth(1).as_deref() == Some("glm-worker") {
-        kuno::glm::run_worker()
     } else if std::env::args().nth(1).as_deref() == Some("llm-worker") {
         kuno::llm::run_worker()
     } else if std::env::args().nth(1).as_deref() == Some("llm-cache-fill") {

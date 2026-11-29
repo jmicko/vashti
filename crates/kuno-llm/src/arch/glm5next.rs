@@ -46,6 +46,46 @@ struct Prefetch {
     base: u64,
 }
 
+/// Drafts a speculative step takes at most (KDA snapshots per draft: ~150 MB).
+pub const DRAFTS: usize = 2;
+/// Saved points kept (the ends of recent prompts: KDA states, ~150 MB each).
+pub const POINTS: usize = 2;
+
+/// The draft block (`blk.<layers>`, NextN): a plain-residual DSA block over the next token's
+/// embedding and the main model's final state at the position before; its experts on the
+/// host (all of them: the host is idle while drafting).
+struct Mtp {
+    eh: QMat,
+    enorm: Buffer,
+    hnorm: Buffer,
+    attn_norm: Buffer,
+    ffn_norm: Buffer,
+    head_norm: Buffer,
+    attention: Attention,
+    router: QMat,
+    bias: Buffer,
+    gu: QMat,
+    down: QMat,
+    bank: Bank,
+    clamp_shared: f32,
+    /// [e | h] normed inputs, eh's output (the residual), attention + residual, the end.
+    cat: Buffer,
+    res: Buffer,
+    inp: Buffer,
+    post: Buffer,
+    /// h inputs [tokens][n]; the main model's state at the last position processed.
+    h: Buffer,
+    last: Buffer,
+    emb: Mapped,
+}
+
+/// A saved point: per KDA block its state and conv history; the draft block's `last`.
+struct Point {
+    states: Vec<Buffer>,
+    last: Buffer,
+    len: Option<usize>,
+}
+
 /// The buffers one sub-batch carries from block to block.
 struct Carried<'a> {
     x: &'a Buffer,
@@ -196,7 +236,7 @@ impl Kernels {
             idxstore: k(include_bytes!("../../shaders/glm/idxstore.spv"), 4, 2)?,
             idxscore: k(include_bytes!("../../shaders/glm/idxscore.spv"), 4, 3)?,
             idxselect: gpu.kernel(include_bytes!("../../shaders/glm/idxselect.spv"), 2, 4, None)?,
-            fin: k(include_bytes!("../../shaders/glm/final.spv"), 3, 2)?,
+            fin: k(include_bytes!("../../shaders/glm/final.spv"), 3, 3)?,
             kdab: k(include_bytes!("../../shaders/glm/kdab.spv"), 9, 10)?,
             dsanorm_b: k(include_bytes!("../../shaders/glm/dsanorm_b.spv"), 4, 6)?,
             idxstore_b: k(include_bytes!("../../shaders/glm/idxstore_b.spv"), 4, 4)?,
@@ -334,6 +374,8 @@ pub struct Glm<'g> {
     seq: u32,
     /// Experts the host computed per token (statistics).
     pub host_runs: usize,
+    /// Host expert runs (token, expert pairs) so far.
+    pub host_count: std::sync::atomic::AtomicUsize,
     /// Trades planned after a forward (their copies open the next one), per forward at most
     /// `trades` (a trade moves ~9 MB each way); room for the records swaps move aside.
     pending: Vec<crate::experts::Trade>,
@@ -346,6 +388,16 @@ pub struct Glm<'g> {
     carry: Vec<[Buffer; 4]>,
     /// Per bank: a long batch's count of each expert's choices (group.comp's).
     usage: Vec<Mapped>,
+    mtp: Option<Mtp>,
+    /// The main model's final state per position of the last forward [tokens][n].
+    hall: Buffer,
+    /// Per block (KDA): its state and history after each of a verification's first tokens.
+    snaps: Vec<Option<Buffer>>,
+    points: Vec<Point>,
+    /// Per position the token last run there (the position-indexed caches' contents).
+    written: Vec<u32>,
+    /// Speculation: verifications, drafts proposed and accepted.
+    pub spec_stats: [usize; 3],
 }
 
 impl<'g> Glm<'g> {
@@ -360,6 +412,31 @@ impl<'g> Glm<'g> {
         let cat = |names: &[&str]| -> Result<QMat> { QMat::upload(&gpu, &g.concat(names)?, 1) };
         let vec = |name: &str| g.vector(name);
         let (n, d) = (dm.n, dm.d());
+        // A DSA block's attention (also the draft block's).
+        let dsa = |il: usize| -> Result<Attention> {
+            let b = |s: &str| format!("blk.{il}.{s}");
+            let mut norms = vec(&b("attn_q_a_norm.weight"))?;
+            norms.extend(vec(&b("attn_kv_a_norm.weight"))?);
+            let mut ip = vec(&b("indexer.k_norm.weight"))?;
+            ip.extend(vec(&b("indexer.k_norm.bias"))?);
+            ip.extend(vec(&b("indexer_compressor_ape.weight"))?);
+            Ok(Attention::Dsa {
+                q_a: mat(&b("attn_q_a.weight"))?,
+                kv_a: mat(&b("attn_kv_a_mqa.weight"))?,
+                norms: floats(&gpu, &norms)?,
+                q_b: mat(&b("attn_q_b.weight"))?,
+                k_b: mat(&b("attn_k_b.weight"))?,
+                v_b: mat(&b("attn_v_b.weight"))?,
+                out: mat(&b("attn_output.weight"))?,
+                latents: zeros(&gpu, max_positions * dm.kv_lora)?,
+                idx_kg: cat(&[&b("indexer.attn_k.weight"), &b("indexer_compressor_gate.weight")])?,
+                idx_proj: mat(&b("indexer.proj.weight"))?,
+                idx_qb: mat(&b("indexer.attn_q_b.weight"))?,
+                idx_params: floats(&gpu, &ip)?,
+                idx_keys: zeros(&gpu, max_positions * 256)?,
+                idx_pooled: zeros(&gpu, (max_positions / 4 + 1) * 128)?,
+            })
+        };
         let mut blocks = Vec::with_capacity(dm.layers);
         let mut moe = 0;
         for il in 0..dm.layers {
@@ -370,27 +447,7 @@ impl<'g> Glm<'g> {
                 Ok(Mixer { f: mat(&b(&format!("hc_{part}_fn.weight")))?, params: floats(&gpu, &params)?, norm: floats(&gpu, &vec(&b(norm))?)? })
             };
             let attention = if dm.dsa[il] {
-                let mut norms = vec(&b("attn_q_a_norm.weight"))?;
-                norms.extend(vec(&b("attn_kv_a_norm.weight"))?);
-                let mut ip = vec(&b("indexer.k_norm.weight"))?;
-                ip.extend(vec(&b("indexer.k_norm.bias"))?);
-                ip.extend(vec(&b("indexer_compressor_ape.weight"))?);
-                Attention::Dsa {
-                    q_a: mat(&b("attn_q_a.weight"))?,
-                    kv_a: mat(&b("attn_kv_a_mqa.weight"))?,
-                    norms: floats(&gpu, &norms)?,
-                    q_b: mat(&b("attn_q_b.weight"))?,
-                    k_b: mat(&b("attn_k_b.weight"))?,
-                    v_b: mat(&b("attn_v_b.weight"))?,
-                    out: mat(&b("attn_output.weight"))?,
-                    latents: zeros(&gpu, max_positions * dm.kv_lora)?,
-                    idx_kg: cat(&[&b("indexer.attn_k.weight"), &b("indexer_compressor_gate.weight")])?,
-                    idx_proj: mat(&b("indexer.proj.weight"))?,
-                    idx_qb: mat(&b("indexer.attn_q_b.weight"))?,
-                    idx_params: floats(&gpu, &ip)?,
-                    idx_keys: zeros(&gpu, max_positions * 256)?,
-                    idx_pooled: zeros(&gpu, (max_positions / 4 + 1) * 128)?,
-                }
+                dsa(il)?
             } else {
                 let mut conv = Vec::with_capacity(3 * d * 4);
                 for part in ["q", "k", "v"] {
@@ -457,7 +514,7 @@ impl<'g> Glm<'g> {
             lists: zeros(&gpu, 2 * dm.experts + lp + t * used)?,
             gpos: zeros(&gpu, lp * 2 * fe)?,
             ppos: zeros(&gpu, lp * n)?,
-            logits: zeros(&gpu, dm.vocab)?,
+            logits: zeros(&gpu, MAX_VERIFY * dm.vocab)?,
             top_a: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
             top_b: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
         };
@@ -466,7 +523,7 @@ impl<'g> Glm<'g> {
             xh: gpu.mapped((t * n * 4) as u64)?,
             route: gpu.mapped(((t * 2 * used + 4) * 4) as u64)?,
             eh: gpu.mapped((t * n * 4) as u64)?,
-            logits: gpu.mapped((2 * TOP_CANDIDATES * 4) as u64)?,
+            logits: gpu.mapped((MAX_VERIFY * 2 * TOP_CANDIDATES * 4) as u64)?,
             ent: gpu.mapped(((WEIGHT_OFF + GROUPS) * 4) as u64)?,
         };
         // The experts: the device's memory left (less a reserve) split evenly between the MoE
@@ -476,6 +533,57 @@ impl<'g> Glm<'g> {
             .map(|l| (l, Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") }))
             .collect();
         let rec = names.iter().map(|(_, n)| record_bytes(g, n)).max().transpose()?.unwrap_or(1);
+        let hall = zeros(&gpu, SUBS * t * n)?;
+        // The draft block and the KDA snapshots, with speculation.
+        // (Off by default: a verification reads so many more host-memory experts that it
+        // costs about what its accepted drafts save; KUNO_LLM_SPEC=1 turns it on.)
+        let spec = std::env::var("KUNO_LLM_SPEC").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > 0;
+        let il = dm.layers;
+        let mtp = if spec && g.has(&format!("blk.{il}.nextn.eh_proj.weight")) {
+            let b = |s: &str| format!("blk.{il}.{s}");
+            let nm = Names { gate: b("ffn_gate_exps.weight"), up: b("ffn_up_exps.weight"), down: b("ffn_down_exps.weight") };
+            let mut bank = Bank::load_host(&gpu, g, &nm)?;
+            bank.clamp = dm.clamp_expert.get(il).copied().unwrap_or(0.0);
+            bank.used = used;
+            Some(Mtp {
+                eh: mat(&b("nextn.eh_proj.weight"))?,
+                enorm: floats(&gpu, &vec(&b("nextn.enorm.weight"))?)?,
+                hnorm: floats(&gpu, &vec(&b("nextn.hnorm.weight"))?)?,
+                attn_norm: floats(&gpu, &vec(&b("attn_norm.weight"))?)?,
+                ffn_norm: floats(&gpu, &vec(&b("ffn_norm.weight"))?)?,
+                head_norm: floats(&gpu, &vec(&b("nextn.shared_head_norm.weight"))?)?,
+                attention: dsa(il)?,
+                router: mat(&b("ffn_gate_inp.weight"))?,
+                bias: floats(&gpu, &vec(&b("exp_probs_b.bias"))?)?,
+                gu: cat(&[&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight")])?,
+                down: mat(&b("ffn_down_shexp.weight"))?,
+                bank,
+                clamp_shared: dm.clamp_shared.get(il).copied().unwrap_or(0.0),
+                cat: zeros(&gpu, t * 2 * n)?,
+                res: zeros(&gpu, t * n)?,
+                inp: zeros(&gpu, t * n)?,
+                post: zeros(&gpu, t * n)?,
+                h: zeros(&gpu, t * n)?,
+                last: zeros(&gpu, n)?,
+                emb: gpu.mapped((t * n * 4) as u64)?,
+            })
+        } else {
+            None
+        };
+        let kda_words = dm.heads * dm.kda_head * dm.kda_head + 9 * d;
+        let snaps = blocks
+            .iter()
+            .map(|b| match (&b.attention, mtp.is_some()) {
+                (Attention::Kda { .. }, true) => zeros(&gpu, DRAFTS * kda_words).map(Some),
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let points = (0..POINTS)
+            .map(|_| -> Result<Point> {
+                let states = blocks.iter().filter(|b| matches!(b.attention, Attention::Kda { .. })).map(|_| zeros(&gpu, kda_words)).collect::<Result<Vec<_>>>()?;
+                Ok(Point { states, last: zeros(&gpu, n)?, len: None })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let carry = if prefetch {
             (1..SUBS)
                 .map(|_| -> Result<[Buffer; 4]> { Ok([zeros(&gpu, t * 4 * n)?, zeros(&gpu, t * 32)?, zeros(&gpu, t * n)?, zeros(&gpu, t * n)?]) })
@@ -559,6 +667,7 @@ impl<'g> Glm<'g> {
             released: 0,
             seq: 0,
             host_runs: 0,
+            host_count: Default::default(),
             pending: Vec::new(),
             turn: 0,
             trades,
@@ -567,6 +676,12 @@ impl<'g> Glm<'g> {
             pre,
             carry,
             usage,
+            mtp,
+            hall,
+            snaps,
+            points,
+            written: vec![u32::MAX; max_positions],
+            spec_stats: [0; 3],
         })
     }
 
@@ -679,13 +794,16 @@ impl<'g> Glm<'g> {
                 Ffn::Dense { .. } => None,
             };
             for (k, &(a, len)) in subs.iter().enumerate() {
-                passes.push(self.record(l, pos + a, len, 0, k, true)?);
+                passes.push(self.record(l, pos + a, len, 0, k, true, &[], 0, 0)?);
                 tags.push(bank.map(|b| (b, k == 0, k + 1 == nsub)));
             }
         }
-        let (a, len) = subs[nsub - 1];
-        passes.push(self.record(blocks, pos + a, len, 0, nsub - 1, true)?);
-        tags.push(None);
+        // Every sub-batch's output pass (its final states into hall; the last one's logits).
+        for (k, &(a, len)) in subs.iter().enumerate() {
+            let rows = if k + 1 == nsub { vec![len - 1] } else { Vec::new() };
+            passes.push(self.record(blocks, pos + a, len, 0, k, true, &rows, a, 0)?);
+            tags.push(None);
+        }
         let pf = self.pre.as_ref().ok_or("native_worker_failed")?;
         let nb = self.banks.len();
         // Bank b's copy: runs of consecutive host slots within an arena chunk, into slot b % 2.
@@ -782,8 +900,7 @@ impl<'g> Glm<'g> {
             pf.base += nb as u64;
         }
         result?;
-        self.pos += t;
-        self.history.extend_from_slice(tokens);
+        self.advance(tokens)?;
         for (bank, u) in self.banks.iter_mut().zip(&self.usage) {
             let mut counts = vec![0f32; dm.experts];
             self.gpu.read_mapped(u, 0, &mut counts)?;
@@ -793,7 +910,7 @@ impl<'g> Glm<'g> {
         if self.trade_tmp.is_some() {
             crate::experts::plan_trades(&mut self.banks, &mut self.pending, &mut self.turn, self.trades);
         }
-        Ok(())
+        self.mtp_follow(tokens, pos)
     }
 
     pub fn position(&self) -> usize {
@@ -826,7 +943,11 @@ impl<'g> Glm<'g> {
     /// FFN sum and ending with the router's choice (`seq` published after it) and the shared
     /// expert; with at most MAX_VERIFY tokens the device's experts follow (reading the route
     /// themselves), else they are `record_experts`' pass (after the host's lists).
-    fn record(&self, l: usize, pos: usize, t: usize, seq: u32, sub: usize, dev: bool) -> Result<Pass<'_>> {
+    /// `rows`: the output pass's logits rows (of this sub-batch's tokens), `hrow` the row of
+    /// `hall` its first token's final state goes to; `snaps`: KDA snapshots after each of the
+    /// first `snaps` tokens (a verification's).
+    #[allow(clippy::too_many_arguments)]
+    fn record(&self, l: usize, pos: usize, t: usize, seq: u32, sub: usize, dev: bool, rows: &[usize], hrow: usize, snaps: u32) -> Result<Pass<'_>> {
         let (s, dm) = (&self.s, &self.dims);
         let c = self.carried(sub);
         let n = dm.n;
@@ -846,14 +967,21 @@ impl<'g> Glm<'g> {
         }
         if l == dm.layers {
             p.label("output");
-            p.op(&self.k.fin, vec![c.x, &self.out_norm, &s.normed], vec![n as u32, f(dm.eps)], [1, 1, t as u32]);
-            p.mv_large(&self.output, &s.normed, (t - 1) * n, &s.logits, 0);
-            p.topk(&s.logits, 0, dm.vocab, TOP_CANDIDATES, &s.top_a, &s.top_b, self.h.logits.buffer(), 0);
+            p.op(&self.k.fin, vec![c.x, &self.out_norm, &self.hall], vec![n as u32, f(dm.eps), (hrow * n) as u32], [1, 1, t as u32]);
+            for (i, &r) in rows.iter().enumerate() {
+                if i > 0 {
+                    p.indep();
+                }
+                p.mv_large(&self.output, &self.hall, (hrow + r) * n, &s.logits, i * dm.vocab);
+            }
+            for i in 0..rows.len() {
+                p.topk(&s.logits, i * dm.vocab, dm.vocab, TOP_CANDIDATES, &s.top_a, &s.top_b, self.h.logits.buffer(), i * 2 * TOP_CANDIDATES);
+            }
             return Ok(p);
         }
         let b = &self.blocks[l];
         self.mix(&mut p, &b.attn_mix, t, sub);
-        self.attention(&mut p, &b.attention, pos, t);
+        self.attention(&mut p, &b.attention, pos, t, self.snaps[l].as_ref().filter(|_| snaps > 0).map(|b| (b, snaps)));
         self.post(&mut p, &s.blk, &s.zero, &s.zero, t, sub);
         self.mix(&mut p, &b.ffn_mix, t, sub);
         match &b.ffn {
@@ -902,7 +1030,7 @@ impl<'g> Glm<'g> {
         p
     }
 
-    fn attention<'a>(&'a self, p: &mut Pass<'a>, a: &'a Attention, pos: usize, t: usize) {
+    fn attention<'a>(&'a self, p: &mut Pass<'a>, a: &'a Attention, pos: usize, t: usize, snap: Option<(&'a Buffer, u32)>) {
         let (s, dm) = (&self.s, &self.dims);
         let n = dm.n;
         let tu = t as u32;
@@ -916,13 +1044,14 @@ impl<'g> Glm<'g> {
                 // f_b on f_a's 128, g_b on g_a's 128: [f | gate] in b.
                 p.mvt_grouped(fg_b, &s.c, 0, sr, &s.b, 0, 2 * d, t, d, 128);
                 p.label("kda");
-                if t == 1 {
+                if t == 1 && snap.is_none() {
                     p.op(&self.k.kda, vec![&s.a, conv, hist, &s.b, &s.c, params, state, &s.out], vec![d as u32, f(dm.lower), f(dm.eps), 256], [dm.heads as u32, 1, 1]);
                 } else {
+                    let (sb, sn) = snap.unwrap_or((&s.zero, 0));
                     p.op(
                         &self.k.kdab,
-                        vec![&s.a, conv, hist, &s.b, &s.c, params, state, &s.out, &s.zero],
-                        vec![d as u32, f(dm.lower), f(dm.eps), 256, tu, (3 * d) as u32, (2 * d) as u32, sr as u32, d as u32, 0],
+                        vec![&s.a, conv, hist, &s.b, &s.c, params, state, &s.out, sb],
+                        vec![d as u32, f(dm.lower), f(dm.eps), 256, tu, (3 * d) as u32, (2 * d) as u32, sr as u32, d as u32, sn],
                         [dm.heads as u32, 1, 1],
                     );
                 }
@@ -1016,7 +1145,16 @@ impl<'g> Glm<'g> {
     /// Runs `tokens` (at most MAX_BATCH) at the next positions; then `candidates()` holds the
     /// last token's most probable next tokens.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<()> {
+        self.forward_snap(tokens, false, 0)
+    }
+
+    /// `forward`; with `all` every token's candidates (`candidates_at`, at most MAX_VERIFY
+    /// tokens), with `snaps` KDA snapshots after each of the first `snaps` tokens (rollback).
+    pub fn forward_snap(&mut self, tokens: &[u32], all: bool, snaps: u32) -> Result<()> {
         let t = tokens.len();
+        if (all && t > MAX_VERIFY) || snaps as usize > DRAFTS {
+            return Err("native_batch_too_large");
+        }
         let dm = self.dims.clone();
         let n = dm.n;
         if t == 0 || t > MAX_BATCH || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= dm.vocab) {
@@ -1047,8 +1185,9 @@ impl<'g> Glm<'g> {
             crate::experts::record_trades(&mut p, &self.banks, &self.pending, self.trade_tmp.as_ref(), self.trade_words);
             passes.push((p, base));
         }
+        let rows: Vec<usize> = if all { (0..t).collect() } else { vec![t - 1] };
         for l in 0..=blocks {
-            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), 0, false)?, base + 2 * l as u64));
+            passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), 0, false, &rows, 0, snaps)?, base + 2 * l as u64));
             if !single && l < blocks {
                 if let Ffn::Moe { bank, .. } = &self.blocks[l].ffn {
                     passes.push((self.record_experts(*bank, t), base + 2 * l as u64 + 1));
@@ -1100,10 +1239,9 @@ impl<'g> Glm<'g> {
                 }
             }
             drop(passes);
-            self.pos += t;
-            self.history.extend_from_slice(tokens);
+            self.advance(tokens)?;
             self.adapt(&chosen);
-            return Ok(());
+            return self.mtp_follow(tokens, pos);
         }
         let mut pending = Vec::with_capacity(passes.len());
         let mut result = Ok(());
@@ -1146,6 +1284,7 @@ impl<'g> Glm<'g> {
                         self.write_lists(&mut device)?;
                     }
                     self.timeline.signal(base + 2 * l as u64 + 1)?;
+                    self.host_count.fetch_add(host.len(), std::sync::atomic::Ordering::Relaxed);
                     self.host_batch(*bank, &host, t)?;
                     self.timeline.signal(base + 2 * l as u64 + 2)
                 })();
@@ -1168,9 +1307,20 @@ impl<'g> Glm<'g> {
         release?;
         waited?;
         result?;
-        self.pos += t;
-        self.history.extend_from_slice(tokens);
+        self.advance(tokens)?;
         self.adapt(&chosen);
+        self.mtp_follow(tokens, pos)
+    }
+
+    /// The positions just run: history and the caches' record.
+    fn advance(&mut self, tokens: &[u32]) -> Result<()> {
+        for (i, &tok) in tokens.iter().enumerate() {
+            if let Some(w) = self.written.get_mut(self.pos + i) {
+                *w = tok;
+            }
+        }
+        self.pos += tokens.len();
+        self.history.extend_from_slice(tokens);
         Ok(())
     }
 
@@ -1275,3 +1425,326 @@ impl<'g> Glm<'g> {
         Ok(raw.chunks_exact(2).map(|p| (p[1].to_bits(), p[0])).collect())
     }
 }
+
+impl<'g> Glm<'g> {
+    /// The draft block up to its attention's input (in `normed`): the normed embedding and h
+    /// side by side, eh_proj into `res`, attn_norm.
+    fn mtp_front<'a>(&'a self, p: &mut Pass<'a>, m: &'a Mtp, t: usize) {
+        let (s, dm) = (&self.s, &self.dims);
+        let n = dm.n;
+        p.label("mtp");
+        p.rmsnorm(m.emb.buffer(), 0, n, &m.cat, 0, 2 * n, &m.enorm, n, t, 0, dm.eps, 1);
+        p.indep();
+        p.rmsnorm(&m.h, 0, n, &m.cat, n, 2 * n, &m.hnorm, n, t, 0, dm.eps, 1);
+        p.mvt(&m.eh, &m.cat, 0, 2 * n, &m.res, 0, n, t);
+        p.rmsnorm(&m.res, 0, n, &s.normed, 0, n, &m.attn_norm, n, t, 0, dm.eps, 1);
+    }
+
+    /// The draft block catches up on the positions `tokens` were just run at (from `pos`):
+    /// cell p reads the embedding of the token at p and the main model's final state at
+    /// p - 1, and writes its caches at p. Its `last` becomes the last position's state.
+    fn mtp_follow(&mut self, tokens: &[u32], pos: usize) -> Result<()> {
+        let Some(m) = &self.mtp else { return Ok(()) };
+        let n = self.dims.n;
+        let t = tokens.len();
+        let mut row = vec![0f32; n];
+        for a in (0..t).step_by(MAX_BATCH) {
+            let len = (t - a).min(MAX_BATCH);
+            let mut emb = Vec::with_capacity(len * n);
+            for &tok in &tokens[a..a + len] {
+                self.g.rows("token_embd.weight", tok as usize, 1)?.decode_row(0, &mut row)?;
+                emb.extend_from_slice(&row);
+            }
+            self.gpu.write_mapped(&m.emb, 0, &emb)?;
+            let mut p = Pass::new(&self.o);
+            p.label("mtp");
+            if a == 0 {
+                p.copyw(n, &m.last, 0, &m.h, 0);
+            } else {
+                p.copyw(n, &self.hall, (a - 1) * n, &m.h, 0);
+            }
+            if len > 1 {
+                p.indep();
+                p.copyw((len - 1) * n, &self.hall, a * n, &m.h, n);
+            }
+            self.mtp_front(&mut p, m, len);
+            self.attention(&mut p, &m.attention, pos + a, len, None);
+            p.run(&self.gpu)?;
+        }
+        let mut p = Pass::new(&self.o);
+        p.copyw(n, &self.hall, (t - 1) * n, &m.last, 0);
+        p.run(&self.gpu)
+    }
+
+    /// One draft: the draft block on `token` at `pos`, h from its `h` row 0 (then its own
+    /// output state, the next draft's input). Returns its candidates.
+    fn mtp_draft(&mut self, token: u32, pos: usize) -> Result<Vec<(u32, f32)>> {
+        let seq = self.next_seq();
+        let Some(m) = &self.mtp else { return Err("native_worker_failed") };
+        let (s, dm) = (&self.s, &self.dims);
+        let n = dm.n;
+        let mut row = vec![0f32; n];
+        self.g.rows("token_embd.weight", token as usize, 1)?.decode_row(0, &mut row)?;
+        self.gpu.write_mapped(&m.emb, 0, &row)?;
+        let mut p = Pass::new(&self.o);
+        self.mtp_front(&mut p, m, 1);
+        self.attention(&mut p, &m.attention, pos, 1, None);
+        p.label("mtp");
+        p.ew(4, n, &m.res, 0, &s.blk, 0, &m.inp, 0, 0.0);
+        p.rmsnorm(&m.inp, 0, n, &s.normed, 0, n, &m.ffn_norm, n, 1, 0, dm.eps, 1);
+        p.copy(n, 1, &s.normed, 0, 0, self.h.xh.buffer(), 0, 0);
+        p.indep();
+        p.mvt(&m.router, &s.normed, 0, n, &s.rl, 0, dm.experts, 1);
+        p.router_sigmoid(&s.rl, &m.bias, self.h.route.buffer(), dm.experts, dm.used, dm.norm, dm.scale, 1, 2 * dm.used, seq);
+        p.indep();
+        let fs = m.gu.rows / 2;
+        p.mvt(&m.gu, &s.normed, 0, n, &s.gu, 0, 2 * fs, 1);
+        p.glu(&s.gu, &s.act, fs, 1, m.clamp_shared);
+        p.mvt(&m.down, &s.act, 0, fs, &s.shared, 0, n, 1);
+        p.run(&self.gpu)?;
+        drop(p);
+        // Its routed experts on the host.
+        let route = self.routes(1)?.remove(0);
+        let mut x = vec![0f32; n];
+        self.gpu.read_mapped(&self.h.xh, 0, &mut x)?;
+        self.gpu.write_mapped(&self.h.eh, 0, &m.bank.host_sum(&route, &x))?;
+        let mut p = Pass::new(&self.o);
+        p.label("mtp");
+        p.ew(4, n, &m.inp, 0, &s.shared, 0, &m.post, 0, 0.0);
+        p.ew(4, n, &m.post, 0, self.h.eh.buffer(), 0, &m.post, 0, 0.0);
+        p.rmsnorm(&m.post, 0, n, &m.h, 0, n, &m.head_norm, n, 1, 0, dm.eps, 1);
+        p.mv_large(&self.output, &m.h, 0, &s.logits, 0);
+        p.topk(&s.logits, 0, dm.vocab, TOP_CANDIDATES, &s.top_a, &s.top_b, self.h.logits.buffer(), 0);
+        p.run(&self.gpu)?;
+        self.candidates()
+    }
+
+    /// One speculative step: `x` is the token decided for the next position (not yet run).
+    /// The draft block proposes up to `drafts` tokens; one forward checks them with `x`;
+    /// `sample` picks each position's token. Returns the tokens decided (the last, not yet
+    /// run, is the next `x`).
+    pub fn speculate(&mut self, x: u32, drafts: usize, sample: &mut dyn FnMut(&[(u32, f32)]) -> u32) -> Result<Vec<u32>> {
+        let drafts = drafts.min(DRAFTS).min(self.max_positions.saturating_sub(self.pos + 1));
+        if self.mtp.is_none() || drafts == 0 {
+            self.forward(&[x])?;
+            return Ok(vec![sample(&self.candidates()?)]);
+        }
+        let start = self.pos;
+        if let Some(m) = &self.mtp {
+            let mut p = Pass::new(&self.o);
+            p.copyw(self.dims.n, &m.last, 0, &m.h, 0);
+            p.run(&self.gpu)?;
+        }
+        let mut batch = vec![x];
+        let mut y = x;
+        for i in 0..drafts {
+            let c = self.mtp_draft(y, start + i)?;
+            y = sample(&c);
+            batch.push(y);
+        }
+        self.forward_snap(&batch, true, drafts as u32)?;
+        let mut z = Vec::with_capacity(batch.len());
+        for i in 0..batch.len() {
+            let zi = sample(&self.candidates_at(i)?);
+            z.push(zi);
+            if i + 1 >= batch.len() || batch[i + 1] != zi {
+                break;
+            }
+        }
+        let accepted = z.len() - 1;
+        self.spec_stats[0] += 1;
+        self.spec_stats[1] += drafts;
+        self.spec_stats[2] += accepted;
+        if accepted < drafts {
+            self.rollback(batch.len(), accepted + 1)?;
+        }
+        Ok(z)
+    }
+
+    /// After a verification of `t` tokens keeps its first `keep`: the KDA states and
+    /// histories from their snapshots, the draft block's `last` from that position.
+    fn rollback(&mut self, t: usize, keep: usize) -> Result<()> {
+        if keep == 0 || keep >= t || keep > DRAFTS {
+            return Err("native_rollback_invalid");
+        }
+        let dm = &self.dims;
+        let (d, n) = (dm.d(), dm.n);
+        let state = dm.heads * dm.kda_head * dm.kda_head;
+        let stride = state + 9 * d;
+        let mut p = Pass::new(&self.o);
+        for (b, sn) in self.blocks.iter().zip(&self.snaps) {
+            if let (Attention::Kda { hist, state: st, .. }, Some(sn)) = (&b.attention, sn) {
+                p.copyw(state, sn, (keep - 1) * stride, st, 0);
+                p.indep();
+                p.copyw(9 * d, sn, (keep - 1) * stride + state, hist, 0);
+                p.indep();
+            }
+        }
+        if let Some(m) = &self.mtp {
+            p.copyw(n, &self.hall, (keep - 1) * n, &m.last, 0);
+        }
+        p.run(&self.gpu)?;
+        drop(p);
+        self.pos -= t - keep;
+        self.history.truncate(self.pos);
+        Ok(())
+    }
+
+    /// Row `i` of the last forward's candidates (a verification's every token).
+    pub fn candidates_at(&self, i: usize) -> Result<Vec<(u32, f32)>> {
+        let mut raw = vec![0f32; 2 * TOP_CANDIDATES];
+        self.gpu.read_mapped(&self.h.logits, (i * 2 * TOP_CANDIDATES * 4) as u64, &mut raw)?;
+        Ok(raw.chunks_exact(2).map(|p| (p[1].to_bits(), p[0])).collect())
+    }
+
+    /// The last forward's first logits row in full (constrained first tokens).
+    pub fn full_logits(&self) -> Result<Vec<f32>> {
+        let v = self.dims.vocab;
+        let rb = self.gpu.readback((v * 4) as u64)?;
+        let mut out = vec![0f32; v];
+        self.gpu.read_floats(&self.s.logits, 0, &rb, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn sequence(&self) -> &[u32] {
+        &self.history
+    }
+    pub fn max_positions(&self) -> usize {
+        self.max_positions
+    }
+    /// Whether the position-indexed caches still hold `tokens` from position 0.
+    pub fn holds(&self, tokens: &[u32]) -> bool {
+        tokens.len() <= self.written.len() && self.written[..tokens.len()] == *tokens
+    }
+    pub fn point(&self, k: usize) -> Option<usize> {
+        self.points.get(k).and_then(|p| p.len)
+    }
+    pub fn forget_points(&mut self) {
+        self.points.iter_mut().for_each(|p| p.len = None);
+    }
+
+    fn copy_point(&self, k: usize, save: bool) -> Result<()> {
+        let pt = self.points.get(k).ok_or("native_point_invalid")?;
+        let dm = &self.dims;
+        let state = dm.heads * dm.kda_head * dm.kda_head;
+        let d = dm.d();
+        let mut p = Pass::new(&self.o);
+        let kda = self.blocks.iter().filter_map(|b| match &b.attention {
+            Attention::Kda { hist, state, .. } => Some((hist, state)),
+            _ => None,
+        });
+        for ((hist, st), buf) in kda.zip(&pt.states) {
+            if save {
+                p.copyw(state, st, 0, buf, 0);
+                p.indep();
+                p.copyw(9 * d, hist, 0, buf, state);
+            } else {
+                p.copyw(state, buf, 0, st, 0);
+                p.indep();
+                p.copyw(9 * d, buf, state, hist, 0);
+            }
+            p.indep();
+        }
+        if let Some(m) = &self.mtp {
+            if save { p.copyw(dm.n, &m.last, 0, &pt.last, 0) } else { p.copyw(dm.n, &pt.last, 0, &m.last, 0) }
+        }
+        p.run(&self.gpu)
+    }
+
+    /// Saves the live state (right after a prompt) as point `k`.
+    pub fn save_point(&mut self, k: usize) -> Result<()> {
+        self.copy_point(k, true)?;
+        self.points[k].len = Some(self.pos);
+        Ok(())
+    }
+
+    /// Returns to point `k` (false if it is not saved, or the caches no longer hold it).
+    pub fn rewind(&mut self, k: usize) -> Result<bool> {
+        let Some(len) = self.point(k) else { return Ok(false) };
+        if len == 0 || len > self.history.len() || !self.holds(&self.history[..len].to_vec()) {
+            return Ok(false);
+        }
+        self.copy_point(k, false)?;
+        self.pos = len;
+        self.history.truncate(len);
+        Ok(true)
+    }
+
+    /// Back to an empty sequence: every KDA state and history cleared (the position-indexed
+    /// caches are overwritten as positions are run).
+    pub fn reset(&mut self) -> Result<()> {
+        let mut p = Pass::new(&self.o);
+        for b in &self.blocks {
+            if let Attention::Kda { hist, state, .. } = &b.attention {
+                for buf in [hist, state] {
+                    let n = (buf.bytes() / 4) as usize;
+                    p.ew(9, n, buf, 0, buf, 0, buf, 0, 0.0);
+                    p.indep();
+                }
+            }
+        }
+        if let Some(m) = &self.mtp {
+            p.ew(9, self.dims.n, &m.last, 0, &m.last, 0, &m.last, 0, 0.0);
+        }
+        p.run(&self.gpu)?;
+        drop(p);
+        self.pos = 0;
+        self.history.clear();
+        self.written.iter_mut().for_each(|w| *w = u32::MAX);
+        Ok(())
+    }
+
+    /// Serves one request after the caller chose where it starts: `feed` (the prompt past the
+    /// live state) is read (point `save` saved at its end), then up to `count` tokens are
+    /// decided (speculating with up to `drafts` drafts), each handed to `emit` until it
+    /// returns false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode(
+        &mut self,
+        feed: &[u32],
+        count: usize,
+        drafts: usize,
+        sampler: &mut crate::sample::Sampler,
+        save: Option<usize>,
+        first: crate::sample::First,
+        emit: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<()> {
+        use crate::sample::First;
+        self.prompt(feed)?;
+        if let Some(k) = save {
+            self.save_point(k)?;
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let candidates = match first {
+            First::Any => self.candidates()?,
+            First::Not(stops) => self.candidates()?.into_iter().filter(|c| !stops.contains(&c.0)).collect(),
+            First::Only(allowed) => {
+                let logits = self.full_logits()?;
+                let mut c: Vec<(u32, f32)> = allowed.iter().map(|&t| (t, logits[t as usize])).collect();
+                c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                c.truncate(TOP_CANDIDATES);
+                c
+            }
+        };
+        let mut x = sampler.choose(&candidates);
+        let mut outputs = 1;
+        if !emit(x) {
+            return Ok(());
+        }
+        while outputs < count {
+            let room = count - outputs;
+            let ys = self.speculate(x, drafts.min(room - 1), &mut |c| sampler.choose(c))?;
+            for &y in &ys {
+                outputs += 1;
+                if !emit(y) || outputs >= count {
+                    return Ok(());
+                }
+            }
+            x = *ys.last().ok_or("native_worker_failed")?;
+        }
+        Ok(())
+    }
+}
+

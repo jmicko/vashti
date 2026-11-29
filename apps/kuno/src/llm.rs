@@ -1,16 +1,94 @@
-//! The worker of Kuno's own language-model engine (`kuno-llm`) for the native text model
-//! (qwen4exp, Qwen3.8 Flash Next): the same pipe protocol as the GLM worker (KNT2/KNT3
-//! requests, KNR2 frames), the enrolled settings file of the native text model (its shards
-//! and the MTP sidecar). Resumes token-exactly: the live state when the request extends it,
-//! else the longest saved point it extends, else the start. Speculates with the MTP block.
+//! The worker of Kuno's own language-model engine (`kuno-llm`), for every architecture it
+//! runs (the model file says which): the native text model (qwen4exp, Qwen3.8 Flash Next:
+//! the enrolled settings file, its shards and MTP sidecar) and GLM 5.3 Flash (glm5-next: a
+//! directory of shards). The native text pipe (KNT2/KNT3 requests, KNR2 frames). Resumes
+//! token-exactly: the live state when the request extends it, else the longest saved point
+//! it extends, else the start. Speculates with the model's draft block where it pays.
 use crate::native_protocol as wire;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
-use kuno_llm::arch::qwen4exp::{DRAFTS, POINTS, Qwen4Exp};
+use kuno_llm::arch::glm5next::Glm;
+use kuno_llm::arch::qwen4exp::{POINTS, Qwen4Exp};
 use kuno_llm::sample::{First, Sampler};
+
+/// An architecture's engine (the serving calls they share).
+enum Engine<'g> {
+    Qwen(Qwen4Exp<'g>),
+    Glm(Glm<'g>),
+}
+
+macro_rules! each {
+    ($e:expr, $m:ident ( $($a:expr),* )) => {
+        match $e {
+            Engine::Qwen(x) => x.$m($($a),*),
+            Engine::Glm(x) => x.$m($($a),*),
+        }
+    };
+}
+
+impl Engine<'_> {
+    fn sequence(&self) -> &[u32] {
+        each!(self, sequence())
+    }
+    fn position(&self) -> usize {
+        each!(self, position())
+    }
+    fn holds(&self, t: &[u32]) -> bool {
+        each!(self, holds(t))
+    }
+    fn point(&self, k: usize) -> Option<usize> {
+        each!(self, point(k))
+    }
+    fn rewind(&mut self, k: usize) -> Result<bool, &'static str> {
+        each!(self, rewind(k))
+    }
+    fn reset(&mut self) -> Result<(), &'static str> {
+        each!(self, reset())
+    }
+    fn forget_points(&mut self) {
+        each!(self, forget_points())
+    }
+    /// Drafts a step takes: Qwen's MTP block pays; GLM's verifications read too many more of
+    /// its host-memory experts to (KUNO_LLM_SPEC turns its draft block on).
+    fn drafts(&self) -> usize {
+        match self {
+            Engine::Qwen(_) => kuno_llm::arch::qwen4exp::DRAFTS,
+            Engine::Glm(_) => kuno_llm::arch::glm5next::DRAFTS,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn decode(&mut self, feed: &[u32], count: usize, drafts: usize, sampler: &mut Sampler, save: Option<usize>, first: First, emit: &mut dyn FnMut(u32) -> bool) -> Result<(), &'static str> {
+        each!(self, decode(feed, count, drafts, sampler, save, first, emit))
+    }
+}
+
+/// The model's files: a settings file (the native text model's: shards, MTP sidecar), or a
+/// directory of shards.
+fn sources(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str> {
+    let p = std::path::Path::new(path);
+    if p.is_dir() {
+        let mut shards: Vec<PathBuf> = std::fs::read_dir(p)
+            .map_err(|_| "native_load_failed")?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+            .collect();
+        shards.sort();
+        return Ok((shards, None));
+    }
+    settings(path)
+}
+
+/// Opens the engine the model's architecture takes.
+fn open_engine<'g>(model: &'g kuno_llm::Gguf, gpu: kuno_image::engine::gpu::Gpu, positions: usize, mtp: Option<&kuno_llm::Gguf>) -> Result<Engine<'g>, &'static str> {
+    match model.arch.as_str() {
+        "qwen4exp" => Qwen4Exp::with_mtp(model, gpu, positions, mtp, None).map(Engine::Qwen),
+        "glm5-next" => Glm::new(model, gpu, positions).map(Engine::Glm),
+        _ => Err("model_architecture_unsupported"),
+    }
+}
 
 /// Positions beyond the request's context the engine keeps (a verification's drafts).
 const SLACK: usize = 8;
@@ -49,9 +127,9 @@ fn code_cache() -> Option<PathBuf> {
 /// Largest cache read.
 const CACHE_MAX: u64 = 512 << 20;
 
-/// `kuno llm-cache-fill <settings> <pci> <output>`: makes every kernel of the engine for the
-/// model and device and writes the pipeline cache to `output` (code only; the only writable
-/// place is the output's directory).
+/// `kuno llm-cache-fill <source> <pci> <output>`: makes every kernel of the engine for the
+/// model and device and writes the pipeline cache to `output`, adding to what it holds (one
+/// fill per model; code only; the only writable place is the output's directory).
 pub fn fill_cache() -> Result<(), &'static str> {
     crate::image_privacy::protect_process()?;
     let mut args = std::env::args().skip(2);
@@ -63,15 +141,17 @@ pub fn fill_cache() -> Result<(), &'static str> {
     }
     let dir = out.parent().ok_or("missing_cache_output")?.to_path_buf();
     crate::image_privacy::restrict_filesystem_with_writable(Some(&dir))?;
-    let (shards, mtp) = settings(&settings_path)?;
+    let (shards, mtp) = sources(&settings_path)?;
     let model = kuno_llm::Gguf::open(&shards).map_err(|_| "native_load_failed")?;
     let mtp = match mtp {
         Some(p) => Some(kuno_llm::Gguf::open(&[p]).map_err(|_| "native_load_failed")?),
         None => None,
     };
     let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Pci(pci)).map_err(|_| "native_gpu_memory_busy")?;
-    gpu.seed_pipeline_cache(&[])?;
-    let engine = Qwen4Exp::with_mtp(&model, gpu.clone(), 64, mtp.as_ref(), None)?;
+    // Seeded with the cache already there: a fill per model adds to it (one file for all).
+    let old = std::fs::read(&out).unwrap_or_default();
+    gpu.seed_pipeline_cache(&old)?;
+    let engine = open_engine(&model, gpu.clone(), 64, mtp.as_ref())?;
     drop(engine);
     let data = gpu.pipeline_cache_data()?;
     let tmp = dir.join(".kuno-llm.vkcache.tmp");
@@ -80,7 +160,7 @@ pub fn fill_cache() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `kuno llm-worker <settings> <pci> <context>`: serves requests until stdin closes.
+/// `kuno llm-worker <source> <pci> <context>`: serves requests until stdin closes.
 pub fn run_worker() -> Result<(), &'static str> {
     crate::image_privacy::protect_process()?;
     crate::image_privacy::require_no_swap()?;
@@ -96,7 +176,7 @@ pub fn run_worker() -> Result<(), &'static str> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let opened = (|| {
-        let (shards, mtp) = settings(&settings_path)?;
+        let (shards, mtp) = sources(&settings_path)?;
         let model = kuno_llm::Gguf::open(&shards).map_err(|_| "native_load_failed")?;
         let mtp = match mtp {
             Some(p) => Some(kuno_llm::Gguf::open(&[p]).map_err(|_| "native_load_failed")?),
@@ -130,7 +210,7 @@ pub fn run_worker() -> Result<(), &'static str> {
             }
             Ok(gpu)
         })
-        .and_then(|gpu| Qwen4Exp::with_mtp(&model, gpu, context + SLACK, mtp.as_ref(), None).map_err(|e| engine_error(e, "native_load_failed")));
+        .and_then(|gpu| open_engine(&model, gpu, context + SLACK, mtp.as_ref()).map_err(|e| engine_error(e, "native_load_failed")));
     let mut engine = match engine {
         Ok(e) => e,
         Err(code) => {
@@ -138,9 +218,10 @@ pub fn run_worker() -> Result<(), &'static str> {
             return Err(code);
         }
     };
-    // The tokens that end a reply.
+    // The tokens that end a reply (those the vocabulary has): end of text, the end of a
+    // turn or the next one, a tool result.
     let mut stops = vec![tokenizer.eos_token_id()];
-    for marker in ["<|im_end|>", "<|endoftext|>", "<|im_start|>"] {
+    for marker in ["<|im_end|>", "<|endoftext|>", "<|im_start|>", "<|user|>", "<|observation|>"] {
         if let Ok(ids) = tokenizer.encode(marker, true)
             && ids.len() == 1
             && !stops.contains(&ids[0])
@@ -163,7 +244,7 @@ pub fn run_worker() -> Result<(), &'static str> {
 /// One request: text frames as tokens are decided, then DONE (or REJECTED before running).
 /// An engine failure ends the worker (its state is then unknown).
 fn serve(
-    engine: &mut Qwen4Exp,
+    engine: &mut Engine,
     tokenizer: &kuno_text::Qwen35Tokenizer,
     stops: &[u32],
     context: usize,
@@ -269,7 +350,8 @@ fn serve(
     } else {
         First::Any
     };
-    let result = engine.decode(&feed, request.outputs as usize, DRAFTS, &mut sampler, Some(slot), constraint, &mut |token| {
+    let drafts = engine.drafts();
+    let result = engine.decode(&feed, request.outputs as usize, drafts, &mut sampler, Some(slot), constraint, &mut |token| {
         first.get_or_insert_with(Instant::now);
         if stops.contains(&token) {
             eos = true;
@@ -325,7 +407,7 @@ struct Saved {
 }
 
 impl Saved {
-    fn best(&self, engine: &Qwen4Exp, tokens: &[u32]) -> Option<usize> {
+    fn best(&self, engine: &Engine, tokens: &[u32]) -> Option<usize> {
         self.slots
             .iter()
             .enumerate()

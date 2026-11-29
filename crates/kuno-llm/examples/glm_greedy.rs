@@ -29,24 +29,34 @@ fn main() {
     };
     prof(std::env::var_os("PROFILE_PROMPT").is_some());
     let t1 = std::time::Instant::now();
-    m.prompt(&ids).expect("prompt");
-    let top = m.candidates().unwrap();
-    eprintln!("prompt {:.1}s; top {:?}", t1.elapsed().as_secs_f64(), &top[..4]);
-    prof(false);
-    prof(std::env::var_os("PROFILE").is_some());
-    let mut x = top[0].0;
+    let drafts: usize = std::env::var("DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let mut sampler = kuno_llm::sample::Sampler::new(1, 0.0, 0, 1.0, 0.0);
     let mut text = Vec::new();
-    let t2 = std::time::Instant::now();
-    for _ in 0..n {
-        text.extend_from_slice(tok.token_bytes(x).unwrap_or(&[]));
-        if tok.is_special(x) {
-            break;
+    let mut first_at = None;
+    let mut host0 = 0;
+    // (The counter, read from the callback while decode holds the engine.)
+    let counter: *const std::sync::atomic::AtomicUsize = &m.host_count;
+    let mut count = 0;
+    m.decode(&ids, n, drafts, &mut sampler, None, kuno_llm::sample::First::Any, &mut |x| {
+        if first_at.is_none() {
+            first_at = Some(std::time::Instant::now());
+            // SAFETY: the engine outlives the decode; an atomic read.
+            host0 = unsafe { (*counter).load(std::sync::atomic::Ordering::Relaxed) };
+            eprintln!("prompt {:.1}s", t1.elapsed().as_secs_f64());
+            prof(false);
+            prof(std::env::var_os("PROFILE").is_some());
         }
-        m.forward(&[x]).expect("forward");
-        x = m.candidates().unwrap()[0].0;
-    }
-    let dt = t2.elapsed().as_secs_f64();
+        count += 1;
+        text.extend_from_slice(tok.token_bytes(x).unwrap_or(&[]));
+        !tok.is_special(x)
+    })
+    .expect("decode");
+    let dt = first_at.map_or(0.0, |f| f.elapsed().as_secs_f64());
     prof(false);
     println!("{}", String::from_utf8_lossy(&text));
-    eprintln!("{n} tokens in {dt:.1}s ({:.1} tok/s)", n as f64 / dt);
+    let st = m.spec_stats;
+    eprintln!("verifications {}, drafts {}, accepted {}", st[0], st[1], st[2]);
+    let n = count;
+    eprintln!("host experts per decoded token: {:.1}", (m.host_count.load(std::sync::atomic::Ordering::Relaxed) - host0) as f64 / n.max(1) as f64);
+    eprintln!("{n} tokens in {dt:.1}s ({:.1} tok/s)", (n.max(2) - 1) as f64 / dt);
 }
