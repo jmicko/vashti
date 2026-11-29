@@ -1,5 +1,12 @@
 # Kuno and Vashti Coordination
 
+**Kuno v13: faster native text (2026-11-29). Installed; no Vashti change required.**
+Same models, names, fields and behaviour as v12. Qwen prompts ~990-1020 tokens/s at 4-8K
+tokens (6.6K in 7.1 s on the service); GLM decodes ~11-13 tokens/s again (sampled, on the
+service 10.7-11.1; v12 ~8) with speculation back on. Accepted on the installed service:
+greedy answers, sampled story and code, a long prompt, both models. Backups and rollback:
+`/var/backups/kuno/v12/` (see `kuno-video-dev/install-v13.sh`).
+
 **Kuno v12: one language engine (2026-11-29). Installed; no Vashti change required.**
 Both native text models, `kuno-qwen3.8-flash-next:iq3_s` and `kuno-glm-5.3-flash:iq3_xxs`,
 now run on Kuno's own engine (`kuno-llm`, served by `kuno llm-worker`); Codex's lab worker
