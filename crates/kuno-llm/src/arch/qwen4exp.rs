@@ -253,6 +253,9 @@ pub struct Qwen4Exp<'g> {
     pre: Option<Prefetch>,
     /// Hybrid batches: the host's busiest experts streamed to the device, the rest on the CPU.
     hy: Option<Hybrid>,
+    /// Whether the forward being recorded runs every expert on the device (gpu_experts of
+    /// its whole batch: sub-batches are recorded alike).
+    device_pass: std::cell::Cell<bool>,
     /// Device room for the records swaps move aside (host_only banks), per trade.
     trade_tmp: Option<Buffer>,
     trade_rec_words: usize,
@@ -302,7 +305,7 @@ struct Hybrid {
     /// Per expert u32::MAX unless the device sums its choices (ksum's mask), and the
     /// streamed experts' groups (ent's layout).
     mask: Mapped,
-    ent: Mapped,
+    order: Mapped,
     /// Experts per half and the half's words.
     cap: usize,
     half_words: usize,
@@ -715,7 +718,7 @@ impl<'g> Qwen4Exp<'g> {
                         copied: gpu.timeline()?,
                         base: 0,
                         mask: gpu.mapped((EXPERTS * 4) as u64)?,
-                        ent: gpu.mapped(((WEIGHT_OFF + GROUPS) * 4) as u64)?,
+                        order: gpu.mapped((EXPERTS * 4) as u64)?,
                         cap,
                         half_words: cap * max_rec,
                     })
@@ -749,6 +752,7 @@ impl<'g> Qwen4Exp<'g> {
             banks,
             stage,
             hy,
+            device_pass: Default::default(),
             pre,
             carry,
             trade_tmp: None,
@@ -898,7 +902,7 @@ impl<'g> Qwen4Exp<'g> {
             }
         }
         let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let (copy_cost, fixed) = (num("KUNO_LLM_STREAM_COST", 11.0), num("KUNO_LLM_CPU_FIXED", 1.5));
+        let (copy_cost, fixed) = (num("KUNO_LLM_STREAM_COST", 4.0), num("KUNO_LLM_CPU_FIXED", 4.0));
         let mut busy: Vec<usize> = (0..EXPERTS).filter(|&e| count[e] > 0).collect();
         busy.sort_by_key(|&e| std::cmp::Reverse(count[e]));
         let mut cpu: f64 = busy.iter().map(|&e| count[e] as f64 + fixed).sum();
@@ -915,52 +919,21 @@ impl<'g> Qwen4Exp<'g> {
             stream[e] = streamed.len() as u32;
             streamed.push(e);
         }
-        // The lists: device groups by slot, streamed groups by stream slot, host picks.
-        let mut device: Vec<(u32, usize, f32)> = Vec::new();
-        let mut sdev: Vec<(u32, usize, f32)> = Vec::new();
+        // The host's choices (the rest the device's); the streamed experts in stream order.
         let mut host = Vec::new();
         let mut all = Vec::new();
         for (t, r) in routes.iter().enumerate() {
-            for (k, &(e, w)) in r.iter().enumerate() {
+            for &(e, w) in r {
                 all.push(e);
-                if stream[e] != u32::MAX {
-                    sdev.push((stream[e], t * TOP_K + k, w));
-                } else if on_host(e) {
+                if stream[e] == u32::MAX && on_host(e) {
                     host.push((t, e, w));
-                } else {
-                    device.push((bank.slot[e], t * TOP_K + k, w));
                 }
             }
         }
         let as_f = |v: &[u32]| v.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>();
-        for (list, buf) in [(&mut device, &self.h.ent), (&mut sdev, &hy.ent)] {
-            list.sort_by_key(|d| (d.0, d.1));
-            let mut groups = vec![0u32; ENT_OFF];
-            let mut entries = vec![0u32; list.len()];
-            let mut weights = vec![0f32; list.len()];
-            let mut g = 0;
-            let mut i = 0;
-            while i < list.len() {
-                let slot = list[i].0;
-                let mut n = 0;
-                while i + n < list.len() && list[i + n].0 == slot && n < 8 {
-                    n += 1;
-                }
-                groups[1 + 3 * g] = slot;
-                groups[2 + 3 * g] = n as u32;
-                groups[3 + 3 * g] = i as u32;
-                for j in 0..n {
-                    entries[i + j] = list[i + j].1 as u32;
-                    weights[i + j] = list[i + j].2;
-                }
-                g += 1;
-                i += n;
-            }
-            groups[0] = g as u32;
-            self.gpu.write_mapped(buf, 0, &as_f(&groups[..1 + 3 * g]))?;
-            self.gpu.write_mapped(buf, (ENT_OFF * 4) as u64, &as_f(&entries))?;
-            self.gpu.write_mapped(buf, (WEIGHT_OFF * 4) as u64, &weights)?;
-        }
+        let mut order: Vec<u32> = streamed.iter().map(|&e| e as u32).collect();
+        order.resize(hy.cap, u32::MAX);
+        self.gpu.write_mapped(&hy.order, 0, &as_f(&order))?;
         let mask: Vec<u32> = (0..EXPERTS).map(|e| if stream[e] != u32::MAX || !on_host(e) { 0 } else { u32::MAX }).collect();
         self.gpu.write_mapped(&hy.mask, 0, &as_f(&mask))?;
         self.host_count.fetch_add(host.len(), std::sync::atomic::Ordering::Relaxed);
@@ -982,7 +955,17 @@ impl<'g> Qwen4Exp<'g> {
                 bank.arena.iter().zip(&runs).filter(|(_, r)| !r.is_empty()).map(|(a, r)| (a.buffer(), &*pf.ext, r.as_slice())).collect();
             // SAFETY: the arenas and the extras buffer are the engine's and outlive the copy
             // (waited for at the batch's end); the half's last reader is done (above).
-            Some(unsafe { self.gpu.copy_regions_begin(&list, &[], &[(&hy.copied, value)]) }?)
+            let c0 = std::time::Instant::now();
+            let x = unsafe { self.gpu.copy_regions_begin(&list, &[], &[(&hy.copied, value)]) }?;
+            if std::env::var_os("KUNO_LLM_HYBRID_STATS").is_some() {
+                // (Diagnosis: the copy waited for here, timed.)
+                x.wait()?;
+                let picks: usize = streamed.iter().map(|&e| count[e]).sum();
+                eprintln!("hybrid {l}: {} streamed ({picks} choices, {} MiB) in {:.1} ms; cpu {} choices of {} experts", streamed.len(), (streamed.len() * bank.rec_words * 4) >> 20, c0.elapsed().as_secs_f64() * 1e3, host.len(), busy.len() - streamed.len());
+                None
+            } else {
+                Some(x)
+            }
         };
         Ok((all, host, copy))
     }
@@ -1093,7 +1076,7 @@ impl<'g> Qwen4Exp<'g> {
             p.copy(HC * D * t, 1, self.h.emb.buffer(), sub * MAX_BATCH * HC * D, 0, c.res, 0, 0);
         } else {
             // The previous block's FFN: host + device experts, the gated shared expert.
-            let eh = if self.gpu_experts(t) { &s.zero } else { self.h.eh.buffer() };
+            let eh = if self.device_pass.get() { &s.zero } else { self.h.eh.buffer() };
             p.ffncomb(c.res, eh, c.eg, c.shared, c.scal, c.low, LR, LOW, D, HC, t);
         }
         if l == blocks {
@@ -1219,7 +1202,7 @@ impl<'g> Qwen4Exp<'g> {
         self.hc_read(&mut p, &layer.ffn, t, sub);
         p.label("router");
         // The FFN's input for the host's experts (none when the device runs them all).
-        if !self.gpu_experts(t) {
+        if !self.device_pass.get() {
             p.copy(D * t, 1, &s.x, 0, 0, self.h.xh.buffer(), 0, 0);
             p.indep();
         }
@@ -1251,7 +1234,7 @@ impl<'g> Qwen4Exp<'g> {
             p.ew(1, FF * t, &s.sg, 0, &s.su, 0, &s.sa, 0, 0.0);
             p.mvt(&layer.sh_down, &s.sa, 0, FF, c.shared, 0, D, t);
         }
-        if self.gpu_experts(t) {
+        if self.device_pass.get() {
             // A long batch: every expert on the device, the host's read across the bus.
             p.label("experts");
             let b = &self.banks[l];
@@ -1374,25 +1357,34 @@ impl<'g> Qwen4Exp<'g> {
     fn record_hybrid(&self, l: usize, t: usize, streamed: bool) -> Pass<'_> {
         let s = &self.s;
         let mut p = Pass::new(&self.o);
-        p.label(if streamed { "experts streamed" } else { "experts" });
         let (Some(hy), Some(pf)) = (self.hy.as_ref(), self.pre.as_ref()) else { return p };
-        p.moe_batch_part(
-            &self.banks[l],
-            &s.x,
-            D,
-            if streamed { hy.ent.buffer() } else { self.h.ent.buffer() },
-            if streamed { Some((&*pf.ext, (l % 2) * hy.half_words, hy.mask.buffer())) } else { None },
-            t * TOP_K,
-            [ENT_OFF, WEIGHT_OFF],
-            &s.gu,
-            &s.act,
-            &s.part,
-            self.h.route.buffer(),
-            RS,
-            &s.eg,
-            TOP_K,
-            t,
-        );
+        let b = &self.banks[l];
+        let c = self.carried(0);
+        if !streamed {
+            // The routes grouped, the device's residents and extras (the region's extras
+            // compute stale rows: the sum leaves their choices to the CPU).
+            p.label("experts");
+            p.group(self.h.route.buffer(), &s.lists, self.usage[l].buffer(), t, TOP_K, EXPERTS, RS, LP);
+            for mode in 0..2u32 {
+                let (x, xs, y) = if mode == 0 { (&s.x, D, &s.gpos) } else { (&s.gpos, 0, &s.ppos) };
+                if let Some(w) = &b.w {
+                    p.qmec(b, mode, w, &b.resident_buf, 0, b.capacity, false, x, xs, y, &s.lists, t, EXPERTS, 0);
+                    if b.extra > 0 {
+                        p.indep();
+                    }
+                }
+                if b.extra > 0 {
+                    p.qmec(b, mode, &pf.ext, &b.resident_buf, b.capacity, b.extra, false, x, xs, y, &s.lists, t, EXPERTS, b.xoff);
+                }
+            }
+            return p;
+        }
+        p.label("experts streamed");
+        for mode in 0..2u32 {
+            let (x, xs, y) = if mode == 0 { (&s.x, D, &s.gpos) } else { (&s.gpos, 0, &s.ppos) };
+            p.qmec(b, mode, &pf.ext, hy.order.buffer(), 0, hy.cap, false, x, xs, y, &s.lists, t, EXPERTS, (l % 2) * hy.half_words);
+        }
+        p.ecomb_masked(&s.ppos, c.eg, self.h.route.buffer(), &s.lists, hy.mask.buffer(), D, TOP_K, t, RS, EXPERTS, LP);
         p
     }
 
@@ -1500,6 +1492,17 @@ impl<'g> Qwen4Exp<'g> {
             // Copying every host expert costs about the same for any batch: short ones run
             // their host experts on the CPU instead (in place, from the arenas).
             && (self.pre.is_none() || t >= PREFETCH_MIN)
+            // Hybrid batches (the busiest host experts streamed, the rest on the CPU) up to
+            // hybrid_max tokens.
+            && t > self.hybrid_max()
+    }
+
+    /// The longest batch run hybrid (0 without).
+    fn hybrid_max(&self) -> usize {
+        if self.hy.is_none() {
+            return 0;
+        }
+        std::env::var("KUNO_LLM_HYBRID_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_BATCH).min(MAX_BATCH)
     }
 
     fn next_seq(&mut self) -> u32 {
@@ -1532,7 +1535,8 @@ impl<'g> Qwen4Exp<'g> {
             }
         }
         let t = tokens.len();
-        if t == 0 || t > if self.gpu_experts(t) { self.max_pass() } else { CPU_BATCH } || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= self.vocab) {
+        self.device_pass.set(self.gpu_experts(t));
+        if t == 0 || t > if self.gpu_experts(t) { self.max_pass() } else { CPU_BATCH.max(self.hybrid_max()) } || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= self.vocab) {
             return Err("native_context_exceeded");
         }
         // Sub-batches of at most MAX_BATCH, as equal as may be: (start, length); sub-batch k's
@@ -1714,8 +1718,9 @@ impl<'g> Qwen4Exp<'g> {
             passes.push((self.record(l, pos, t, seqs.get(l).copied().unwrap_or(0), &logits_rows, snap, 0)?, base + (per * l) as u64, None));
             if !single && l < blocks {
                 if hybrid {
-                    passes.push((self.record_hybrid(l, t, false), base + (per * l + 1) as u64, None));
-                    passes.push((self.record_hybrid(l, t, true), base + (per * l + 1) as u64, Some(hbase + l as u64 + 1)));
+                    // (The device's experts group the routes themselves: no host step first.)
+                    passes.push((self.record_hybrid(l, t, false), base, None));
+                    passes.push((self.record_hybrid(l, t, true), base, Some(hbase + l as u64 + 1)));
                 } else {
                     passes.push((self.record_experts(l, t, false), base + (per * l + 1) as u64, None));
                 }
@@ -1824,7 +1829,11 @@ impl<'g> Qwen4Exp<'g> {
                     streamed |= copy.is_some();
                     copies.extend(copy);
                     self.timeline.signal(base + (2 * l + 1) as u64)?;
+                    let h0 = std::time::Instant::now();
                     self.host_batch(l, &host, t)?;
+                    if std::env::var_os("KUNO_LLM_HYBRID_STATS").is_some() {
+                        eprintln!("  host {l}: {} choices in {:.1} ms (waited {:.1} ms for the route)", host.len(), h0.elapsed().as_secs_f64() * 1e3, w.elapsed().as_secs_f64() * 1e3 - h0.elapsed().as_secs_f64() * 1e3);
+                    }
                     self.timeline.signal(base + (2 * l + 2) as u64)?;
                     Ok(all)
                 } else {
@@ -2084,12 +2093,19 @@ impl<'g> Qwen4Exp<'g> {
 
     /// The host's experts of block `l` for a batch's picks (inputs in `xh`), into `eh`.
     fn host_batch(&self, l: usize, picks: &[(usize, usize, f32)], t: usize) -> Result<()> {
+        let t0 = std::time::Instant::now();
         let mut xs = vec![0f32; t * D];
         if !picks.is_empty() {
             self.gpu.read_mapped(&self.h.xh, 0, &mut xs)?;
         }
+        let t1 = std::time::Instant::now();
         let out = self.banks[l].host_batch(picks, &xs, t);
-        self.gpu.write_mapped(&self.h.eh, 0, &out)
+        let t2 = std::time::Instant::now();
+        let r = self.gpu.write_mapped(&self.h.eh, 0, &out);
+        if std::env::var_os("KUNO_LLM_HYBRID_STATS").is_some() {
+            eprintln!("    read {:.1} ms, compute {:.1} ms, write {:.1} ms", (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
+        }
+        r
     }
 
     /// The last forward's most probable tokens and their logits, the largest first (its
@@ -2542,7 +2558,7 @@ impl<'g> Qwen4Exp<'g> {
         if self.o.qmec.is_some() && std::env::var("KUNO_LLM_CPU_PREFILL").is_err() {
             MAX_BATCH * (self.carry.len() + 1)
         } else {
-            CPU_BATCH
+            CPU_BATCH.max(self.hybrid_max())
         }
     }
 

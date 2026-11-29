@@ -35,6 +35,7 @@ pub struct Ops {
     pub ropev: Kernel,
     pub stage: Kernel,
     pub ecomb: Kernel,
+    pub ecombm: Kernel,
     pub gdnout: Kernel,
     pub qsel: Kernel,
     pub router: Kernel,
@@ -212,6 +213,7 @@ impl Ops {
                 None
             },
             ecomb: k(include_bytes!("../shaders/ecomb.spv"), 4, 6)?,
+            ecombm: k(include_bytes!("../shaders/ecombm.spv"), 5, 6)?,
             hostlist: k(include_bytes!("../shaders/hostlist.spv"), 3, 1)?,
             flash2: if gpu.has_half8() && gpu.subgroup() == Some(16) && std::env::var_os("KUNO_LLM_NO_FLASH2").is_none() {
                 Some(gpu.kernel(include_bytes!("../shaders/flash2.spv"), 7, 14, Some(16))?)
@@ -1313,6 +1315,11 @@ impl<'a> Pass<'a> {
             ],
             [rows.div_ceil(128) as u32, count as u32, tokens.div_ceil(64) as u32],
         );
+    }
+    /// ecomb over the choices the mask marks (ecombm.comp).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ecomb_masked(&mut self, part: &'a Buffer, y: &'a Buffer, route: &'a Buffer, lists: &'a Buffer, mask: &'a Buffer, n: usize, used: usize, tokens: usize, rs: usize, experts: usize, lp: usize) {
+        self.push(&self.o.ecombm, vec![part, y, route, lists, mask], vec![n as u32, used as u32, tokens as u32, rs as u32, experts as u32, lp as u32], groups(n * tokens, 256));
     }
     /// A batch's routed sums from qmec's outputs (ecomb.comp).
     #[allow(clippy::too_many_arguments)]

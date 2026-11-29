@@ -562,7 +562,17 @@ impl Bank {
             }
         }
         let clock = std::time::Instant::now();
-        let qx: Vec<Q8> = xs.chunks_exact(d).take(tokens).map(|x| Q8::new(x, input_block(self.gkind))).collect();
+        // Only the tokens with picks here quantized (in parallel); qx[i] is token i's.
+        let mut used = vec![false; tokens];
+        for p in picks {
+            used[p.0] = true;
+        }
+        let qx: Vec<Q8> = xs
+            .par_chunks_exact(d)
+            .take(tokens)
+            .enumerate()
+            .map(|(i, x)| if used[i] { Q8::new(x, input_block(self.gkind)) } else { Q8::new(&[], input_block(self.gkind)) })
+            .collect();
         let n = order.len();
         // gate|up per entry.
         let mut gu = vec![0f32; n * 2 * ff];
