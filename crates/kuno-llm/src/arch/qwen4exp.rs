@@ -280,6 +280,10 @@ struct Prefetch {
 /// block's experts copied once for all of them).
 pub const SUBS: usize = 4;
 
+/// The shortest batch whose host experts are prefetched (shorter: the CPU's; measured on the
+/// B70: 56 tokens 0.5 s against 2.1 s, 196 tokens 1.2 s against 2.1 s).
+const PREFETCH_MIN: usize = 384;
+
 /// The buffers carried from one block's pass to the next for one sub-batch: the streams and
 /// the FFN's parts (combined at the next block's start).
 struct Carried<'a> {
@@ -566,6 +570,10 @@ impl<'g> Qwen4Exp<'g> {
                 resident = fill(budget.saturating_sub(2 * slot));
             }
             slot = slot.max(slot_bytes(&resident));
+        }
+        if std::env::var_os("KUNO_LLM_BUS").is_some() {
+            let host: Vec<usize> = resident.iter().map(|r| EXPERTS - r.len()).collect();
+            eprintln!("slots 2 x {} MiB; host experts per block min {} max {} total {}; record {} KiB", slot >> 20, host.iter().min().unwrap(), host.iter().max().unwrap(), host.iter().sum::<usize>(), records[0] >> 10);
         }
         let pre = if prefetch && slot > 0 {
             Some(Prefetch {
@@ -1173,7 +1181,13 @@ impl<'g> Qwen4Exp<'g> {
 
     /// Whether a batch of `t` runs every expert on the device (cooperative matrices).
     fn gpu_experts(&self, t: usize) -> bool {
-        t > MAX_VERIFY && self.o.qmec.is_some() && !self.force_batch && std::env::var("KUNO_LLM_CPU_PREFILL").is_err()
+        t > MAX_VERIFY
+            && self.o.qmec.is_some()
+            && !self.force_batch
+            && std::env::var("KUNO_LLM_CPU_PREFILL").is_err()
+            // Copying every host expert costs about the same for any batch: short ones run
+            // their host experts on the CPU instead (in place, from the arenas).
+            && (self.pre.is_none() || t >= PREFETCH_MIN)
     }
 
     fn next_seq(&mut self) -> u32 {
