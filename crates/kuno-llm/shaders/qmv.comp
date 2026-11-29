@@ -4,7 +4,9 @@
 // flags: 1 adds into y; 2 gives each row a whole workgroup (matrices of few rows); bits 16..19:
 // subgroups per row (2, 4: rows of few rows not given a whole workgroup); 4: rows
 // below act_rows write silu(v * act_scale); 8: the input is SwiGLU of x (silu(x[i]) *
-// x[i + cols], x_off at the gate half). Rows past 65535 workgroups continue on the grid's second axis.
+// x[i + cols], x_off at the gate half); 32: grouped rows (row r reads its input from
+// x_off + (r / act_rows) * bits(act_scale): per-head products). Rows past 65535 workgroups
+// continue on the grid's second axis.
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_GOOGLE_include_directive : require
@@ -48,6 +50,7 @@ void main() {
     uint r = spr > 1u ? group * rows_wg + gl_SubgroupID / spr
                       : (group * gl_NumSubgroups + gl_SubgroupID) * per_sub + gl_SubgroupInvocationID / lpr;
     bool live = r < p.rows;
+    if ((p.flags & 32u) != 0u) xv = (p.x_off + (r / p.act_rows) * floatBitsToUint(p.act_scale)) / 4u;
     uint bv = block_values(p.kind), bw = block_bytes(p.kind), parts = bv / 32u;
     uint row = p.w_word0 * 4u + r * (p.cols / bv) * bw;
     float acc = 0.0, acc2 = 0.0;
@@ -76,7 +79,7 @@ void main() {
     }
     if (live && lead) {
         uint ya = p.y_off + r;
-        if ((p.flags & 4u) != 0u && r < p.act_rows) { float a = v * p.act_scale; v = a / (1.0 + exp(-a)); }
+        if ((p.flags & 36u) == 4u && r < p.act_rows) { float a = v * p.act_scale; v = a / (1.0 + exp(-a)); }
         y[ya] = (p.flags & 1u) != 0u ? y[ya] + v : v;
     }
 }

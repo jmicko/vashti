@@ -5,3 +5,4 @@ cd "$(dirname "$0")"
 for f in *.comp; do
     glslangValidator -V --target-env vulkan1.3 --quiet -o "${f%.comp}.spv" "$f"
 done
+sh glm/build.sh

@@ -72,7 +72,7 @@ impl Ops {
         if let Some(k) = map.get(&kind) {
             return Some(k);
         }
-        let k = self.gpu.kernel_spec(include_bytes!("../shaders/qmec.spv"), 7, 13, Some(16), &[kind]).ok()?;
+        let k = self.gpu.kernel_spec(include_bytes!("../shaders/qmec.spv"), 7, 14, Some(16), &[kind]).ok()?;
         let k: &'static Kernel = Box::leak(Box::new(k));
         map.insert(kind, k);
         Some(k)
@@ -107,7 +107,7 @@ impl Ops {
             gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
             group: k(include_bytes!("../shaders/group.spv"), 3, 5)?,
             qmec: if gpu.has_half8() && gpu.subgroup() == Some(16) {
-                Some(gpu.kernel(include_bytes!("../shaders/qmec.spv"), 7, 13, Some(16))?)
+                Some(gpu.kernel(include_bytes!("../shaders/qmec.spv"), 7, 14, Some(16))?)
             } else {
                 None
             },
@@ -121,13 +121,13 @@ impl Ops {
             stage: k(include_bytes!("../shaders/stage.spv"), 4, 5)?,
             gdnout: k(include_bytes!("../shaders/gdnout.spv"), 4, 3)?,
             qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 7)?,
-            router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
+            router: k(include_bytes!("../shaders/router.spv"), 3, 8)?,
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
             ple: k(include_bytes!("../shaders/ple.spv"), 7, 7)?,
             qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 7, 18, lanes)?,
             qmoeb: gpu.kernel(include_bytes!("../shaders/qmoeb.spv"), 6, 14, lanes)?,
             ksum: k(include_bytes!("../shaders/ksum.spv"), 4, 4)?,
-            glu: k(include_bytes!("../shaders/glu.spv"), 2, 2)?,
+            glu: k(include_bytes!("../shaders/glu.spv"), 2, 3)?,
             topk: k(include_bytes!("../shaders/topk.spv"), 2, 5)?,
             hcup: gpu.kernel(include_bytes!("../shaders/hcup.spv"), 5, 6, lanes)?,
             ffncomb: k(include_bytes!("../shaders/ffncomb.spv"), 6, 5)?,
@@ -274,6 +274,10 @@ impl<'a> Pass<'a> {
     pub fn label(&mut self, label: &'static str) {
         self.label = label;
     }
+    /// Records any kernel (an architecture's own): its buffers, push constants and grid.
+    pub fn op(&mut self, kernel: &'a Kernel, buffers: Vec<&'a Buffer>, constants: Vec<u32>, groups: [u32; 3]) {
+        self.push(kernel, buffers, constants, groups);
+    }
     fn push(&mut self, kernel: &'a Kernel, buffers: Vec<&'a Buffer>, constants: Vec<u32>, groups: [u32; 3]) {
         let label = self.label;
         self.ops.push(Op { label, independent: false, kernel, buffers, constants, groups });
@@ -281,6 +285,17 @@ impl<'a> Pass<'a> {
     /// y[y_off..] (+)= m (expert `e`) . x[x_off..], one token.
     pub fn mv(&mut self, m: &'a QMat, e: usize, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize, add: bool) {
         let c = m.constants(e, x_off, y_off, add);
+        let per = self.o.q.rows_per_group(&c);
+        self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
+    }
+    /// One token's grouped product: rows [g*group, (g+1)*group) read the input from
+    /// x_off + g*gstride (per-head projections, as GLM's attention takes them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mv_grouped(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize, group: usize, gstride: usize) {
+        let mut c = m.constants(0, x_off, y_off, false);
+        c[6] |= 32;
+        c[7] = group as u32;
+        c[8] = gstride as u32;
         let per = self.o.q.rows_per_group(&c);
         self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
     }
@@ -637,7 +652,7 @@ impl<'a> Pass<'a> {
         let (sb, cb, stride) = sel.unwrap_or((&self.o.dummy, &self.o.dummy, 0));
         // Batches: the query heads sharing a kv head together on matrices.
         let g = heads / kv_heads.max(1);
-        let wide = matrices && tokens > crate::arch::qwen4exp::MAX_VERIFY && g <= 16 && heads % kv_heads.max(1) == 0 && dim % 32 == 0 && dim <= 256;
+        let wide = matrices && tokens > 4 && g <= 16 && heads % kv_heads.max(1) == 0 && dim % 32 == 0 && dim <= 256;
         let (kernel, grid) = match (&self.o.flash2, wide) {
             (Some(k2), true) => (k2, [kv_heads as u32, tokens as u32, 1]),
             _ => (&self.o.flash, [heads as u32, tokens as u32, 1]),
@@ -682,8 +697,23 @@ impl<'a> Pass<'a> {
     pub fn router(&mut self, logits: &'a Buffer, out: &'a Buffer, n: usize, k: usize, normalize: bool, tokens: usize, stride: usize, seq: u32) {
         self.push(
             &self.o.router,
-            vec![logits, out],
-            vec![n as u32, k as u32, normalize as u32, 0, 0, if tokens == 1 { seq } else { 0 }, stride as u32],
+            vec![logits, out, &self.o.dummy],
+            vec![n as u32, k as u32, normalize as u32, 0, 0, if tokens == 1 { seq } else { 0 }, stride as u32, f(1.0)],
+            [tokens as u32, 1, 1],
+        );
+    }
+    /// SwiGLU of `count` gate|up rows of x (`ff` each) into y, clamped at `limit` when > 0.
+    pub fn glu(&mut self, x: &'a Buffer, y: &'a Buffer, ff: usize, count: usize, limit: f32) {
+        self.push(&self.o.glu, vec![x, y], vec![ff as u32, count as u32, f(limit)], groups(ff * count, 256));
+    }
+    /// GLM's router: sigmoid scores, chosen by score + `bias`, weighted by the scores
+    /// (normalized when `normalize`) times `scale`; layout as `router`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn router_sigmoid(&mut self, logits: &'a Buffer, bias: &'a Buffer, out: &'a Buffer, n: usize, k: usize, normalize: bool, scale: f32, tokens: usize, stride: usize, seq: u32) {
+        self.push(
+            &self.o.router,
+            vec![logits, out, bias],
+            vec![n as u32, k as u32, normalize as u32 | 2, 0, 0, if tokens == 1 { seq } else { 0 }, stride as u32, f(scale)],
             [tokens as u32, 1, 1],
         );
     }
@@ -732,7 +762,7 @@ impl<'a> Pass<'a> {
         let wx = bank.xbuf.as_deref().unwrap_or(w);
         let b = vec![w, x, gu, &self.o.q.tables, route, &bank.slots, wx];
         self.push(&self.o.qmoe, b, c(0, x_off, 0), [(2 * bank.ff).div_ceil(per) as u32, (used * tokens) as u32, 1]);
-        self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32], groups(bank.ff * used * tokens, 256));
+        self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32, f(bank.clamp)], groups(bank.ff * used * tokens, 256));
         match part {
             Some(part) => {
                 let b = vec![w, act, part, &self.o.q.tables, route, &bank.slots, wx];
@@ -787,7 +817,7 @@ impl<'a> Pass<'a> {
         let wx = bank.xbuf.as_deref().unwrap_or(w);
         let g = groups_max.min(256) as u32;
         self.push(&self.o.qmoeb, vec![w, x, gu, &self.o.q.tables, ent, wx], c(0), [(2 * bank.ff).div_ceil(per) as u32, g, 1]);
-        self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32], groups(bank.ff * used * tokens, 256));
+        self.push(&self.o.glu, vec![gu, act], vec![bank.ff as u32, (used * tokens) as u32, f(bank.clamp)], groups(bank.ff * used * tokens, 256));
         self.push(&self.o.qmoeb, vec![w, act, part, &self.o.q.tables, ent, wx], c(1), [bank.d.div_ceil(per) as u32, g, 1]);
         self.push(
             &self.o.ksum,
@@ -848,7 +878,7 @@ impl<'a> Pass<'a> {
                 kind,
                 bank.ff as u32,
                 bank.d as u32,
-                crate::arch::qwen4exp::USED as u32,
+                bank.used as u32,
                 experts as u32,
                 bank.rec_words as u32,
                 bank.up_off as u32,
@@ -857,6 +887,7 @@ impl<'a> Pass<'a> {
                 host as u32,
                 order_off as u32,
                 rec_base as u32,
+                f(bank.clamp),
             ],
             [rows.div_ceil(128) as u32, count as u32, tokens.div_ceil(64) as u32],
         );

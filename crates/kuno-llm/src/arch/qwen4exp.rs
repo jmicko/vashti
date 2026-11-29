@@ -230,6 +230,9 @@ pub struct Qwen4Exp<'g> {
     /// The ring of device slots long batches stage host experts in (without a copy queue).
     stage: Option<Buffer>,
     pre: Option<Prefetch>,
+    /// Device room for the records swaps move aside (host_only banks), per trade.
+    trade_tmp: Option<Buffer>,
+    trade_rec_words: usize,
     /// Per sub-batch after the first (SUBS - 1, with prefetching): res, eg, shared, scal, low.
     carry: Vec<[Buffer; 5]>,
     /// Saved points: recurrent states at the end of recent prompts (device memory).
@@ -638,7 +641,7 @@ impl<'g> Qwen4Exp<'g> {
                 names
                     .par_iter()
                     .enumerate()
-                    .map(|(l, n)| Bank::load_split(&gpu, g, n, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l]))))
+                    .map(|(l, n)| Bank::load_split(&gpu, g, n, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l])), false))
                     .collect::<Result<Vec<_>>>()
             })?
         };
@@ -666,6 +669,8 @@ impl<'g> Qwen4Exp<'g> {
             stage,
             pre,
             carry,
+            trade_tmp: None,
+            trade_rec_words: records.iter().max().copied().unwrap_or(0) / 4,
             timing: [0.0; 2],
             split: [0.0; 3],
             prep: [0.0; 3],
@@ -822,8 +827,8 @@ impl<'g> Qwen4Exp<'g> {
                 break;
             }
             let l = (self.turn + i) % blocks;
-            if let Some((slot, e, out)) = self.banks[l].plan_trade() {
-                self.pending.push((l, slot, e, out, 0));
+            if let Some((slot, e, out, hs)) = self.banks[l].plan_trade() {
+                self.pending.push((l, slot, e, out, hs));
             }
         }
         self.turn = (self.turn + 1) % blocks;
@@ -831,17 +836,68 @@ impl<'g> Qwen4Exp<'g> {
     }
 
     /// The staged trades' device copies and slot-table updates (recorded first in a forward).
+    /// Swaps (host_only banks, into a device slot) take three phases, a barrier after each:
+    /// the device's records aside, every incoming record onto the device, the outgoing ones
+    /// into the host slots the incoming left.
     fn record_trades<'a>(&'a self, p: &mut Pass<'a>) {
         p.label("trades");
+        let swaps: Vec<usize> = (0..self.pending.len()).filter(|&i| self.banks[self.pending[i].0].swaps(self.pending[i].1)).collect();
+        let tmp = self.trade_tmp.as_ref().filter(|_| !swaps.is_empty());
+        let phase = |p: &mut Pass<'a>, ops: Vec<(usize, &'a Buffer, usize, &'a Buffer, usize)>| {
+            let n = ops.len();
+            for (i, (words, src, so, dst, d)) in ops.into_iter().enumerate() {
+                p.copyw(words, src, so, dst, d);
+                if i + 1 < n {
+                    p.indep();
+                }
+            }
+        };
+        if let Some(tmp) = tmp {
+            let aside = swaps
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &i)| {
+                    let (l, slot, ..) = self.pending[i];
+                    let b = &self.banks[l];
+                    Some((b.record_bytes() / 4, b.w.as_ref()?, slot * b.rec_words, tmp, k * self.trade_rec_words))
+                })
+                .collect();
+            phase(p, aside);
+        }
+        let incoming = self
+            .pending
+            .iter()
+            .filter_map(|&(l, slot, _, _, hs)| {
+                let b = &self.banks[l];
+                let w = b.w.as_ref()?;
+                let (chunk, at) = b.host_slot_at(hs);
+                let (in_x, word) = b.slot_word(slot);
+                let dst = if in_x { b.xbuf.as_deref().unwrap_or(w) } else { w };
+                Some((b.record_bytes() / 4, b.arena[chunk].buffer(), at, dst, word))
+            })
+            .collect();
+        phase(p, incoming);
+        if let Some(tmp) = tmp {
+            let back = swaps
+                .iter()
+                .enumerate()
+                .map(|(k, &i)| {
+                    let (l, _, _, _, hs) = self.pending[i];
+                    let b = &self.banks[l];
+                    let (chunk, at) = b.host_slot_at(hs);
+                    (b.record_bytes() / 4, tmp as &Buffer, k * self.trade_rec_words, b.arena[chunk].buffer(), at)
+                })
+                .collect::<Vec<_>>();
+            for (words, src, so, dst, d) in back {
+                p.copyw(words, src, so, dst, d);
+                p.indep();
+            }
+        }
         for &(l, slot, e, out, _) in &self.pending {
             let bank = &self.banks[l];
-            let Some(w) = &bank.w else { continue };
-            let Some((chunk, at)) = bank.host_at(e) else { continue };
-            let words = bank.record_bytes() / 4;
-            let (in_x, word) = bank.slot_word(slot);
-            let dst = if in_x { bank.xbuf.as_deref().unwrap_or(w) } else { w };
-            p.copyw(words, bank.arena[chunk].buffer(), at, dst, word);
-            p.indep();
+            if bank.w.is_none() {
+                continue;
+            }
             p.word(&bank.slots, e, slot as u32);
             p.indep();
             p.word(&bank.slots, out, u32::MAX);
@@ -1591,16 +1647,18 @@ impl<'g> Qwen4Exp<'g> {
             let b = &self.banks[l];
             let rec = (b.rec_words * 4) as u64;
             let mut runs: Vec<Vec<(u64, u64, u64)>> = vec![Vec::new(); b.arena.len()];
+            // Runs of consecutive host slots within an arena chunk.
             let host = &pf.host[l];
+            let hs = |k: usize| b.hslot[host[k] as usize] as usize;
             let mut k = 0;
             while k < host.len() {
-                let e = host[k] as usize;
-                let c = e / b.per_chunk;
+                let h = hs(k);
+                let c = h / b.per_chunk;
                 let mut n = 1;
-                while k + n < host.len() && host[k + n] as usize == e + n && (e + n) / b.per_chunk == c {
+                while k + n < host.len() && hs(k + n) == h + n && (h + n) / b.per_chunk == c {
                     n += 1;
                 }
-                runs[c].push((((e % b.per_chunk) as u64) * rec, ((l % 2) * pf.slot_words * 4) as u64 + k as u64 * rec, n as u64 * rec));
+                runs[c].push((((h % b.per_chunk) as u64) * rec, ((l % 2) * pf.slot_words * 4) as u64 + k as u64 * rec, n as u64 * rec));
                 k += n;
             }
             let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> =
@@ -1675,8 +1733,9 @@ impl<'g> Qwen4Exp<'g> {
                 let rec = (b.rec_words * 4) as u64;
                 for i in 0..b.extra {
                     let e = b.resident[b.capacity + i];
-                    let r = (((e % b.per_chunk) as u64) * rec, ((b.xoff + i * b.rec_words) * 4) as u64, rec);
-                    lists.entry((l, e / b.per_chunk)).or_default().push(r);
+                    let Some((c, at)) = b.host_at(e) else { continue };
+                    let r = ((at * 4) as u64, ((b.xoff + i * b.rec_words) * 4) as u64, rec);
+                    lists.entry((l, c)).or_default().push(r);
                 }
             }
             let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> =

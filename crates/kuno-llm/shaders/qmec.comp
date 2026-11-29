@@ -36,7 +36,7 @@ layout(set = 0, binding = 5) readonly buffer Lists { uint lists[]; };
 layout(set = 0, binding = 6) readonly buffer Slot { uint slot[]; };
 layout(push_constant) uniform Constants {
     uint mode; uint kind; uint ff; uint d; uint used; uint experts; uint rec_words; uint up_off;
-    uint down_off; uint x_stride; uint host; uint order_off; uint rec_base;
+    uint down_off; uint x_stride; uint host; uint order_off; uint rec_base; float limit;
 } p;
 
 // Decoded straight from the weights (device memory; the caches serve the rows' reuse).
@@ -115,8 +115,13 @@ void main() {
                 v0 = x[xi]; v1 = x[xi + 1u];
                 if (p.mode == 1u) {
                     uint xj = xi + p.ff / 4u;
-                    v0 = v0 / (1.0 + exp(-v0)) * x[xj];
-                    v1 = v1 / (1.0 + exp(-v1)) * x[xj + 1u];
+                    vec4 u0 = x[xj], u1 = x[xj + 1u];
+                    if (p.limit > 1e-6) {
+                        v0 = min(v0, vec4(p.limit)); v1 = min(v1, vec4(p.limit));
+                        u0 = clamp(u0, -p.limit, p.limit); u1 = clamp(u1, -p.limit, p.limit);
+                    }
+                    v0 = v0 / (1.0 + exp(-v0)) * u0;
+                    v1 = v1 / (1.0 + exp(-v1)) * u1;
                 }
             }
             xw[i] = pack8(v0, v1);

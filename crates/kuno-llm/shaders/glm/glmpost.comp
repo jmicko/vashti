@@ -1,0 +1,26 @@
+// GLM's hyper-connection mixer after a sublayer, in place: for each column i of token t's four
+// streams X [4][n], X[dst][i] = o[i] post[dst] + sum_src X[src][i] comb[src][dst], o the
+// sublayer's output (o1 + o2 + o3: the FFN's shared expert, the device's and the host's
+// routed experts; unused ones zeros). post, comb from glmmix's coef (t*32: post [0..4),
+// comb [4..20) as [src][dst]). Token t = workgroup y (X at t*4n, outputs at t*n).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Coef { float coef[]; };
+layout(set = 0, binding = 2) readonly buffer O1 { float o1[]; };
+layout(set = 0, binding = 3) readonly buffer O2 { float o2[]; };
+layout(set = 0, binding = 4) readonly buffer O3 { float o3[]; };
+layout(push_constant) uniform Constants { uint n; uint o2_st; uint o3_st; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (i >= p.n) return;
+    uint xb = t * 4u * p.n, cb = t * 32u;
+    float o = o1[t * p.n + i] + o2[t * p.o2_st + i] + o3[t * p.o3_st + i];
+    float s[4];
+    for (uint h = 0u; h < 4u; h++) s[h] = x[xb + h * p.n + i];
+    for (uint d = 0u; d < 4u; d++) {
+        float v = o * coef[cb + d];
+        for (uint h = 0u; h < 4u; h++) v += s[h] * coef[cb + 4u + h * 4u + d];
+        x[xb + d * p.n + i] = v;
+    }
+}

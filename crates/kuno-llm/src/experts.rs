@@ -86,10 +86,24 @@ pub struct Bank {
     /// are copied back after).
     pub extra: usize,
     pub xoff: usize,
+    /// The SwiGLU's clamp (GLM's: silu(min(g, c)) * clamp(u, -c, c)); 0 for none.
+    pub clamp: f32,
+    /// Experts each token chooses (a batch's assignments are token * used + k).
+    pub used: usize,
+    /// Per expert its host slot (its record's place in the arena), or u32::MAX; with
+    /// `host_only` the device's own residents have none.
+    pub hslot: Vec<u32>,
+    pub host_only: bool,
     pub xbuf: Option<std::sync::Arc<Buffer>>,
     /// Recent use per expert (a count decaying by half every HALF_LIFE tokens; in memory
     /// only: nothing about requests is kept).
     pub uses: Vec<f32>,
+}
+
+/// silu(g) * u, clamped at c when c > 0 (GLM's SwiGLU).
+pub fn swiglu(g: f32, u: f32, c: f32) -> f32 {
+    let (g, u) = if c > 1e-6 { (g.min(c), u.clamp(-c, c)) } else { (g, u) };
+    g / (1.0 + (-g).exp()) * u
 }
 
 /// Tokens for a use's weight to halve.
@@ -133,12 +147,17 @@ impl Bank {
 
     /// Block experts `n`, those listed in `resident` (distinct ids) on the device.
     pub fn load_with(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize]) -> Result<Self> {
-        Self::load_split(gpu, g, n, resident, &[], None)
+        Self::load_split(gpu, g, n, resident, &[], None, false)
     }
 
     /// `load_with`, and `extra` experts in slots from `resident.len()` on, held in the shared
     /// extras buffer from word `x.1` (records back to back).
-    pub fn load_split(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>) -> Result<Self> {
+    ///
+    /// `host_only`: host memory holds only the experts not in the device's own slots (the
+    /// host's and the extras), in host slots; a trade into a device slot then swaps the two
+    /// records (models larger than host memory holds twice).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_split(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>, host_only: bool) -> Result<Self> {
         // Records are read from the file straight into place (no copy of whole tensors).
         let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
         let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
@@ -153,9 +172,19 @@ impl Bank {
         let capacity = resident.len().min(experts);
         let gate_bytes = ff * gate_row_bytes;
         let down_bytes = d * down_row_bytes;
-        // Every expert stays in host memory (the device's are copies): trades then only copy
-        // up, never back.
-        let host_need = (experts * (2 * gate_bytes + down_bytes)) as u64;
+        // Every expert stays in host memory (the device's are copies: trades then only copy
+        // up), or with `host_only` every one not in the device's slots.
+        let hosts: Vec<usize> = if host_only {
+            let base: std::collections::HashSet<usize> = resident[..capacity].iter().copied().collect();
+            (0..experts).filter(|e| !base.contains(e)).collect()
+        } else {
+            (0..experts).collect()
+        };
+        let mut hslot = vec![u32::MAX; experts];
+        for (k, &e) in hosts.iter().enumerate() {
+            hslot[e] = k as u32;
+        }
+        let host_need = (hosts.len() * (2 * gate_bytes + down_bytes)) as u64;
         if available_memory().is_some_and(|a| a < host_need + HOST_FLOOR) {
             return Err("host_memory_low");
         }
@@ -174,14 +203,14 @@ impl Bank {
         };
         let per_chunk = (CHUNK_BYTES / rec).max(1);
         let mut arena = Vec::new();
-        for c in 0..experts.div_ceil(per_chunk) {
-            let n = per_chunk.min(experts - c * per_chunk);
+        for c in 0..hosts.len().div_ceil(per_chunk) {
+            let n = per_chunk.min(hosts.len() - c * per_chunk);
             let m = gpu.mapped((n * rec) as u64)?;
             // SAFETY: just made; no pass uses it yet.
             let bytes = unsafe { m.bytes_mut() };
             // In parallel: the records' reads fault the mapped file in, page by page.
             use rayon::prelude::*;
-            bytes[..n * rec].par_chunks_mut(rec).enumerate().try_for_each(|(i, out)| rec_of(c * per_chunk + i, out))?;
+            bytes[..n * rec].par_chunks_mut(rec).enumerate().try_for_each(|(i, out)| rec_of(hosts[c * per_chunk + i], out))?;
             arena.push(m);
         }
         let mut slot = vec![u32::MAX; experts];
@@ -189,8 +218,8 @@ impl Bank {
         for (i, &e) in extra.iter().enumerate() {
             slot[e] = (capacity + i) as u32;
             if let Some((xb, xoff)) = x {
-                let c = e / per_chunk;
-                gpu.copy(arena[c].buffer(), ((e % per_chunk) * rec) as u64, rec as u64, xb, (xoff * 4 + i * rec) as u64)?;
+                let h = hslot[e] as usize;
+                gpu.copy(arena[h / per_chunk].buffer(), ((h % per_chunk) * rec) as u64, rec as u64, xb, (xoff * 4 + i * rec) as u64)?;
             }
         }
         let all: Vec<usize> = resident[..capacity].iter().chain(extra).copied().collect();
@@ -198,13 +227,19 @@ impl Bank {
             let mut bytes = vec![0u8; capacity * rec];
             {
                 use rayon::prelude::*;
-                // From the arena (already read).
-                let arena = &arena;
-                bytes.par_chunks_mut(rec).zip(&resident[..capacity]).for_each(|(out, &e)| {
+                // From the arena (already read), else (host_only) from the file.
+                let (arena, hslot) = (&arena, &hslot);
+                bytes.par_chunks_mut(rec).zip(&resident[..capacity]).try_for_each(|(out, &e)| -> Result<()> {
+                    let h = hslot[e];
+                    if h == u32::MAX {
+                        return rec_of(e, out);
+                    }
+                    let h = h as usize;
                     // SAFETY: the arenas are filled and not yet used by any pass.
-                    let a = unsafe { arena[e / per_chunk].bytes() };
-                    out.copy_from_slice(&a[(e % per_chunk) * rec..][..rec]);
-                });
+                    let a = unsafe { arena[h / per_chunk].bytes() };
+                    out.copy_from_slice(&a[(h % per_chunk) * rec..][..rec]);
+                    Ok(())
+                })?;
             }
             for (i, &e) in resident.iter().take(capacity).enumerate() {
                 slot[e] = i as u32;
@@ -228,6 +263,10 @@ impl Bank {
             ids: upload(gpu, bytes_of(&(0..experts as u32).collect::<Vec<u32>>()))?,
             resident: all,
             extra: extra.len(),
+            clamp: 0.0,
+            used: 10,
+            hslot,
+            host_only,
             xoff: x.map_or(0, |x| x.1),
             xbuf: x.map(|x| x.0.clone()),
             uses: vec![0.0; experts],
@@ -258,7 +297,16 @@ impl Bank {
         if self.arena.is_empty() {
             return None;
         }
-        Some((e / self.per_chunk, (e % self.per_chunk) * self.rec_words))
+        let h = *self.hslot.get(e)?;
+        if h == u32::MAX {
+            return None;
+        }
+        Some(self.host_slot_at(h as usize))
+    }
+
+    /// Host slot `h`'s record: (chunk, word offset).
+    pub fn host_slot_at(&self, h: usize) -> (usize, usize) {
+        (h / self.per_chunk, (h % self.per_chunk) * self.rec_words)
     }
 
     /// A batch's counts (how often its `tokens` chose each expert): uses decay by the batch.
@@ -280,10 +328,13 @@ impl Bank {
 
     /// Plans a trade: the most used host expert replaces the least used resident one, when it
     /// is used clearly more. The bookkeeping changes now; the device's copy (from the arena)
-    /// must run before the bank is next used. Returns (slot, expert in, expert out).
-    pub fn plan_trade(&mut self) -> Option<(usize, usize, usize)> {
+    /// must run before the bank is next used. Returns (slot, expert in, expert out, the host
+    /// slot the expert in comes from).
+    pub fn plan_trade(&mut self) -> Option<(usize, usize, usize, usize)> {
         self.w.as_ref()?;
-        self.host_at(0)?;
+        if self.arena.is_empty() {
+            return None;
+        }
         let hot = (0..self.uses.len())
             .filter(|e| self.slot[*e] == u32::MAX)
             .max_by(|a, b| self.uses[*a].total_cmp(&self.uses[*b]))?;
@@ -296,10 +347,22 @@ impl Bank {
         if self.uses[hot] < 1.25 * self.uses[cold] + 0.5 {
             return None;
         }
+        let hs = self.hslot[hot] as usize;
         self.slot[hot] = s as u32;
         self.slot[cold] = u32::MAX;
         self.resident[s] = hot;
-        Some((s, hot, cold))
+        // host_only, into a device slot: the two records swap places (the cold one goes to
+        // the host slot the hot one leaves; `swaps`).
+        if self.swaps(s) {
+            self.hslot[cold] = hs as u32;
+            self.hslot[hot] = u32::MAX;
+        }
+        Some((s, hot, cold, hs))
+    }
+
+    /// Whether a trade into slot `s` swaps records (the slot has no host copy behind it).
+    pub fn swaps(&self, s: usize) -> bool {
+        self.host_only && s < self.capacity
     }
 
     /// The record's bytes on the device.
@@ -355,7 +418,7 @@ impl Bank {
         let acts: Vec<Q8> = gu
             .chunks_exact(2 * ff)
             .map(|v| {
-                let a: Vec<f32> = (0..ff).map(|i| v[i] / (1.0 + (-v[i]).exp()) * v[ff + i]).collect();
+                let a: Vec<f32> = (0..ff).map(|i| swiglu(v[i], v[ff + i], self.clamp)).collect();
                 Q8::new(&a, input_block(self.dkind))
             })
             .collect();
@@ -438,7 +501,7 @@ impl Bank {
         let acts: Vec<Q8> = gu
             .par_chunks_exact(2 * ff)
             .map(|v| {
-                let a: Vec<f32> = (0..ff).map(|i| v[i] / (1.0 + (-v[i]).exp()) * v[ff + i]).collect();
+                let a: Vec<f32> = (0..ff).map(|i| swiglu(v[i], v[ff + i], self.clamp)).collect();
                 Q8::new(&a, input_block(self.dkind))
             })
             .collect();
@@ -531,6 +594,10 @@ impl Bank {
             down_row_bytes: dn.row_bytes,
             resident: (0..experts).collect(),
             extra: 0,
+            clamp: 0.0,
+            used: 10,
+            hslot: Vec::new(),
+            host_only: false,
             xoff: 0,
             xbuf: None,
             uses: vec![0.0; experts],
