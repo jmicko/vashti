@@ -2,49 +2,34 @@
 // probabilities divided by their sum (at least 2^-14) when flags 1. out: ids [k] then weights
 // [k] (as float bits), at out_off; then the word `seq` (written last: the host polls it).
 // Workgroup t routes token t (logits at l_off + t*n, its choice at out_off + t*l_stride).
-// flags 2 (GLM's router): scores sigmoid(logits); the k with the largest score + bias[i] are
-// chosen, weighted by their scores (normalized with flags 1), times `scale`.
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer L { float logits[]; };
 layout(set = 0, binding = 1) buffer Out { uint out_[]; };
-layout(set = 0, binding = 2) readonly buffer Bias { float bias[]; };
-layout(push_constant) uniform Constants { uint n; uint k; uint flags; uint l_off; uint out_off; uint seq; uint l_stride; float scale; } p;
+layout(push_constant) uniform Constants { uint n; uint k; uint flags; uint l_off; uint out_off; uint seq; uint l_stride; } p;
 shared float val[1024];
-shared float prob[1024];
 shared float rv[256];
 shared uint ri[256];
 void main() {
     uint t = gl_LocalInvocationIndex;
     uint lo = p.l_off + gl_WorkGroupID.x * p.n, oo = p.out_off + gl_WorkGroupID.x * p.l_stride;
-    bool sig = (p.flags & 2u) != 0u;
     float m = -1e30;
-    for (uint i = t; i < p.n; i += 256u) {
-        float l = logits[lo + i];
-        if (sig) {
-            prob[i] = 1.0 / (1.0 + exp(-l));
-            val[i] = prob[i] + bias[i];
-        } else {
-            val[i] = l;
-        }
-        m = max(m, val[i]);
-    }
+    for (uint i = t; i < p.n; i += 256u) { val[i] = logits[lo + i]; m = max(m, val[i]); }
     rv[t] = m;
     barrier();
     for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) rv[t] = max(rv[t], rv[t + s]); barrier(); }
     m = rv[0];
     barrier();
     float sum = 0.0;
-    if (!sig)
-        for (uint i = t; i < p.n; i += 256u) { val[i] = exp(val[i] - m); sum += val[i]; }
+    for (uint i = t; i < p.n; i += 256u) { val[i] = exp(val[i] - m); sum += val[i]; }
     rv[t] = sum;
     barrier();
     for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) rv[t] += rv[t + s]; barrier(); }
-    float total = sig ? 1.0 : rv[0];
+    float total = rv[0];
     barrier();
     float chosen = 0.0;
     for (uint r = 0u; r < p.k; r++) {
-        float best = -1e30; uint bi = 0xffffffffu;
+        float best = -1.0; uint bi = 0xffffffffu;
         for (uint i = t; i < p.n; i += 256u) if (val[i] > best) { best = val[i]; bi = i; }
         rv[t] = best; ri[t] = bi;
         barrier();
@@ -54,23 +39,18 @@ void main() {
             }
             barrier();
         }
-        float wv = sig ? prob[ri[0]] : rv[0] / total;
         if (t == 0u) {
             out_[oo + r] = ri[0];
-            out_[oo + p.k + r] = floatBitsToUint(wv);
-            val[ri[0]] = -1e30;
+            out_[oo + p.k + r] = floatBitsToUint(rv[0] / total);
+            val[ri[0]] = -2.0;
         }
-        chosen += wv;
+        chosen += rv[0] / total;
         barrier();
     }
     if (t == 0u && (p.flags & 1u) != 0u) {
         float d = max(chosen, 1.0 / 16384.0);
         for (uint r = 0u; r < p.k; r++)
             out_[oo + p.k + r] = floatBitsToUint(uintBitsToFloat(out_[oo + p.k + r]) / d);
-    }
-    if (t == 0u && sig && p.scale != 1.0) {
-        for (uint r = 0u; r < p.k; r++)
-            out_[oo + p.k + r] = floatBitsToUint(uintBitsToFloat(out_[oo + p.k + r]) * p.scale);
     }
     if (t == 0u && p.seq != 0u) {
         memoryBarrierBuffer();

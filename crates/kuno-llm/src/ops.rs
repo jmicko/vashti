@@ -29,6 +29,7 @@ pub struct Ops {
     pub gdnout: Kernel,
     pub qsel: Kernel,
     pub router: Kernel,
+    pub routersig: Kernel,
     pub word: Kernel,
     pub ple: Kernel,
     pub qmoe: Kernel,
@@ -121,7 +122,8 @@ impl Ops {
             stage: k(include_bytes!("../shaders/stage.spv"), 4, 5)?,
             gdnout: k(include_bytes!("../shaders/gdnout.spv"), 4, 3)?,
             qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 7)?,
-            router: k(include_bytes!("../shaders/router.spv"), 3, 8)?,
+            router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
+            routersig: k(include_bytes!("../shaders/routersig.spv"), 3, 8)?,
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
             ple: k(include_bytes!("../shaders/ple.spv"), 7, 7)?,
             qmoe: gpu.kernel(include_bytes!("../shaders/qmoe.spv"), 7, 18, lanes)?,
@@ -697,8 +699,8 @@ impl<'a> Pass<'a> {
     pub fn router(&mut self, logits: &'a Buffer, out: &'a Buffer, n: usize, k: usize, normalize: bool, tokens: usize, stride: usize, seq: u32) {
         self.push(
             &self.o.router,
-            vec![logits, out, &self.o.dummy],
-            vec![n as u32, k as u32, normalize as u32, 0, 0, if tokens == 1 { seq } else { 0 }, stride as u32, f(1.0)],
+            vec![logits, out],
+            vec![n as u32, k as u32, normalize as u32, 0, 0, if tokens == 1 { seq } else { 0 }, stride as u32],
             [tokens as u32, 1, 1],
         );
     }
@@ -711,7 +713,7 @@ impl<'a> Pass<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn router_sigmoid(&mut self, logits: &'a Buffer, bias: &'a Buffer, out: &'a Buffer, n: usize, k: usize, normalize: bool, scale: f32, tokens: usize, stride: usize, seq: u32) {
         self.push(
-            &self.o.router,
+            &self.o.routersig,
             vec![logits, out, bias],
             vec![n as u32, k as u32, normalize as u32 | 2, 0, 0, if tokens == 1 { seq } else { 0 }, stride as u32, f(scale)],
             [tokens as u32, 1, 1],
