@@ -1625,6 +1625,7 @@ mod tests {
             activation_file: Some(READY.into()),
             native_text: None,
             glm: None,
+            ollama_takeover: None,
             audio: None,
             max_waiting: 17,
             queue_timeout_seconds: 57,

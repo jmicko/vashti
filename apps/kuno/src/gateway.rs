@@ -95,6 +95,8 @@ pub struct Gateway {
     image_fast_attention: bool,
     native_runtime: crate::native_text::Runtime,
     glm_runtime: crate::native_text::Runtime,
+    /// Models served in Ollama's place, each with its worker.
+    takeover: Vec<(crate::ollama_models::Model, crate::native_text::Runtime)>,
     image_runtime: crate::image_residency::ImageRuntime,
 }
 
@@ -103,6 +105,8 @@ pub struct Gateway {
 enum Native {
     Qwen,
     Glm,
+    /// A model taken over from Ollama (its index in `takeover`).
+    Ollama(usize),
 }
 
 impl Gateway {
@@ -130,6 +134,16 @@ impl Gateway {
         admission: Arc<Admission>,
         persistent: bool,
     ) -> Result<Arc<Self>, &'static str> {
+        let takeover = match &config.ollama_takeover {
+            Some(t) => {
+                let (models, skipped) = crate::ollama_models::load(t);
+                for (name, code) in skipped {
+                    eprintln!("kuno: {name} stays with Ollama ({code})");
+                }
+                models.into_iter().map(|m| (m, Default::default())).collect()
+            }
+            None => Vec::new(),
+        };
         config.validate()?;
         if token.len() < 32
             || token.len() > 256
@@ -182,6 +196,7 @@ impl Gateway {
             image_fast_attention,
             native_runtime: Default::default(),
             glm_runtime: Default::default(),
+            takeover,
             image_runtime: Default::default(),
         }))
     }
@@ -202,12 +217,26 @@ impl Gateway {
     }
     pub async fn evict_native_text(&self) -> Result<(), &'static str> {
         self.native_runtime.evict().await?;
-        self.glm_runtime.evict().await
+        self.glm_runtime.evict().await?;
+        for (_, r) in &self.takeover {
+            r.evict().await?;
+        }
+        Ok(())
+    }
+    /// Every native model's worker but `keep`'s off the GPU.
+    async fn evict_natives_except(&self, keep: Native) -> Result<(), &'static str> {
+        for n in [Native::Qwen, Native::Glm].into_iter().chain((0..self.takeover.len()).map(Native::Ollama)) {
+            if n != keep {
+                self.native(n).evict().await?;
+            }
+        }
+        Ok(())
     }
     fn native(&self, native: Native) -> &crate::native_text::Runtime {
         match native {
             Native::Qwen => &self.native_runtime,
             Native::Glm => &self.glm_runtime,
+            Native::Ollama(i) => &self.takeover[i].1,
         }
     }
     /// The native model a request names, if any.
@@ -222,7 +251,7 @@ impl Gateway {
         } else if self.config.glm.as_ref().is_some_and(|c| c.model == name) {
             Some(Native::Glm)
         } else {
-            None
+            self.takeover.iter().position(|(m, _)| m.name == name).map(Native::Ollama)
         }
     }
     /// Catalog entries (`/api/tags` form) and names of the native models.
@@ -1030,6 +1059,11 @@ async fn proxy(State(gateway): State<Arc<Gateway>>, request: Request) -> Respons
                     {
                         models.push(config.metadata());
                     }
+                    for (m, r) in &gateway.takeover {
+                        if r.resident() {
+                            models.push(m.metadata());
+                        }
+                    }
                 }
                 Json(report).into_response()
             }
@@ -1097,11 +1131,22 @@ async fn forward(
                             .and_then(serde_json::Value::as_str)
                             .and_then(|name| gateway.native_named(name))
                     });
+                // Taken-over models: Kuno serves their chats and generations it can; the rest
+                // (show, pull, delete, the OpenAI endpoints, tools, images) stay Ollama's.
+                let named = match named {
+                    Some(Native::Ollama(i)) => {
+                        let ours = matches!(parts.uri.path(), "/api/chat" | "/api/generate")
+                            && crate::native_text::prepare_for(parts.uri.path(), &value, crate::native_chat::Format::Qwen, Some(&gateway.takeover[i].0.template)).err() != Some("native_forward");
+                        ours.then_some(Native::Ollama(i))
+                    }
+                    other => other,
+                };
                 if let Some(native) = named {
                     if parts.uri.path() == "/api/show" {
                         let show = match native {
                             Native::Qwen => gateway.config.native_text.as_ref().map(|c| c.show()),
                             Native::Glm => gateway.config.glm.as_ref().map(|c| c.show()),
+                            Native::Ollama(i) => Some(gateway.takeover[i].0.show()),
                         };
                         return Json(show.unwrap_or_default()).into_response();
                     }
@@ -1585,10 +1630,14 @@ async fn native_inference(
 ) -> Response {
     let mut value = value;
     let format = match native {
-        Native::Qwen => crate::native_chat::Format::Qwen,
+        Native::Qwen | Native::Ollama(_) => crate::native_chat::Format::Qwen,
         Native::Glm => crate::native_chat::Format::Glm,
     };
-    let prepared = crate::native_text::prepare_for(path, &value, format);
+    let template = match native {
+        Native::Ollama(i) => Some(&gateway.takeover[i].0.template),
+        _ => None,
+    };
+    let prepared = crate::native_text::prepare_for(path, &value, format, template);
     crate::native_text::scrub_json(&mut value);
     drop(value);
     let prepared = match prepared {
@@ -1610,15 +1659,15 @@ async fn native_inference(
             Some((_, Err(code))) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
             None => return error(StatusCode::SERVICE_UNAVAILABLE, "native_text_unavailable"),
         },
+        Native::Ollama(i) => match gateway.takeover[i].0.launch() {
+            Ok(l) => (gateway.takeover[i].0.name.clone(), l),
+            Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
+        },
     };
     let chat = prepared.chat;
     let stream = prepared.stream;
-    // The other native model off the GPU first.
-    let other = match native {
-        Native::Qwen => Native::Glm,
-        Native::Glm => Native::Qwen,
-    };
-    if let Err(code) = gateway.native(other).evict().await {
+    // The other native models off the GPU first.
+    if let Err(code) = gateway.evict_natives_except(native).await {
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     }
     if let Err(code) = gateway.evict_images().await {

@@ -32,6 +32,10 @@ pub struct Config {
     /// GLM 5.3 Flash on Kuno's own engine (a native text model; needs the managed pool).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glm: Option<crate::glm::Config>,
+    /// Models Kuno serves in Ollama's place (only those it matches or beats Ollama on; needs
+    /// the managed pool).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama_takeover: Option<crate::ollama_models::Config>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,6 +76,7 @@ impl Default for Config {
             native_text: None,
             audio: None,
             glm: None,
+            ollama_takeover: None,
         }
     }
 }
@@ -135,6 +140,9 @@ impl Config {
             {
                 return Err("glm_configuration_invalid");
             }
+        }
+        if let Some(t) = &self.ollama_takeover {
+            t.validate()?;
         }
         if let Some(image) = &self.image {
             image.validate()?;

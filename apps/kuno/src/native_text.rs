@@ -116,18 +116,45 @@ fn append(out: &mut Vec<u8>, text: &str) -> Result<()> {
 /// Validate before dispatch. No silently ignored tools, images or output format.
 /// This preview implements non-thinking text chat and rendered/raw generation.
 pub fn prepare(path: &str, value: &Value) -> Result<Prepared> {
-    prepare_for(path, value, crate::native_chat::Format::Qwen)
+    prepare_for(path, value, crate::native_chat::Format::Qwen, None)
 }
-/// As `prepare`, for a model's chat format (its template and recommended sampling).
+/// A chat rendered with the model's own template: its assistant turn opened unless the last
+/// message is the assistant's (then continued as the template writes it). Roles beyond
+/// system, user and assistant, images and tool calls are `native_forward` (not served yet).
+pub fn render_template(template: &crate::chat_template::ChatTemplate, messages: &[Value]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut list = Vec::with_capacity(messages.len());
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).ok_or("native_messages_invalid")?;
+        if !matches!(role, "system" | "user" | "assistant") || m.get("images").is_some_and(|v| !v.is_null()) || m.get("tool_calls").is_some_and(|v| !v.is_null()) {
+            return Err("native_forward");
+        }
+        let content = match m.get("content").filter(|v| !v.is_null()) {
+            None => "",
+            Some(v) => v.as_str().ok_or("native_messages_invalid")?,
+        };
+        list.push(json!({"role": role, "content": content}));
+    }
+    let generation = list.last().is_none_or(|m| m["role"] != "assistant");
+    let rendered = template.render(&list, generation);
+    list.iter_mut().for_each(scrub_json);
+    let mut out = Zeroizing::new(Vec::new());
+    append(&mut out, &rendered?)?;
+    Ok(out)
+}
+/// With `template` (a model taken over from Ollama): its own chat template renders the prompt,
+/// sampling defaults are Ollama's, the output is passed through; what Kuno does not serve
+/// for such models yet (tools, thinking, images) is `native_forward` (Ollama serves it).
 pub fn prepare_for(
     path: &str,
     value: &Value,
     format: crate::native_chat::Format,
+    template: Option<&crate::chat_template::ChatTemplate>,
 ) -> Result<Prepared> {
     use crate::native_chat::Format;
-    let render = |messages: &[Value], tools: &[Value], thinking, open| match format {
-        Format::Qwen => crate::native_chat::render_open(messages, tools, thinking, open),
-        Format::Glm => crate::native_chat::render_glm_open(messages, tools, thinking, open),
+    let render = |messages: &[Value], tools: &[Value], thinking, open| match (template, format) {
+        (Some(t), _) => render_template(t, messages),
+        (None, Format::Qwen) => crate::native_chat::render_open(messages, tools, thinking, open),
+        (None, Format::Glm) => crate::native_chat::render_glm_open(messages, tools, thinking, open),
     };
     let object = value.as_object().ok_or("native_request_invalid")?;
     let chat = match path {
@@ -184,21 +211,25 @@ pub fn prepare_for(
         }
     }
     let thinking = crate::native_chat::Thinking::parse(value.get("think"))?;
+    if template.is_some() && (thinking.enabled() || value.get("tools").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))) {
+        return Err("native_forward");
+    }
     let raw = value.get("raw").and_then(Value::as_bool) == Some(true);
     if raw && thinking.enabled() {
         return Err("native_raw_thinking_unsupported");
     }
     // A chat whose last message is the assistant's continues that reply (from inside its
     // reasoning when it stops there); the response is the continuation only.
+    // (Templates render a last assistant message themselves, as Ollama does.)
     let open = match (chat, value.get("messages").and_then(Value::as_array)) {
-        (true, Some(messages)) => crate::native_chat::continuation(messages, thinking)?,
+        (true, Some(messages)) if template.is_none() => crate::native_chat::continuation(messages, thinking)?,
         _ => None,
     };
     let output = crate::native_chat::Output::with_format(
         format,
         open.map_or(thinking.enabled() && !raw, |c| c.in_thinking),
         crate::native_chat::tools(value.get("tools"))?,
-        raw,
+        raw || template.is_some(),
     );
     let stream = match value.get("stream").filter(|v| !v.is_null()) {
         None => true,
@@ -256,6 +287,8 @@ pub fn prepare_for(
     // random seed per request. Explicit temperature 0 still selects greedy.
     // (GLM 5: temperature 1.0, top_p 0.95; top_k Ollama's 40.)
     let (default_temperature, default_top_p, default_top_k) = match format {
+        // (Ollama's own defaults for a model it would serve.)
+        _ if template.is_some() => (0.8, 0.9, 40),
         Format::Glm => (1.0, 0.95, 40),
         Format::Qwen if thinking.enabled() => (0.6, 0.95, 20),
         Format::Qwen => (0.7, 0.8, 20),
@@ -747,7 +780,7 @@ mod tests {
     #[test]
     fn a_trailing_assistant_message_is_a_flagged_continuation() {
         let body = json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello, I"}]});
-        let p = prepare_for("/api/chat", &body, crate::native_chat::Format::Glm).unwrap();
+        let p = prepare_for("/api/chat", &body, crate::native_chat::Format::Glm, None).unwrap();
         let r = p.request.unwrap();
         assert!(r.continuation);
         assert!(r.prompt.ends_with(b"<|assistant|><think></think>Hello, I"));
@@ -755,6 +788,7 @@ mod tests {
             "/api/chat",
             &json!({"messages":[{"role":"user","content":"Hi"}]}),
             crate::native_chat::Format::Glm,
+            None,
         )
         .unwrap();
         assert!(!plain.request.unwrap().continuation);

@@ -97,6 +97,7 @@ impl Fixture {
             image,
             native_text: None,
             glm: None,
+            ollama_takeover: None,
             audio: None,
         };
         let base = format!("http://{}", config.listen);
