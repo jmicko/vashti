@@ -9,6 +9,7 @@ fn main() {
     let g = Gguf::open(&paths).expect("open");
     let gpu = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
     let k = quant::Kernels::new(&gpu).expect("kernels");
+    let ops = kuno_llm::ops::Ops::new(&gpu).expect("ops");
     let mut seen = std::collections::BTreeSet::new();
     let mut names: Vec<_> = g.file.tensors().keys().cloned().collect();
     names.sort();
@@ -71,9 +72,10 @@ fn main() {
             }
         }
         worst = worst.max(err2);
-        // 40 tokens through the cooperative matrices (half-precision inputs: a looser bound).
+        // 40 tokens through the cooperative matrices (the format's own pipeline; half-precision
+        // inputs: a looser bound).
         let mut err3 = 0f64;
-        if let Some(kc) = &k.qmmc && rows % 128 == 0 {
+        if let Some(kc) = ops.qmmc_kind(qm.kind) && rows % 128 == 0 && m.cols % 64 == 0 {
             let t: usize = 40;
             let xs: Vec<f32> = (0..t).flat_map(|j| x.iter().map(move |v| v * (1.0 + j as f32 * 0.05))).collect();
             let xb3 = quant::upload(&gpu, kuno_image::engine::gpu::bytes_of(&xs)).unwrap();

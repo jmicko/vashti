@@ -46,6 +46,8 @@ pub struct Ops {
     ggml: std::sync::Mutex<std::collections::HashMap<(u32, u32), &'static Kernel>>,
     /// qmec per weight format (a specialization constant).
     qmec_kinds: std::sync::Mutex<std::collections::HashMap<u32, &'static Kernel>>,
+    /// qmmc per weight format.
+    qmmc_kinds: std::sync::Mutex<std::collections::HashMap<u32, &'static Kernel>>,
     gpu: Gpu,
 }
 
@@ -71,6 +73,18 @@ impl Ops {
             return Some(k);
         }
         let k = self.gpu.kernel_spec(include_bytes!("../shaders/qmec.spv"), 7, 13, Some(16), &[kind]).ok()?;
+        let k: &'static Kernel = Box::leak(Box::new(k));
+        map.insert(kind, k);
+        Some(k)
+    }
+    /// qmmc compiled for one weight format (batches on cooperative matrices).
+    pub fn qmmc_kind(&self, kind: u32) -> Option<&'static Kernel> {
+        self.q.qmmc.as_ref()?;
+        let mut map = self.qmmc_kinds.lock().ok()?;
+        if let Some(k) = map.get(&kind) {
+            return Some(k);
+        }
+        let k = self.gpu.kernel_spec(include_bytes!("../shaders/qmmc.spv"), 4, 9, Some(16), &[kind]).ok()?;
         let k: &'static Kernel = Box::leak(Box::new(k));
         map.insert(kind, k);
         Some(k)
@@ -122,6 +136,7 @@ impl Ops {
             dummy: gpu.buffer(16)?,
             ggml: Default::default(),
             qmec_kinds: Default::default(),
+            qmmc_kinds: Default::default(),
             gpu: gpu.clone(),
         })
     }
@@ -329,10 +344,11 @@ impl<'a> Pass<'a> {
         c[0] = rows as u32;
         c[5] += (first * m.row_bytes() / 4) as u32;
         let padded = (y_off + tokens.next_multiple_of(8) * ys) * 4;
-        if let Some(k) = &self.o.q.qmmc
-            && tokens >= 16
+        if tokens >= 16
             && rows.is_multiple_of(16)
+            && m.cols.is_multiple_of(64)
             && padded as u64 <= y.bytes()
+            && let Some(k) = self.o.qmmc_kind(m.kind)
         {
             let cc = [rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, c[5], tokens as u32, xs as u32, ys as u32];
             self.push(k, vec![&m.buffer, x, y, &self.o.q.tables], cc.to_vec(), [rows.div_ceil(128) as u32, tokens.div_ceil(64) as u32, 1]);
@@ -365,10 +381,11 @@ impl<'a> Pass<'a> {
         // Cooperative matrices for whole 128-row tiles and batches worth it, when the padded
         // token rows fit the output.
         let padded = (y_off + tokens.next_multiple_of(8) * ys) * 4;
-        if let Some(k) = &self.o.q.qmmc
-            && tokens >= 16
+        if tokens >= 16
             && m.rows.is_multiple_of(16)
+            && m.cols.is_multiple_of(64)
             && padded as u64 <= y.bytes()
+            && let Some(k) = self.o.qmmc_kind(m.kind)
         {
             let c = [m.rows as u32, m.cols as u32, m.kind, x_off as u32, y_off as u32, 0, tokens as u32, xs as u32, ys as u32];
             self.push(k, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), [m.rows.div_ceil(128) as u32, tokens.div_ceil(64) as u32, 1]);

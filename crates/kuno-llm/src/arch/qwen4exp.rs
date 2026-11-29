@@ -513,6 +513,7 @@ impl<'g> Qwen4Exp<'g> {
             for cols in 2..=MAX_VERIFY as u32 {
                 let _ = o.ggml_cols(kind, cols);
             }
+            let _ = o.qmmc_kind(kind);
         }
         // The device's memory left (less a reserve) holds the same number of experts per block.
         let names: Vec<Names> = (0..blocks)

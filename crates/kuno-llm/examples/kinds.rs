@@ -4,7 +4,7 @@ fn main() {
     let g = kuno_llm::Gguf::open(&files).unwrap();
     let mut c = std::collections::BTreeMap::new();
     for (name, info) in g.file.tensors() {
-        if name.contains("_exps") {
+        if name.starts_with("blk.") && name.ends_with(".weight") && !name.contains("norm") {
             let part = name.split('.').nth(2).unwrap_or("").to_string();
             *c.entry((part, format!("{:?}", info.dtype()))).or_insert(0) += 1;
         }

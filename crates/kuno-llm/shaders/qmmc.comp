@@ -1,11 +1,12 @@
 // Batched products on cooperative matrices (Intel Xe2's 8 x 16 x 16 half-precision shape, f32
-// sums, 16-lane subgroups), any GGUF weight format (quant.glsl):
+// sums, 16-lane subgroups), one GGUF weight format per pipeline (KIND, quant.glsl):
 // y[t][y_off + r] = W[r] . x[t][x_off..] for t < tokens (x rows x_st apart, y rows y_st).
-// Workgroup (x, y) takes rows [128x, +128) and tokens [64y, +64). Per 32 columns, lanes 0..127
-// decode one row's 32 weights each to halves in shared memory and lanes 128..255 the tokens'
-// inputs; each of the 16 subgroups multiplies 32 tokens by 16 rows. rows a multiple of 16
-// (rows of a tile past them decode zeros and are not stored).
-// Rows of tokens past `tokens` up to the next multiple of 8 are written (sums of zeros).
+// Workgroup (x, y) takes rows [128x, +128) and tokens [64y, +64). Per 64 columns the rows are
+// decoded 8 values a lane, 8 lanes to a row (one block's bytes read together), beside the
+// tokens' inputs, as halves in shared memory (24 KB); each of the 16 subgroups multiplies 32
+// tokens by 16 rows. rows a multiple of 16, cols of 64 (rows of a tile past `rows` decode
+// clamped and are not stored). Rows of tokens past `tokens` up to the next multiple of 8 are
+// written (sums of zeros).
 #version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -17,19 +18,25 @@
 spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], 4459, 16);
 
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint KIND = 0u;
 layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(set = 0, binding = 0) readonly buffer Weights4 { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
-layout(set = 0, binding = 3) readonly buffer Tables { uint grid2[2048]; uint grid3s[512]; uint grid3x[256]; };
+layout(set = 0, binding = 3) readonly buffer Tables { uint tgrid2[2048]; uint tgrid3s[512]; uint tgrid3x[256]; };
 layout(push_constant) uniform Constants {
     uint rows; uint cols; uint kind; uint x_off; uint y_off; uint w_word0; uint tokens;
     uint x_st; uint y_st;
 } p;
+shared uint grid2[KIND == 22u ? 2048 : 1];
+shared uint grid3s[KIND == 21u ? 512 : 1];
+shared uint grid3x[KIND == 18u ? 256 : 1];
+shared float iq4s[16];
+#define IQ4NLV iq4s
 #include "quant.glsl"
 
-shared uvec4 sa[256];   // 64 tokens x 32 halves
-shared uvec4 sb[512];   // 128 rows x 32 halves
+shared uvec4 sa[512];   // 64 tokens x 64 halves
+shared uvec4 sb[1024];  // 128 rows x 64 halves
 
 #define A coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA>
 #define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -41,58 +48,66 @@ uvec4 pack8(vec4 a, vec4 b) {
 
 void main() {
     uint lane = gl_LocalInvocationIndex, sg = gl_SubgroupID;
-    uint r0 = gl_WorkGroupID.x * 128, t0 = gl_WorkGroupID.y * 64;
-    uint bv = block_values(p.kind), bw = block_bytes(p.kind), parts = bv / 32u;
-    uint row = p.w_word0 * 4u + (r0 + lane % 128u) * (p.cols / bv) * bw;
-    // Lanes 128..255: token at (32 inputs per pair of lanes: half ah of them).
-    uint at = (lane - 128u) / 2u, ah = lane % 2u;
-    bool ain = lane >= 128u && t0 + at < p.tokens;
-    uint abase = ((t0 + at) * p.x_st + p.x_off) / 4u + ah * 4u;
-    uint tg = sg / 8, rg = sg % 8;
+    if (KIND == 22u) for (uint i = lane; i < 2048u; i += 256u) grid2[i] = tgrid2[i];
+    if (KIND == 21u) for (uint i = lane; i < 512u; i += 256u) grid3s[i] = tgrid3s[i];
+    if (KIND == 18u) for (uint i = lane; i < 256u; i += 256u) grid3x[i] = tgrid3x[i];
+    if (lane < 16u) iq4s[lane] = IQ4NL[lane];
+    uint r0 = gl_WorkGroupID.x * 128u, t0 = gl_WorkGroupID.y * 64u;
+    uint bv = block_values(KIND), bb = block_bytes(KIND);
+    uint rb = p.cols / bv * bb;
+    uint g = lane % 8u, lr = lane / 8u;
+    uint row0[4];
+    for (uint i = 0u; i < 4u; i++) row0[i] = p.w_word0 * 4u + min(r0 + lr + 32u * i, p.rows - 1u) * rb;
+    uint abase[2];
+    for (uint i = 0u; i < 2u; i++) {
+        uint t = t0 + lr + 32u * i;
+        abase[i] = t < p.tokens ? (t * p.x_st + p.x_off) / 4u : 0xffffffffu;
+    }
+    uint tg = sg / 8u, rg = sg % 8u;
     C c0 = C(0.0), c1 = C(0.0), c2 = C(0.0), c3 = C(0.0);
     A a0, a1, a2, a3;
     B b;
-    for (uint k0 = 0; k0 < p.cols; k0 += 32) {
-        uvec4 d0, d1, d2, d3;
-        if (lane < 128u) {
-            uint part = k0 / 32u;
-            vec4 v[8];
-            if (r0 + lane < p.rows) dequant32(p.kind, row + (part / parts) * bw, part % parts, v);
-            else for (uint q = 0u; q < 8u; q++) v[q] = vec4(0.0);
-            d0 = pack8(v[0], v[1]); d1 = pack8(v[2], v[3]); d2 = pack8(v[4], v[5]); d3 = pack8(v[6], v[7]);
-        } else {
-            vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
-            if (ain) {
-                uint i = abase + k0 / 4u;
-                v0 = x[i]; v1 = x[i + 1u]; v2 = x[i + 2u]; v3 = x[i + 3u];
+    barrier();
+    for (uint k0 = 0u; k0 < p.cols; k0 += 64u) {
+        uint kv = k0 + 8u * g;
+        uint boff = (kv / bv) * bb, j = (kv % bv) / 8u;
+        uvec4 dw[4];
+        for (uint i = 0u; i < 4u; i++) {
+            vec4 v0, v1;
+            dequant8(KIND, row0[i] + boff, j, v0, v1);
+            dw[i] = pack8(v0, v1);
+        }
+        uvec4 xw[2];
+        for (uint i = 0u; i < 2u; i++) {
+            vec4 v0 = vec4(0.0), v1 = vec4(0.0);
+            if (abase[i] != 0xffffffffu) {
+                uint xi = abase[i] + kv / 4u;
+                v0 = x[xi]; v1 = x[xi + 1u];
             }
-            d0 = pack8(v0, v1); d1 = pack8(v2, v3);
+            xw[i] = pack8(v0, v1);
         }
         barrier();
-        if (lane < 128u) {
-            sb[lane * 4u] = d0; sb[lane * 4u + 1u] = d1; sb[lane * 4u + 2u] = d2; sb[lane * 4u + 3u] = d3;
-        } else {
-            sa[at * 4u + ah * 2u] = d0; sa[at * 4u + ah * 2u + 1u] = d1;
-        }
+        for (uint i = 0u; i < 4u; i++) sb[(lr + 32u * i) * 8u + g] = dw[i];
+        for (uint i = 0u; i < 2u; i++) sa[(lr + 32u * i) * 8u + g] = xw[i];
         barrier();
-        for (uint kk = 0; kk < 2; kk++) {
-            uint ao = tg * 32 * 4 + kk * 2;
-            coopMatLoad(a0, sa, ao, 4, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a1, sa, ao + 32, 4, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a2, sa, ao + 64, 4, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a3, sa, ao + 96, 4, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b, sb, rg * 16 * 4 + kk * 2, 4, gl_CooperativeMatrixLayoutColumnMajor);
+        for (uint kk = 0u; kk < 4u; kk++) {
+            uint ao = tg * 32u * 8u + kk * 2u;
+            coopMatLoad(a0, sa, ao, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, sa, ao + 64u, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a2, sa, ao + 128u, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a3, sa, ao + 192u, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, sb, rg * 16u * 8u + kk * 2u, 8, gl_CooperativeMatrixLayoutColumnMajor);
             c0 = coopMatMulAdd(a0, b, c0);
             c1 = coopMatMulAdd(a1, b, c1);
             c2 = coopMatMulAdd(a2, b, c2);
             c3 = coopMatMulAdd(a3, b, c3);
         }
     }
-    uint t = t0 + tg * 32;
+    uint t = t0 + tg * 32u;
     if (r0 + rg * 16u >= p.rows) return;
-    uint first = t * p.y_st + p.y_off + r0 + rg * 16, st = p.y_st;
+    uint first = t * p.y_st + p.y_off + r0 + rg * 16u, st = p.y_st;
     if (t < p.tokens) coopMatStore(c0, y, first, st, gl_CooperativeMatrixLayoutRowMajor);
-    if (t + 8 < p.tokens) coopMatStore(c1, y, first + 8 * st, st, gl_CooperativeMatrixLayoutRowMajor);
-    if (t + 16 < p.tokens) coopMatStore(c2, y, first + 16 * st, st, gl_CooperativeMatrixLayoutRowMajor);
-    if (t + 24 < p.tokens) coopMatStore(c3, y, first + 24 * st, st, gl_CooperativeMatrixLayoutRowMajor);
+    if (t + 8u < p.tokens) coopMatStore(c1, y, first + 8u * st, st, gl_CooperativeMatrixLayoutRowMajor);
+    if (t + 16u < p.tokens) coopMatStore(c2, y, first + 16u * st, st, gl_CooperativeMatrixLayoutRowMajor);
+    if (t + 24u < p.tokens) coopMatStore(c3, y, first + 24u * st, st, gl_CooperativeMatrixLayoutRowMajor);
 }
