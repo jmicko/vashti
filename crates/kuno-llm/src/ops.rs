@@ -24,6 +24,7 @@ pub struct Ops {
     /// flash.comp's batches on cooperative matrices (Xe2: subgroup 16; keys, values and
     /// probabilities as halves, sums f32: relative error ~5e-4, 4.3x faster at 6.5K tokens).
     pub flash2: Option<Kernel>,
+    pub flashd: Kernel,
     pub stage: Kernel,
     pub ecomb: Kernel,
     pub gdnout: Kernel,
@@ -58,14 +59,19 @@ impl Ops {
     /// llama.cpp's kernel for `kind` taking `cols` inputs at once (its batch shape: block 64,
     /// two rows per workgroup).
     pub fn ggml_cols(&self, kind: u32, cols: u32) -> Option<&'static Kernel> {
+        self.ggml_cols_with(kind, cols, 64, 2)
+    }
+    /// `ggml_cols` with the workgroup size and rows per workgroup chosen.
+    pub fn ggml_cols_with(&self, kind: u32, cols: u32, wg: u32, rows: u32) -> Option<&'static Kernel> {
         let spv = ggml_spv(kind)?;
         let mut map = self.ggml.lock().ok()?;
-        if let Some(k) = map.get(&(kind, cols)) {
+        let key = (kind, cols | (wg << 8) | (rows << 20));
+        if let Some(k) = map.get(&key) {
             return Some(k);
         }
-        let k = self.gpu.kernel_spec(spv, 5, 15, None, &[64, 2, cols]).ok()?;
+        let k = self.gpu.kernel_spec(spv, 5, 15, None, &[wg, rows, cols]).ok()?;
         let k: &'static Kernel = Box::leak(Box::new(k));
-        map.insert((kind, cols), k);
+        map.insert(key, k);
         Some(k)
     }
     /// qmec compiled for one weight format.
@@ -103,10 +109,11 @@ impl Ops {
             hccomb: k(include_bytes!("../shaders/hccomb.spv"), 3, 7)?,
             conv: k(include_bytes!("../shaders/conv.spv"), 5, 8)?,
             gdn: k(include_bytes!("../shaders/gdn.spv"), 7, 9)?,
-            rope: k(include_bytes!("../shaders/rope.spv"), 2, 7)?,
+            rope: k(include_bytes!("../shaders/rope.spv"), 2, 8)?,
             copy: k(include_bytes!("../shaders/copy.spv"), 2, 6)?,
             flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
             pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
+            flashd: k(include_bytes!("../shaders/flashd.spv"), 5, 7)?,
             gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
             group: k(include_bytes!("../shaders/group.spv"), 3, 5)?,
             qmec: if gpu.has_half8() && gpu.subgroup() == Some(16) {
@@ -313,6 +320,27 @@ impl<'a> Pass<'a> {
         c[8] = gstride as u32;
         let per = self.o.q.rows_per_group(&c);
         self.push(&self.o.q.qmv, vec![&m.buffer, x, y, &self.o.q.tables], c.to_vec(), groups(m.rows, per));
+    }
+    /// One token's product on llama.cpp's kernel for the format (any it has), else `mv`.
+    /// (128 invocations, 2 rows per workgroup: best on the B70 for Q8_0; KUNO_LLM_GGML_WG and
+    /// KUNO_LLM_GGML_ROWS override.)
+    pub fn mv_ggml(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize) {
+        self.mv_ggml_with(m, x, x_off, y, y_off, false)
+    }
+    /// `mv_ggml` adding to y (y += W x: the kernel's bias fusion reading y itself).
+    pub fn mv_ggml_add(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize) {
+        self.mv_ggml_with(m, x, x_off, y, y_off, true)
+    }
+    fn mv_ggml_with(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize, add: bool) {
+        let env = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (wg, rows) = (env("KUNO_LLM_GGML_WG", 128), env("KUNO_LLM_GGML_ROWS", 2));
+        let Some(k) = self.o.ggml_cols_with(m.kind, 1, wg, rows) else {
+            return self.mv(m, 0, x, x_off, y, y_off, add);
+        };
+        let (r, c) = (m.rows as u32, m.cols as u32);
+        let g = r.div_ceil(rows);
+        let fuse = if add { y } else { &self.o.dummy };
+        self.push(k, vec![&m.buffer, x, y, fuse, &self.o.dummy], vec![c, c, c, r, r * c, c, r, add as u32, 0, 1, 1, 1, 1, x_off as u32, y_off as u32], [g.min(65535), 1, g.div_ceil(65535)]);
     }
     /// `mv` through llama.cpp's kernel where one is wired (Q6_K), else `mv`.
     pub fn mv_large(&mut self, m: &'a QMat, x: &'a Buffer, x_off: usize, y: &'a Buffer, y_off: usize) {
@@ -605,10 +633,15 @@ impl<'a> Pass<'a> {
     /// Rotary embedding of `tokens` rows (xs apart) at positions pos, pos + 1, ...
     #[allow(clippy::too_many_arguments)]
     pub fn rope(&mut self, x: &'a Buffer, x_off: usize, xs: usize, table: &'a Buffer, heads: usize, head_dim: usize, rot: usize, pos: usize, tokens: usize) {
+        self.rope_mode(x, x_off, xs, table, heads, head_dim, rot, pos, tokens, 0)
+    }
+    /// `rope`, mode 1: llama's pairs (2i, 2i + 1) instead of NeoX's (i, i + rot/2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_mode(&mut self, x: &'a Buffer, x_off: usize, xs: usize, table: &'a Buffer, heads: usize, head_dim: usize, rot: usize, pos: usize, tokens: usize, mode: u32) {
         self.push(
             &self.o.rope,
             vec![x, table],
-            vec![heads as u32, head_dim as u32, rot as u32, x_off as u32, pos as u32, tokens as u32, xs as u32],
+            vec![heads as u32, head_dim as u32, rot as u32, x_off as u32, pos as u32, tokens as u32, xs as u32, mode],
             groups(tokens * heads * rot / 2, 64),
         );
     }
@@ -632,6 +665,14 @@ impl<'a> Pass<'a> {
         tokens: usize,
     ) {
         self.flash_sel(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, None);
+    }
+    /// One token's attention over positions 0..n split in 256-position chunks (flashd.comp;
+    /// `part` holds heads * ceil(n_max / 256) * (dim + 2) values).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_decode(&mut self, q: &'a Buffer, k: &'a Buffer, v: &'a Buffer, part: &'a Buffer, out: &'a Buffer, heads: usize, kv_heads: usize, dim: usize, n: usize, splits: usize) {
+        let c = |phase: u32| vec![phase, heads as u32, kv_heads as u32, dim as u32, n as u32, f(1.0 / (dim as f32).sqrt()), splits as u32];
+        self.push(&self.o.flashd, vec![q, k, v, part, out], c(1), [heads as u32, n.div_ceil(256) as u32, 1]);
+        self.push(&self.o.flashd, vec![q, k, v, part, out], c(2), [heads as u32, 1, 1]);
     }
     /// `flash` over QSA's chosen positions (sel rows `stride` apart, counts) when given.
     #[allow(clippy::too_many_arguments)]

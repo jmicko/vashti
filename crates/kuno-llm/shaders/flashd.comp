@@ -1,0 +1,76 @@
+// One token's grouped-query attention split over the cached positions (decoding at long
+// contexts: flash.comp runs one workgroup per head over all of them). Phase 1: workgroup
+// (head h, split s) takes positions s*256 .. (s+1)*256 (below n): logits q_h . k / sqrt(dim)
+// (a thread per position), their max m and sum l of exp(logit - m), and acc[d] = sum of
+// exp(logit - m) v[d] (a thread per d), into part[(h*splits + s)*(dim + 2)]: m, l, acc.
+// Phase 2: workgroup h merges its splits into out[h*dim + d]. Caches [pos][kv_heads][dim];
+// q [heads][dim]; dim a multiple of 4, at most 256.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { vec4 kc[]; };
+layout(set = 0, binding = 2) readonly buffer V { float vc[]; };
+layout(set = 0, binding = 3) buffer P { float part[]; };
+layout(set = 0, binding = 4) buffer O { float o[]; };
+layout(push_constant) uniform Constants {
+    uint phase; uint heads; uint kv_heads; uint dim; uint n; float scale; uint splits;
+} p;
+shared vec4 qs[64];
+shared float w[256];
+shared float red[256];
+void main() {
+    uint j = gl_LocalInvocationIndex, h = gl_WorkGroupID.x;
+    uint kh = h / (p.heads / p.kv_heads), row = p.kv_heads * p.dim;
+    if (p.phase == 1u) {
+        uint s = gl_WorkGroupID.y, start = s * 256u;
+        uint count = min(256u, p.n - start);
+        if (j < p.dim / 4u) qs[j] = vec4(q[h * p.dim + 4u * j], q[h * p.dim + 4u * j + 1u], q[h * p.dim + 4u * j + 2u], q[h * p.dim + 4u * j + 3u]);
+        barrier();
+        float logit = -1e30;
+        if (j < count) {
+            uint at = ((start + j) * row + kh * p.dim) / 4u;
+            float d = 0.0;
+            for (uint i = 0u; i < p.dim / 4u; i++) d += dot(qs[i], kc[at + i]);
+            logit = d * p.scale;
+        }
+        red[j] = logit;
+        barrier();
+        for (uint k = 128u; k > 0u; k >>= 1) {
+            if (j < k) red[j] = max(red[j], red[j + k]);
+            barrier();
+        }
+        float m = red[0];
+        barrier();
+        float e = j < count ? exp(logit - m) : 0.0;
+        w[j] = e;
+        red[j] = e;
+        barrier();
+        for (uint k = 128u; k > 0u; k >>= 1) {
+            if (j < k) red[j] += red[j + k];
+            barrier();
+        }
+        uint base = (h * p.splits + s) * (p.dim + 2u);
+        if (j < p.dim) {
+            float acc = 0.0;
+            for (uint t = 0u; t < count; t++) acc += w[t] * vc[(start + t) * row + kh * p.dim + j];
+            part[base + 2u + j] = acc;
+        }
+        if (j == 0u) {
+            part[base] = m;
+            part[base + 1u] = red[0];
+        }
+        return;
+    }
+    uint used = (p.n + 255u) / 256u;
+    float m = -1e30;
+    for (uint s = 0u; s < used; s++) m = max(m, part[(h * p.splits + s) * (p.dim + 2u)]);
+    if (j >= p.dim) return;
+    float l = 0.0, acc = 0.0;
+    for (uint s = 0u; s < used; s++) {
+        uint base = (h * p.splits + s) * (p.dim + 2u);
+        float f = exp(part[base] - m);
+        l += f * part[base + 1u];
+        acc += f * part[base + 2u + j];
+    }
+    o[h * p.dim + j] = acc / l;
+}

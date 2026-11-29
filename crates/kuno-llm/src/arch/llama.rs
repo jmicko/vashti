@@ -1,0 +1,413 @@
+//! Dense llama-family transformers (GGUF `llama`: Llama 2/3, Mistral and their fine-tunes),
+//! wholly on the device: per block RMS norm, grouped-query attention with llama's rotary
+//! pairs over f32 caches, RMS norm and a SwiGLU feed-forward. Prompts run in batches (the
+//! products on cooperative matrices), steps a token at a time.
+use kuno_image::engine::gpu::{Buffer, Gpu, Mapped, bytes_of};
+
+use crate::model::TOP_CANDIDATES;
+use crate::ops::{Ops, Pass};
+use crate::quant::{QMat, upload};
+use crate::{Gguf, Result};
+
+/// Tokens a forward runs at most.
+pub const MAX_BATCH: usize = 512;
+/// Blocks a pass records (see `forward`).
+const CHUNK: usize = 8;
+/// Saved points kept.
+pub const POINTS: usize = 2;
+/// Token rows the products may write past a batch (cooperative matrices pad to 8; 64 to be
+/// safe with every kernel).
+const PAD: usize = 64;
+
+fn zeros(gpu: &Gpu, n: usize) -> Result<Buffer> {
+    upload(gpu, bytes_of(&vec![0f32; n.max(4)]))
+}
+
+#[derive(Clone, Debug)]
+pub struct Dims {
+    pub n: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub rot: usize,
+    pub ff: usize,
+    pub vocab: usize,
+    pub eps: f32,
+}
+
+impl Dims {
+    pub fn read(g: &Gguf) -> Result<Self> {
+        let n = g.uint(".embedding_length")?;
+        let heads = g.uint(".attention.head_count")?;
+        let head_dim = g.uint(".attention.key_length").unwrap_or(n / heads);
+        if g.uint(".attention.value_length").unwrap_or(head_dim) != head_dim {
+            return Err("model_architecture_unsupported");
+        }
+        let vocab = g.file.tensor("token_embd.weight").ok_or("model_tensor_missing")?.info().row_count() as usize;
+        Ok(Self {
+            n,
+            layers: g.uint(".block_count")?,
+            heads,
+            kv_heads: g.uint(".attention.head_count_kv").unwrap_or(heads),
+            head_dim,
+            rot: g.uint(".rope.dimension_count").unwrap_or(head_dim),
+            ff: g.uint(".feed_forward_length")?,
+            vocab,
+            eps: g.float(".attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
+        })
+    }
+    fn q(&self) -> usize {
+        self.heads * self.head_dim
+    }
+    fn kv(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+}
+
+struct Block {
+    attn_norm: Buffer,
+    q: QMat,
+    k: QMat,
+    v: QMat,
+    o: QMat,
+    ffn_norm: Buffer,
+    gate: QMat,
+    up: QMat,
+    down: QMat,
+    kc: Buffer,
+    vc: Buffer,
+}
+
+struct Scratch {
+    x: Buffer,
+    xn: Buffer,
+    q: Buffer,
+    att: Buffer,
+    tmp: Buffer,
+    gu: Buffer,
+    g: Buffer,
+    logits: Buffer,
+    /// Decoding attention's partial sums per head and 256-position split.
+    part: Buffer,
+    top_a: Buffer,
+    top_b: Buffer,
+}
+
+pub struct Llama<'g> {
+    g: &'g Gguf,
+    pub dims: Dims,
+    gpu: Gpu,
+    o: Ops,
+    blocks: Vec<Block>,
+    out_norm: Buffer,
+    output: QMat,
+    rope: Buffer,
+    s: Scratch,
+    emb: Mapped,
+    cand: Mapped,
+    rows: kuno_text::gguf::PositionalReader<'g>,
+    max_positions: usize,
+    pos: usize,
+    history: Vec<u32>,
+    /// The token each cache position holds (u32::MAX: none).
+    written: Vec<u32>,
+    points: [Option<usize>; POINTS],
+    /// Orders a forward's passes (values from `tv`).
+    tl: kuno_image::engine::gpu::Timeline,
+    tv: u64,
+}
+
+/// A product of `t` token rows: single tokens on llama.cpp's mat-vec kernels (KUNO_LLM_OWN_MV:
+/// the engine's own).
+#[allow(clippy::too_many_arguments)]
+fn prod<'a>(p: &mut Pass<'a>, m: &'a QMat, x: &'a Buffer, x_off: usize, xs: usize, y: &'a Buffer, y_off: usize, ys: usize, t: usize, ggml: bool) {
+    if t == 1 && ggml {
+        p.mv_ggml(m, x, x_off, y, y_off);
+    } else {
+        p.mvt(m, x, x_off, xs, y, y_off, ys, t);
+    }
+}
+
+impl<'g> Llama<'g> {
+    pub fn new(g: &'g Gguf, gpu: Gpu, max_positions: usize) -> Result<Self> {
+        let dm = Dims::read(g)?;
+        if dm.head_dim > 256 || dm.rot > dm.head_dim || dm.heads % dm.kv_heads != 0 {
+            return Err("model_architecture_unsupported");
+        }
+        let o = Ops::new(&gpu)?;
+        let mat = |name: &str| -> Result<QMat> { QMat::upload(&gpu, &g.matrix(name)?, 1) };
+        let vec = |name: &str| -> Result<Buffer> { upload(&gpu, bytes_of(&g.vector(name)?)) };
+        let cache = (max_positions + PAD) * dm.kv();
+        let blocks = (0..dm.layers)
+            .map(|l| {
+                let b = |s: &str| format!("blk.{l}.{s}.weight");
+                Ok(Block {
+                    attn_norm: vec(&b("attn_norm"))?,
+                    q: mat(&b("attn_q"))?,
+                    k: mat(&b("attn_k"))?,
+                    v: mat(&b("attn_v"))?,
+                    o: mat(&b("attn_output"))?,
+                    ffn_norm: vec(&b("ffn_norm"))?,
+                    gate: mat(&b("ffn_gate"))?,
+                    up: mat(&b("ffn_up"))?,
+                    down: mat(&b("ffn_down"))?,
+                    kc: zeros(&gpu, cache)?,
+                    vc: zeros(&gpu, cache)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let output = if g.has("output.weight") { mat("output.weight")? } else { mat("token_embd.weight")? };
+        // cos/sin per position; Llama 3's frequency factors (rope_freqs) divide the
+        // frequencies when the file has them.
+        let theta = g.float(".rope.freq_base").unwrap_or(10000.0);
+        let half = dm.rot / 2;
+        let factors = if g.has("rope_freqs.weight") { g.vector("rope_freqs.weight")? } else { vec![1.0; half] };
+        let mut table = Vec::with_capacity(max_positions * half * 2);
+        for p in 0..max_positions {
+            for (i, f) in factors.iter().enumerate().take(half) {
+                let freq = theta.powf(-((2 * i) as f32) / dm.rot as f32) / f;
+                let (s, c) = (p as f32 * freq).sin_cos();
+                table.push(c);
+                table.push(s);
+            }
+        }
+        let rope = upload(&gpu, bytes_of(&table))?;
+        let t = MAX_BATCH + PAD;
+        let s = Scratch {
+            x: zeros(&gpu, t * dm.n)?,
+            xn: zeros(&gpu, t * dm.n)?,
+            q: zeros(&gpu, t * dm.q())?,
+            att: zeros(&gpu, t * dm.q())?,
+            tmp: zeros(&gpu, t * dm.n)?,
+            gu: zeros(&gpu, t * 2 * dm.ff)?,
+            g: zeros(&gpu, t * dm.ff)?,
+            logits: zeros(&gpu, dm.vocab)?,
+            part: zeros(&gpu, dm.heads * max_positions.div_ceil(256) * (dm.head_dim + 2))?,
+            top_a: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
+            top_b: zeros(&gpu, 2 * (dm.vocab / 1024 + 1) * TOP_CANDIDATES)?,
+        };
+        let tl = gpu.timeline()?;
+        Ok(Self {
+            g,
+            emb: gpu.mapped((MAX_BATCH * dm.n * 4) as u64)?,
+            cand: gpu.mapped((2 * TOP_CANDIDATES * 4) as u64)?,
+            rows: g.file.positional_reader().map_err(|_| "model_read_failed")?,
+            out_norm: vec("output_norm.weight")?,
+            output,
+            rope,
+            s,
+            blocks,
+            o,
+            gpu,
+            max_positions,
+            pos: 0,
+            history: Vec::new(),
+            written: vec![u32::MAX; max_positions],
+            points: [None; POINTS],
+            tl,
+            tv: 0,
+            dims: dm,
+        })
+    }
+
+    /// The tokens' embeddings into `emb` (rows read in parallel).
+    fn embed(&self, tokens: &[u32]) -> Result<()> {
+        use rayon::prelude::*;
+        let n = self.dims.n;
+        let view = self.g.file.tensor("token_embd.weight").ok_or("model_tensor_missing")?;
+        let info = view.info();
+        let rb = info.row_bytes() as usize;
+        let dtype = info.dtype();
+        let rows: Vec<Vec<f32>> = tokens
+            .par_iter()
+            .map(|&tok| {
+                let mut bytes = vec![0u8; rb];
+                self.rows.read_range_direct(view, tok as u64 * rb as u64, &mut bytes).map_err(|_| "model_read_failed")?;
+                let m = crate::Matrix { dtype, rows: 1, cols: n, row_bytes: rb, bytes };
+                let mut row = vec![0f32; n];
+                m.decode_row(0, &mut row)?;
+                Ok(row)
+            })
+            .collect::<Result<_>>()?;
+        let flat: Vec<f32> = rows.concat();
+        self.gpu.write_mapped(&self.emb, 0, &flat)
+    }
+
+    /// Runs `tokens` (at most MAX_BATCH) at the next positions; `candidates()` then holds the
+    /// last token's most probable next tokens.
+    pub fn forward(&mut self, tokens: &[u32]) -> Result<()> {
+        let t = tokens.len();
+        let dm = self.dims.clone();
+        if t == 0 || t > MAX_BATCH || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= dm.vocab) {
+            return Err("native_context_exceeded");
+        }
+        self.embed(tokens)?;
+        let (n, qd, kvd, ff, pos) = (dm.n, dm.q(), dm.kv(), dm.ff, self.pos);
+        let s = &self.s;
+        let ggml = std::env::var_os("KUNO_LLM_OWN_MV").is_none();
+        // Passes of CHUNK blocks, each submitted once recorded (the device starts while the
+        // host records the rest), in order by the timeline.
+        let profiling = Pass::profiling();
+        let mut running: Vec<(Pass, Option<kuno_image::engine::gpu::Passing>)> = Vec::new();
+        let mut p = Pass::new(&self.o);
+        p.copy(n * t, 1, self.emb.buffer(), 0, 0, &s.x, 0, 0);
+        for (l, b) in self.blocks.iter().enumerate() {
+            if l > 0 && l % CHUNK == 0 {
+                let done = std::mem::replace(&mut p, Pass::new(&self.o));
+                running.push(self.launch(done, running.len(), profiling)?);
+            }
+            p.label("attention");
+            p.rmsnorm(&s.x, 0, n, &s.xn, 0, n, &b.attn_norm, n, t, 0, dm.eps, 1);
+            prod(&mut p, &b.q, &s.xn, 0, n, &s.q, 0, qd, t, ggml);
+            p.indep();
+            prod(&mut p, &b.k, &s.xn, 0, n, &b.kc, pos * kvd, kvd, t, ggml);
+            p.indep();
+            prod(&mut p, &b.v, &s.xn, 0, n, &b.vc, pos * kvd, kvd, t, ggml);
+            p.rope_mode(&s.q, 0, qd, &self.rope, dm.heads, dm.head_dim, dm.rot, pos, t, 1);
+            p.indep();
+            p.rope_mode(&b.kc, pos * kvd, kvd, &self.rope, dm.kv_heads, dm.head_dim, dm.rot, pos, t, 1);
+            p.label("attend");
+            if t == 1 {
+                p.flash_decode(&s.q, &b.kc, &b.vc, &s.part, &s.att, dm.heads, dm.kv_heads, dm.head_dim, pos + 1, self.max_positions.div_ceil(256));
+            } else {
+                p.flash(&s.q, qd, &b.kc, &b.vc, &s.att, qd, &s.tmp, [0, 0, 0], dm.heads, dm.kv_heads, dm.head_dim, pos, t);
+            }
+            p.label("attention");
+            if t == 1 && ggml {
+                p.mv_ggml_add(&b.o, &s.att, 0, &s.x, 0);
+            } else {
+                prod(&mut p, &b.o, &s.att, 0, qd, &s.tmp, 0, n, t, ggml);
+                p.ew(6, n * t, &s.tmp, 0, &s.tmp, 0, &s.x, 0, 1.0);
+            }
+            p.label("ffn");
+            p.rmsnorm(&s.x, 0, n, &s.xn, 0, n, &b.ffn_norm, n, t, 0, dm.eps, 1);
+            prod(&mut p, &b.gate, &s.xn, 0, n, &s.gu, 0, 2 * ff, t, ggml);
+            p.indep();
+            prod(&mut p, &b.up, &s.xn, 0, n, &s.gu, ff, 2 * ff, t, ggml);
+            p.glu(&s.gu, &s.g, ff, t, 0.0);
+            if t == 1 && ggml {
+                p.mv_ggml_add(&b.down, &s.g, 0, &s.x, 0);
+            } else {
+                prod(&mut p, &b.down, &s.g, 0, ff, &s.tmp, 0, n, t, ggml);
+                p.ew(6, n * t, &s.tmp, 0, &s.tmp, 0, &s.x, 0, 1.0);
+            }
+        }
+        p.label("output");
+        p.rmsnorm(&s.x, (t - 1) * n, n, &s.xn, 0, n, &self.out_norm, n, 1, 0, dm.eps, 1);
+        if ggml { p.mv_ggml(&self.output, &s.xn, 0, &s.logits, 0) } else { p.mv(&self.output, 0, &s.xn, 0, &s.logits, 0, false) }
+        p.topk(&s.logits, 0, dm.vocab, TOP_CANDIDATES, &s.top_a, &s.top_b, self.cand.buffer(), 0);
+        running.push(self.launch(p, running.len(), profiling)?);
+        let mut result = Ok(());
+        for (_, x) in running.iter_mut() {
+            if let Some(x) = x.take()
+                && let Err(e) = x.wait()
+            {
+                result = Err(e);
+            }
+        }
+        let used = running.len() as u64;
+        drop(running);
+        self.tv += used;
+        result?;
+        for (i, &x) in tokens.iter().enumerate() {
+            self.written[pos + i] = x;
+        }
+        self.history.extend_from_slice(tokens);
+        self.pos += t;
+        Ok(())
+    }
+
+    /// Submits pass `i` of a forward after pass i - 1 (the timeline), or runs it (profiling).
+    fn launch<'a>(&'a self, p: Pass<'a>, i: usize, profiling: bool) -> Result<(Pass<'a>, Option<kuno_image::engine::gpu::Passing>)> {
+        if profiling {
+            p.run(&self.gpu)?;
+            return Ok((p, None));
+        }
+        let v = self.tv + i as u64;
+        let waits = [(&self.tl, v)];
+        let signals = [(&self.tl, v + 1)];
+        // SAFETY: the pass's buffers are the engine's and it is waited for before the forward
+        // returns; the waits are this forward's earlier passes' signals (or reached).
+        let x = unsafe { p.submit_signal(&self.gpu, if i == 0 { &[] } else { &waits }, &signals) }?;
+        Ok((p, Some(x)))
+    }
+
+    pub fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        for c in tokens.chunks(MAX_BATCH) {
+            self.forward(c)?;
+        }
+        Ok(())
+    }
+
+    pub fn candidates(&self) -> Result<Vec<(u32, f32)>> {
+        let mut raw = vec![0f32; 2 * TOP_CANDIDATES];
+        self.gpu.read_mapped(&self.cand, 0, &mut raw)?;
+        Ok(raw.chunks_exact(2).map(|p| (p[1].to_bits(), p[0])).collect())
+    }
+
+    pub fn full_logits(&self) -> Result<Vec<f32>> {
+        let v = self.dims.vocab;
+        let rb = self.gpu.readback((v * 4) as u64)?;
+        let mut out = vec![0f32; v];
+        self.gpu.read_floats(&self.s.logits, 0, &rb, &mut out)?;
+        Ok(out)
+    }
+}
+
+impl crate::model::Model for Llama<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        Llama::prompt(self, tokens)
+    }
+    fn candidates(&self) -> Result<Vec<(u32, f32)>> {
+        Llama::candidates(self)
+    }
+    fn full_logits(&self) -> Result<Vec<f32>> {
+        Llama::full_logits(self)
+    }
+    fn speculate(&mut self, x: u32, _drafts: usize, sample: &mut crate::model::Choose) -> Result<Vec<u32>> {
+        self.forward(&[x])?;
+        Ok(vec![sample(&self.candidates()?)])
+    }
+    fn draft_limit(&self) -> usize {
+        0
+    }
+    fn sequence(&self) -> &[u32] {
+        &self.history
+    }
+    fn position(&self) -> usize {
+        self.pos
+    }
+    fn max_positions(&self) -> usize {
+        self.max_positions
+    }
+    /// Whether the caches still hold `tokens` from position 0.
+    fn holds(&self, tokens: &[u32]) -> bool {
+        tokens.len() <= self.written.len() && self.written[..tokens.len()] == *tokens
+    }
+    fn point(&self, k: usize) -> Option<usize> {
+        self.points.get(k).copied().flatten()
+    }
+    /// A point is only a length: the caches are position-indexed and nothing else is kept.
+    fn save_point(&mut self, k: usize) -> Result<()> {
+        *self.points.get_mut(k).ok_or("native_point_invalid")? = Some(self.pos);
+        Ok(())
+    }
+    fn rewind(&mut self, k: usize) -> Result<bool> {
+        let Some(len) = self.point(k) else { return Ok(false) };
+        if len == 0 || len > self.history.len() || self.written[..len] != self.history[..len] {
+            return Ok(false);
+        }
+        self.pos = len;
+        self.history.truncate(len);
+        Ok(true)
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.pos = 0;
+        self.history.clear();
+        Ok(())
+    }
+    fn forget_points(&mut self) {
+        self.points = [None; POINTS];
+    }
+}

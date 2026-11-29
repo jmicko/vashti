@@ -7,6 +7,7 @@ use kuno_text::{GgufFile, GgufLimits, MetadataValue, TensorType};
 
 pub mod arch {
     pub mod glm5next;
+    pub mod llama;
     pub mod qwen4exp;
 }
 pub mod cpu;

@@ -79,6 +79,7 @@ pub struct Qwen35Tokenizer {
     whole: Option<HashMap<Vec<u8>, u32>>,
     eos: u32,
     bos: u32,
+    add_bos: bool,
     limits: TokenizerLimits,
 }
 
@@ -92,19 +93,29 @@ impl Qwen35Tokenizer {
         limits: TokenizerLimits,
     ) -> Result<Self> {
         let pre = text(metadata, "tokenizer.ggml.pre")?;
-        // glm4 (GLM 5) is llama.cpp's LLAMA3 expression with ignore_merges, as lfm2.
-        let lfm2 = pre == "lfm2" || pre == "glm4";
+        // glm4 (GLM 5) and llama-bpe (Llama 3) are llama.cpp's LLAMA3 expression with
+        // ignore_merges, as lfm2.
+        let lfm2 = pre == "lfm2" || pre == "glm4" || pre == "llama-bpe";
         if text(metadata, "tokenizer.ggml.model")? != "gpt2" || (pre != "qwen35" && !lfm2) {
             return Err(Error::InvalidFormat(
                 "unsupported tokenizer model or pretokenizer",
             ));
         }
         // Qwen35 GPT2/BPE defaults to no automatic BOS/EOS when these optional
-        // GGUF flags are absent. Explicit true still requires another policy.
+        // GGUF flags are absent. An automatic BOS (Llama 3) is only reported (`adds_bos`):
+        // encode never prepends it. An automatic EOS is unsupported.
+        // (Absent, llama.cpp adds it for Llama 3's tokenizer.)
+        let add_bos = match metadata.get("tokenizer.ggml.add_bos_token") {
+            Some(MetadataValue::Bool(b)) => *b,
+            None => pre == "llama-bpe",
+            _ => false,
+        };
+        // Only for Llama 3's tokenizer, whose callers prepend it; the others' (Qwen, GLM, LFM)
+        // never do.
+        if add_bos && pre != "llama-bpe" {
+            return Err(Error::InvalidFormat("implicit BOS/EOS is unsupported"));
+        }
         if !matches!(
-            metadata.get("tokenizer.ggml.add_bos_token"),
-            None | Some(MetadataValue::Bool(false))
-        ) || !matches!(
             metadata.get("tokenizer.ggml.add_eos_token"),
             None | Some(MetadataValue::Bool(false))
         ) {
@@ -293,6 +304,7 @@ impl Qwen35Tokenizer {
             whole,
             eos,
             bos,
+            add_bos,
             limits,
         })
     }
@@ -305,6 +317,10 @@ impl Qwen35Tokenizer {
     }
     pub fn bos_token_id(&self) -> u32 {
         self.bos
+    }
+    /// Whether the model expects BOS before a prompt (`encode` never adds it).
+    pub fn adds_bos(&self) -> bool {
+        self.add_bos
     }
 
     /// CONTROL literals are matched only with parse_special=true. USER_DEFINED
