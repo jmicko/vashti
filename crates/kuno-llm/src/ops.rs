@@ -123,7 +123,7 @@ impl Ops {
             },
             stage: k(include_bytes!("../shaders/stage.spv"), 4, 5)?,
             gdnout: k(include_bytes!("../shaders/gdnout.spv"), 4, 3)?,
-            qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 7)?,
+            qsel: k(include_bytes!("../shaders/qsel.spv"), 4, 8)?,
             router: k(include_bytes!("../shaders/router.spv"), 2, 7)?,
             routersig: k(include_bytes!("../shaders/routersig.spv"), 3, 8)?,
             word: k(include_bytes!("../shaders/word.spv"), 1, 2)?,
@@ -732,9 +732,28 @@ impl<'a> Pass<'a> {
         self.push(
             &self.o.qsel,
             vec![q, pooled, sel, cnt],
-            vec![heads as u32, dim as u32, bs as u32, base as u32, keep as u32, q_stride as u32, sel_stride as u32],
+            vec![heads as u32, dim as u32, bs as u32, base as u32, keep as u32, q_stride as u32, sel_stride as u32, 0],
             [tokens as u32, 1, 1],
         );
+    }
+    /// `qsel` for a batch with the blocks' scores given (`scores`, rows `score_stride` apart).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsel_scored(&mut self, scores: &'a Buffer, score_stride: usize, sel: &'a Buffer, cnt: &'a Buffer, heads: usize, dim: usize, bs: usize, base: usize, keep: usize, sel_stride: usize, tokens: usize) {
+        self.push(
+            &self.o.qsel,
+            vec![scores, &self.o.dummy, sel, cnt],
+            vec![heads as u32, dim as u32, bs as u32, base as u32, keep as u32, 0, sel_stride as u32, score_stride as u32],
+            [tokens as u32, 1, 1],
+        );
+    }
+    /// A batch's product with an f32 matrix in any buffer (`rows` of `cols`, rows a multiple
+    /// of 16, cols of 64) on cooperative matrices: y[t][y_off + r] = W[r] . x[t][x_off..].
+    #[allow(clippy::too_many_arguments)]
+    pub fn mm_f32(&mut self, w: &'a Buffer, rows: usize, cols: usize, x: &'a Buffer, x_off: usize, xs: usize, y: &'a Buffer, y_off: usize, ys: usize, tokens: usize) -> bool {
+        let Some(k) = self.o.qmmc_kind(0) else { return false };
+        let c = [rows as u32, cols as u32, 0, x_off as u32, y_off as u32, 0, tokens as u32, xs as u32, ys as u32, 0, 0];
+        self.push(k, vec![w, x, y, &self.o.q.tables], c.to_vec(), [rows.div_ceil(128) as u32, tokens.div_ceil(64) as u32, 1]);
+        true
     }
     /// The router's choice for `tokens` (logits rows n apart) into `out`: per token `stride`
     /// words (ids, weights).

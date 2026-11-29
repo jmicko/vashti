@@ -131,6 +131,9 @@ struct Ple {
 struct Scratch {
     /// The PLE's gates per token and stream (batches).
     pg: Buffer,
+    /// A batch's QSA block scores (summed over the indexer heads) and one head's.
+    qsum: Buffer,
+    qtmp: Buffer,
     res: Buffer,
     norm: Buffer,
     up: Buffer,
@@ -380,7 +383,8 @@ impl<'g> Qwen4Exp<'g> {
                     iq: mat(&format!("{b}indexer.q_proj.weight"))?,
                     iqn: vecb(&format!("{b}indexer.q_norm.weight"))?,
                     ikn: vecb(&format!("{b}indexer.k_norm.weight"))?,
-                    pooled: zeros(&gpu, (max_positions / BS + 1) * ID)?,
+                    // (Room for the scored selection's rows rounded up to 16.)
+                    pooled: zeros(&gpu, (max_positions / BS + 16) * ID)?,
                     out: mat(&format!("{b}attn_output.weight"))?,
                     kc: zeros(&gpu, max_positions * KVH * HD)?,
                     vc: zeros(&gpu, max_positions * KVH * HD)?,
@@ -488,6 +492,8 @@ impl<'g> Qwen4Exp<'g> {
             ppos: zeros(&gpu, LP * D)?,
             zero: zeros(&gpu, t * D)?,
             sel: zeros(&gpu, t * SEL)?,
+            qsum: zeros(&gpu, t.next_multiple_of(8) * (max_positions / BS).next_multiple_of(16))?,
+            qtmp: zeros(&gpu, t.next_multiple_of(8) * (max_positions / BS).next_multiple_of(16))?,
             cnt: zeros(&gpu, t)?,
         };
         let h = Host {
@@ -993,7 +999,19 @@ impl<'g> Qwen4Exp<'g> {
                 p.rope(kc, pos * kv, kv, &self.rope, KVH, HD, ROT, pos, t);
                 if sparse {
                     p.label("qsa select");
-                    p.qsel(&s.iq, IH * ID, pooled, &s.sel, &s.cnt, IH, ID, BS, pos, BUDGET / BS, SEL, t);
+                    // Batches: the blocks' scores per indexer head on cooperative matrices
+                    // (the pooled keys as an f32 matrix), relu'd and summed, then selected.
+                    let nbr = ((pos + t) / BS).next_multiple_of(16);
+                    if t > MAX_VERIFY && nbr <= (self.max_positions / BS).next_multiple_of(16) && std::env::var_os("KUNO_LLM_QSEL_OLD").is_none() {
+                        for h in 0..IH {
+                            let y = if h == 0 { &s.qsum } else { &s.qtmp };
+                            p.mm_f32(pooled, nbr, ID, &s.iq, h * ID, IH * ID, y, 0, nbr, t);
+                            p.ew(if h == 0 { 11 } else { 12 }, t * nbr, y, 0, y, 0, &s.qsum, 0, 0.0);
+                        }
+                        p.qsel_scored(&s.qsum, nbr, &s.sel, &s.cnt, IH, ID, BS, pos, BUDGET / BS, SEL, t);
+                    } else {
+                        p.qsel(&s.iq, IH * ID, pooled, &s.sel, &s.cnt, IH, ID, BS, pos, BUDGET / BS, SEL, t);
+                    }
                 }
                 p.label("qsa attend");
                 p.flash_sel(&s.b, QH * HD, kc, vc, &s.d, QH * HD, &s.a, [HD, 2 * HD, 2 * QH * HD], QH, KVH, HD, pos, t, if sparse { Some((&s.sel, &s.cnt, SEL)) } else { None });
