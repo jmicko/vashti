@@ -1,12 +1,23 @@
 # Kuno and Vashti Coordination
 
-**Kuno reply continuation (2026-11-28). Not installed yet; Vashti handoff.** Contract:
+**Kuno v12: one language engine (2026-11-29). Installed; no Vashti change required.**
+Both native text models, `kuno-qwen3.8-flash-next:iq3_s` and `kuno-glm-5.3-flash:iq3_xxs`,
+now run on Kuno's own engine (`kuno-llm`, served by `kuno llm-worker`); Codex's lab worker
+(`native-text-worker`) and the `kuno-glm` engine are retired. Names, fields and behaviour
+are unchanged, except: the Qwen model now continues a reply too (as GLM: see the entry
+below), prompts are much faster (Qwen ~600-760 tokens/s on long prompts; GLM ~200), and
+GLM decodes somewhat slower for now (~8 tokens/s, was ~12). First request after a load:
+Qwen ~40 s, GLM ~60-70 s. Accepted on the installed service: greedy answers, a continued
+reply, sampled stories. Backups and rollback: `/var/backups/kuno/v11/` (see
+`kuno-video-dev/install-v12.sh`).
+
+**Kuno reply continuation (2026-11-28). Installed with v12; Vashti handoff.** Contract:
 [Kuno GLM, Continuing a reply](kuno-glm.md#continuing-a-reply). A `/api/chat` request
 whose last message is the assistant's continues that message: send the reply as far as the
 user keeps it (edited or cut short), and append the response (only the continuation) to it.
 Cut inside its reasoning (thinking present, content empty) it continues the reasoning
-first. A word cut in half is completed. Not with `tool_calls`. On the GLM model it never
-ends at once; the native Qwen model may. Tested on the worker (live state, edited replies,
+first. A word cut in half is completed. Not with `tool_calls`. Since v12 it never ends at
+once on either model. Tested on the worker (live state, edited replies,
 repeated edits, mid-word cuts) and through a development gateway (content and reasoning
 continuations), not the installed service. Vashti work: a Continue action on an assistant
 message (and editing before it), proposed to the user before building.
