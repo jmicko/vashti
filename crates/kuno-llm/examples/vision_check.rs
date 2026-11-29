@@ -1,4 +1,4 @@
-//! Encodes a binary PPM image (its size a multiple of 32) with a Qwen-VL mmproj and compares
+//! Encodes a binary PPM image (any size: resized as the encoder's preprocessing) and compares
 //! the rows with a reference file from strata-vision ('SVE1' header, f32 rows).
 //! Args: mmproj GGUF, image .ppm, reference .emb.
 use kuno_image::engine::gpu::{Gpu, Select};
@@ -38,7 +38,9 @@ fn main() {
     let (rgb, w, h) = ppm(&a[1]);
     for round in 0..2 {
         let t = std::time::Instant::now();
-        let e = enc.encode(&rgb, w, h).unwrap();
+        // (MAX_TOKENS: the most image tokens, default 300 as strata-vision's.)
+        let max: usize = std::env::var("MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        let e = enc.encode_picture(&rgb, w, h, 8, max).unwrap();
         eprintln!("encode {round}: {}x{} cells in {:.3}s", e.nx, e.ny, t.elapsed().as_secs_f64());
         if round == 1 && a.len() > 2 {
             let r = std::fs::read(&a[2]).unwrap();

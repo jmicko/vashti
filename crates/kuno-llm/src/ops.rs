@@ -937,7 +937,7 @@ impl<'a> Pass<'a> {
         sel: Option<(&'a Buffer, &'a Buffer, usize)>,
         matrices: bool,
     ) {
-        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, sel, matrices, false, false)
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, gate_at, heads, kv_heads, dim, base, tokens, sel, matrices, false, false, None)
     }
     /// Dense causal attention of a batch (`flash`) with flash2's workgroups taking 16 / G
     /// tokens each (the caches read once per block of tokens: long prompts of dense models).
@@ -945,7 +945,7 @@ impl<'a> Pass<'a> {
     /// (`kv16`: caches of halves; flash2 must exist.)
     pub fn flash_blocked(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, kv_heads: usize, dim: usize, base: usize, tokens: usize, kv16: bool) {
         let gate = &self.o.dummy;
-        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, kv_heads, dim, base, tokens, None, true, true, kv16)
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, kv_heads, dim, base, tokens, None, true, true, kv16, None)
     }
     /// Layer norm of `rows` rows of `width` (layernorm.comp; x and y rows contiguous).
     #[allow(clippy::too_many_arguments)]
@@ -959,9 +959,13 @@ impl<'a> Pass<'a> {
     }
     /// Non-causal attention: every one of `tokens` queries attends all `tokens` positions.
     #[allow(clippy::too_many_arguments)]
-    pub fn attend_all(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, dim: usize, tokens: usize) {
+    /// (On flash2's matrices, 16 queries a workgroup, when dim is a multiple of 32: callers pad,
+    /// giving the head's own size as `real_dim` for the 1/sqrt(dim) scale.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_all(&mut self, q: &'a Buffer, q_stride: usize, k: &'a Buffer, v: &'a Buffer, out: &'a Buffer, o_stride: usize, heads: usize, dim: usize, real_dim: usize, tokens: usize) {
         let gate = &self.o.dummy;
-        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, heads, dim, tokens | 0x8000_0000, tokens, None, false, false, false)
+        let matrices = dim % 32 == 0 && self.o.flash2.is_some();
+        self.flash_tb(q, q_stride, k, v, out, o_stride, gate, [0, 0, 0], heads, heads, dim, tokens | 0x8000_0000, tokens, None, matrices, matrices, false, Some(1.0 / (real_dim as f32).sqrt()))
     }
     /// f32 rows into f16 storage (tohalf.comp): `rows` rows of n values, offsets and strides
     /// in values (all even).
@@ -989,6 +993,7 @@ impl<'a> Pass<'a> {
         matrices: bool,
         blocked: bool,
         kv16: bool,
+        scale: Option<f32>,
     ) {
         let (sb, cb, stride) = sel.unwrap_or((&self.o.dummy, &self.o.dummy, 0));
         // Batches: the query heads sharing a kv head together on matrices.
@@ -1004,7 +1009,7 @@ impl<'a> Pass<'a> {
                 kv_heads as u32,
                 dim as u32,
                 base as u32,
-                f(1.0 / (dim as f32).sqrt()),
+                f(scale.unwrap_or(1.0 / (dim as f32).sqrt())),
                 q_stride as u32,
                 o_stride as u32,
                 gate_at[1] as u32,

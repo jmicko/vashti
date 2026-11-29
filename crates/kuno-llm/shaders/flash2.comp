@@ -59,8 +59,10 @@ void main() {
     // This workgroup's tokens (tb of them, the last block's fewer).
     uint nt = tb == 1u ? 1u : min(tb, p.tokens - t0);
     uint t = t0;
-    // Positions the chunks cover: the last token's.
-    uint n = sparse ? cnt[t] : p.base + t0 + nt;
+    // Positions the chunks cover: the last token's (base with its top bit set: every token
+    // attends positions 0..base, non-causal: encoders).
+    bool full = (p.base & 0x80000000u) != 0u;
+    uint n = sparse ? cnt[t] : (full ? (p.base & 0x7fffffffu) : p.base + t0 + nt);
     uint so = t * p.sel_stride;
     // Q (scaled) as halves; O zeroed.
     {
@@ -118,7 +120,7 @@ void main() {
         {
             uint r = sg;
             bool live = r < G * nt;
-            uint nr = sparse || tb == 1u ? n : p.base + t0 + r / G + 1u;
+            uint nr = sparse || tb == 1u || full ? n : p.base + t0 + r / G + 1u;
             float s0 = (c0 + 2u * sl < nr) ? ss[r * KT + 2u * sl] : -1e30;
             float s1 = (c0 + 2u * sl + 1u < nr) ? ss[r * KT + 2u * sl + 1u] : -1e30;
             float mc = max(m, subgroupMax(max(s0, s1)));

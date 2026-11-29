@@ -7,3 +7,4 @@ edition = "2024"
 kuno-text = { path = "../kuno-text" }
 kuno-image = { path = "../kuno-image", features = ["rust-image"] }
 rayon = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
