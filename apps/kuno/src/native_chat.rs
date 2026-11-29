@@ -570,6 +570,28 @@ impl Output {
         }
     }
 }
+/// Whether a reply's start may be a JSON tool call: None while it cannot tell yet.
+pub fn may_be_call(text: &str, end: bool) -> Option<bool> {
+    const MARKERS: [&str; 4] = ["{", "[", "<|python_tag|>", "[TOOL_CALLS]"];
+    let t = text.trim_start();
+    if t.is_empty() {
+        return if end { Some(false) } else { None };
+    }
+    if MARKERS.iter().any(|m| t.starts_with(m)) {
+        Some(true)
+    } else if !end && MARKERS.iter().any(|m| m.starts_with(t)) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// Whether a reply is a call of a function none of `tools` defines (a model that had no use
+/// for the functions inventing one).
+pub fn invented_call(text: &str, tools: &[Value]) -> bool {
+    matches!(parse_json_calls(text, tools), Err("native_tool_call_unknown"))
+}
+
 /// JSON tool calls (Llama 3's `{"name": f, "parameters": {...}}`, `;`-separated or not;
 /// Mistral's `[TOOL_CALLS][{"name": f, "arguments": {...}}, ...]`), of the defined tools only.
 fn parse_json_calls(text: &str, tools: &[Value]) -> Result<Vec<Value>> {

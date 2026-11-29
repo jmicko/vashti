@@ -1142,7 +1142,7 @@ async fn forward(
                 let named = match named {
                     Some(Native::Ollama(i)) => {
                         let ours = matches!(parts.uri.path(), "/api/chat" | "/api/generate")
-                            && crate::native_text::prepare_for(parts.uri.path(), &value, crate::native_chat::Format::Qwen, Some(&gateway.takeover[i].0.template)).err() != Some("native_forward");
+                            && crate::native_text::prepare_for(parts.uri.path(), &value, crate::native_chat::Format::Qwen, Some(gateway.takeover[i].0.template_for(crate::native_text::has_tools(&value)))).err() != Some("native_forward");
                         ours.then_some(Native::Ollama(i))
                     }
                     other => other,
@@ -1640,10 +1640,25 @@ async fn native_inference(
         Native::Glm => crate::native_chat::Format::Glm,
     };
     let template = match native {
-        Native::Ollama(i) => Some(&gateway.takeover[i].0.template),
+        Native::Ollama(i) => Some(gateway.takeover[i].0.template_for(crate::native_text::has_tools(&value))),
         _ => None,
     };
     let prepared = crate::native_text::prepare_for(path, &value, format, template);
+    // A taken-over model offered tools: the same request without them, asked instead when the
+    // model calls a function none defines (it had no use for them).
+    let fallback = match native {
+        Native::Ollama(i) if crate::native_text::has_tools(&value) => {
+            let mut plain = value.clone();
+            if let Some(o) = plain.as_object_mut() {
+                o.remove("tools");
+            }
+            let p = crate::native_text::prepare_for(path, &plain, format, Some(&gateway.takeover[i].0.template));
+            crate::native_text::scrub_json(&mut plain);
+            let tools = crate::native_chat::tools(value.get("tools")).unwrap_or_default();
+            p.ok().and_then(|p| p.request).map(|r| (r, tools))
+        }
+        _ => None,
+    };
     crate::native_text::scrub_json(&mut value);
     drop(value);
     let prepared = match prepared {
@@ -1712,10 +1727,60 @@ async fn native_inference(
     let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
     let task_gateway = gateway.clone();
     tokio::spawn(async move {
-        let settled = task_gateway
-            .native(native)
-            .run(&launch, request, sender)
-            .await;
+        let runtime = task_gateway.native(native);
+        let settled = match fallback {
+            None => runtime.run(&launch, request, sender).await,
+            Some((plain, tools)) => {
+                // The reply held while it may be a call; an invented one is dropped and the
+                // request asked again without tools (nothing was sent of the first).
+                let (inner, mut events) = tokio::sync::mpsc::channel(64);
+                let relay = async {
+                    let mut held: Vec<crate::native_text::Event> = Vec::new();
+                    let mut text = zeroize::Zeroizing::new(String::new());
+                    let mut passing = false;
+                    while let Some(event) = events.recv().await {
+                        if passing {
+                            if sender.send(event).await.is_err() {
+                                return false;
+                            }
+                            continue;
+                        }
+                        let end = !matches!(event, crate::native_text::Event::Text(_));
+                        if let crate::native_text::Event::Text(b) = &event {
+                            text.push_str(&String::from_utf8_lossy(b));
+                        }
+                        held.push(event);
+                        match crate::native_chat::may_be_call(&text, end) {
+                            Some(false) => passing = true,
+                            Some(true) if end => {
+                                if matches!(held.last(), Some(crate::native_text::Event::Done(_))) && crate::native_chat::invented_call(&text, &tools) {
+                                    return true;
+                                }
+                                passing = true;
+                            }
+                            _ => {}
+                        }
+                        if passing {
+                            for e in held.drain(..) {
+                                if sender.send(e).await.is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    for e in held.drain(..) {
+                        let _ = sender.send(e).await;
+                    }
+                    false
+                };
+                let (ran, retry) = tokio::join!(runtime.run(&launch, request, inner), relay);
+                if retry && ran {
+                    runtime.run(&launch, plain, sender).await
+                } else {
+                    ran
+                }
+            }
+        };
         let closed = if !prepared.keep_alive {
             task_gateway.native(native).evict().await
         } else {

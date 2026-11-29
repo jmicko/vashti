@@ -38,6 +38,8 @@ pub struct Model {
     pub name: String,
     pub blob: PathBuf,
     pub template: crate::chat_template::ChatTemplate,
+    /// Kuno's tool template for its family when its own has none (see `template_for`).
+    pub tool_template: Option<crate::chat_template::ChatTemplate>,
     pub size: u64,
     pub digest: String,
     pub pci_address: String,
@@ -126,6 +128,8 @@ fn load_one(config: &Config, name: &str) -> Result<Model> {
     // Kuno renders what the model's authors ship, and runs without Ollama's files).
     let file = kuno_text::GgufFile::open(&path, kuno_text::GgufLimits::default()).map_err(|_| "ollama_model_unreadable")?;
     let template = crate::chat_template::ChatTemplate::from_gguf(&file)?.ok_or("chat_template_missing")?;
+    // (Kuno's family tool template before the model's own: chosen for answer quality.)
+    let tool_template = crate::chat_template::ChatTemplate::family_tools(&file)?;
     drop(file);
     Ok(Model {
         name: name.to_string(),
@@ -133,12 +137,24 @@ fn load_one(config: &Config, name: &str) -> Result<Model> {
         digest: digest.trim_start_matches("sha256:").to_string(),
         blob: path,
         template,
+        tool_template,
         pci_address: config.pci_address.clone(),
         context: config.context,
     })
 }
 
 impl Model {
+    /// The template for a request: with tools Kuno's for its family when there is one (the
+    /// model's vocabulary has its tool tokens), else the model's own.
+    pub fn template_for(&self, tools: bool) -> &crate::chat_template::ChatTemplate {
+        match (&self.tool_template, tools) {
+            (Some(t), true) => t,
+            _ => &self.template,
+        }
+    }
+    fn supports_tools(&self) -> bool {
+        self.template.supports_tools() || self.tool_template.is_some()
+    }
     pub fn launch(&self) -> Result<crate::native_text::Launch> {
         Ok(crate::native_text::Launch {
             executable: std::env::current_exe().map_err(|_| "executable_unavailable")?,
@@ -151,7 +167,7 @@ impl Model {
             "details": {"format": "gguf", "family": "llama", "families": ["llama"]}, "kuno_backend": "rust-intel"})
     }
     pub fn show(&self) -> Value {
-        let capabilities = if self.template.supports_tools() {
+        let capabilities = if self.supports_tools() {
             json!(["completion", "tools"])
         } else {
             json!(["completion"])

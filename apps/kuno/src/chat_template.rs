@@ -146,6 +146,68 @@ fn py_json(
     Ok(())
 }
 
+/// Kuno's tool template for Mistral's instruct format (Mistral Nemo's control tokens), for
+/// models whose vocabulary has those tokens: after Mistral Nemo Instruct 2407's template,
+/// with call ids and JSON results prepared by the caller (`id`, `tool_call_id`,
+/// `content_json`), and how to call spelled out with the question (fine-tunes forget it).
+pub const MISTRAL_TOOLS: &str = concat!(
+    "{{- bos_token }}",
+    "{%- set ns = namespace(system=none, last=-1) %}",
+    "{%- set loop_messages = messages %}",
+    "{%- if messages and messages[0].role == 'system' %}{% set ns.system = messages[0].content %}{% set loop_messages = messages[1:] %}{% endif %}",
+    "{%- for m in loop_messages %}{% if m.role == 'user' %}{% set ns.last = loop.index0 %}{% endif %}{% endfor %}",
+    "{%- for m in loop_messages %}",
+    "{%- if m.role == 'user' %}",
+    "{%- if tools and loop.index0 == ns.last %}[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]{% endif %}",
+    "{%- if loop.index0 == ns.last and ns.system %}[INST]{{ ns.system }}\n\n{% else %}[INST]{% endif %}",
+    "{%- if tools and loop.index0 == ns.last and loop.last %}Use the available functions only when the question asks for what they provide. Then reply only with [TOOL_CALLS] and the calls as JSON: [{\"name\": function name, \"arguments\": {argument names and values}}]. For any other question, do not call a function: ignore them and answer the question as you normally would.\n\n{% endif %}",
+    "{{- m.content }}[/INST]",
+    "{%- elif m.tool_calls %}[TOOL_CALLS][",
+    "{%- for c in m.tool_calls %}{\"name\": {{ c.function.name | tojson }}, \"arguments\": {{ c.function.arguments | tojson }}, \"id\": \"{{ c.id }}\"}{% if not loop.last %}, {% endif %}{% endfor %}]{{ eos_token }}",
+    "{%- elif m.role == 'assistant' %}{{ m.content }}{{ eos_token }}",
+    "{%- elif m.role == 'tool' %}[TOOL_RESULTS]{\"content\": {{ m.content_json }}, \"call_id\": \"{{ m.tool_call_id }}\"}[/TOOL_RESULTS]",
+    "{%- endif %}",
+    "{%- endfor %}",
+);
+
+/// Kuno's tool template for Llama 3's format (Meta's tool prompt: JSON calls, results as
+/// ipython): the functions with the latest user message only (none after a tool result, so
+/// the model answers from it). A question no function serves draws a call of an invented
+/// function, which the gateway answers by asking again without tools.
+pub const LLAMA3_TOOLS: &str = concat!(
+    "{{- bos_token }}",
+    "{%- set ns = namespace(system='', last=-1) %}",
+    "{%- set loop_messages = messages %}",
+    "{%- if messages and messages[0].role == 'system' %}{% set ns.system = messages[0].content | trim %}{% set loop_messages = messages[1:] %}{% endif %}",
+    "{%- for m in loop_messages %}{% if m.role == 'user' %}{% set ns.last = loop.index0 %}{% endif %}{% endfor %}",
+    "<|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: {{ date_string }}\n\n",
+    "{%- if tools %}When you receive a tool call response, use the output to format an answer to the original user question.\n\n{% endif %}",
+    "{{- ns.system }}<|eot_id|>",
+    "{%- for m in loop_messages %}",
+    "{%- if m.role == 'user' %}<|start_header_id|>user<|end_header_id|>\n\n",
+    "{% if tools and loop.index0 == ns.last and loop.last %}",
+    "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\n",
+    "Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}. Do not use variables.\n\n",
+    "{% for t in tools %}{{ t | tojson }}\n{% endfor %}\n",
+    "Only call a function when the question needs it; otherwise answer the question yourself.\n\n",
+    "Question: {% endif %}",
+    "{{ m.content | trim }}<|eot_id|>",
+    "{%- elif m.tool_calls %}<|start_header_id|>assistant<|end_header_id|>\n\n",
+    "{%- for c in m.tool_calls %}{\"name\": {{ c.function.name | tojson }}, \"parameters\": {{ c.function.arguments | tojson }}}{% if not loop.last %}; {% endif %}{% endfor %}<|eot_id|>",
+    "{%- elif m.role == 'assistant' %}<|start_header_id|>assistant<|end_header_id|>\n\n{{ m.content | trim }}<|eot_id|>",
+    "{%- elif m.role == 'tool' %}<|start_header_id|>ipython<|end_header_id|>\n\n{{ m.content }}<|eot_id|>",
+    "{%- endif %}",
+    "{%- endfor %}",
+    "{%- if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}",
+);
+
+/// Corrections of known template faults (Kuno's: their authors will not fix them).
+fn corrected(src: &str) -> String {
+    // Llama 3.1: a tool result that is a string passes "is iterable" (as Jinja's strings do)
+    // and is written as a quoted JSON string; models read the result itself far better.
+    src.replace("message.content is mapping or message.content is iterable", "message.content is mapping or (message.content is iterable and message.content is not string)")
+}
+
 impl ChatTemplate {
     /// The model's template, if its file has one.
     pub fn from_gguf(file: &kuno_text::GgufFile) -> Result<Option<Self>> {
@@ -161,6 +223,30 @@ impl ChatTemplate {
                 _ => None,
             }
             .unwrap_or_default()
+        };
+        Self::new(&corrected(src), &token("tokenizer.ggml.bos_token_id"), &token("tokenizer.ggml.eos_token_id")).map(Some)
+    }
+
+    /// Kuno's tool template for the model's family, when its vocabulary says it was trained
+    /// for tools: Llama 3's (better answers than Meta's own template gives) or Mistral's
+    /// control tokens (for fine-tunes whose templates dropped tools).
+    pub fn family_tools(file: &kuno_text::GgufFile) -> Result<Option<Self>> {
+        let meta = file.metadata();
+        let Some(kuno_text::MetadataValue::Array(tokens)) = meta.get("tokenizer.ggml.tokens") else { return Ok(None) };
+        let has = |t: &str| tokens.iter().any(|v| matches!(v, kuno_text::MetadataValue::String(s) if s == t));
+        let src = if has("<|start_header_id|>") && has("<|eot_id|>") && has("<|python_tag|>") {
+            LLAMA3_TOOLS
+        } else if has("[AVAILABLE_TOOLS]") && has("[TOOL_CALLS]") && has("[TOOL_RESULTS]") {
+            MISTRAL_TOOLS
+        } else {
+            return Ok(None);
+        };
+        let token = |key: &str| -> String {
+            let Some(id) = meta.get(key).and_then(kuno_text::MetadataValue::as_u64).map(|v| v as usize) else { return String::new() };
+            match tokens.get(id) {
+                Some(kuno_text::MetadataValue::String(s)) => s.clone(),
+                _ => String::new(),
+            }
         };
         Self::new(src, &token("tokenizer.ggml.bos_token_id"), &token("tokenizer.ggml.eos_token_id")).map(Some)
     }
