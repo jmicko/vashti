@@ -77,6 +77,17 @@ fn settings(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str>
     Ok((shards, mtp))
 }
 
+/// The settings' vision encoder (mmproj), if it names one.
+fn vision_source(path: &str) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v["mmproj"]["path"].as_str().map(PathBuf::from)
+}
+
+/// Image tokens a picture becomes at most (and at least).
+const IMAGE_MAX_TOKENS: usize = 1024;
+const IMAGE_MIN_TOKENS: usize = 8;
+
 /// The compiled-kernel cache beside the executable (code only; filled at installation by
 /// `kuno llm-cache-fill`, read-only to workers).
 fn code_cache() -> Option<PathBuf> {
@@ -154,6 +165,23 @@ pub fn run_worker() -> Result<(), &'static str> {
             return Err(code);
         }
     };
+    // The vision encoder first (its memory before the language model's placement).
+    let vision = match std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten() {
+        Some(path) => {
+            let opened = kuno_llm::Gguf::open(&[path]).map_err(|_| "native_load_failed").and_then(|g| {
+                let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Pci(pci.clone())).map_err(|_| "native_gpu_memory_busy")?;
+                kuno_llm::vision::Encoder::new(&g, gpu)
+            });
+            match opened {
+                Ok(e) => Some(e),
+                Err(code) => {
+                    respond(&mut output, wire::ERROR, code.as_bytes())?;
+                    return Err(code);
+                }
+            }
+        }
+        None => None,
+    };
     let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Pci(pci.clone()));
     let engine = gpu
         .map_err(|_| "native_gpu_memory_busy")
@@ -198,7 +226,7 @@ pub fn run_worker() -> Result<(), &'static str> {
             Ok(None) => return Ok(()),
             Err(_) => return Err("native_request_invalid"),
         };
-        serve(&mut engine, &tokenizer, &stops, context, request, &mut saved, &mut output)?;
+        serve(&mut engine, &tokenizer, &stops, context, request, &mut saved, vision.as_ref(), &mut output)?;
     }
 }
 
@@ -211,6 +239,7 @@ fn serve(
     context: usize,
     request: wire::Generate,
     saved: &mut Saved,
+    vision: Option<&kuno_llm::vision::Encoder>,
     output: &mut impl Write,
 ) -> Result<(), &'static str> {
     let started = Instant::now();
@@ -242,6 +271,50 @@ fn serve(
         Ok(t) => Zeroizing::new(t),
         Err(_) => return respond(output, wire::REJECTED, b"native_request_invalid"),
     };
+    // Pictures: encoded, and each one's image token widened to its rows (image tokens without
+    // pictures are refused before anything runs).
+    let mut images = Vec::new();
+    if request.images.is_empty()
+        && let Ok(p) = tokenizer.encode("<|image_pad|>", true)
+        && p.len() == 1
+        && tokens.contains(&p[0])
+    {
+        return respond(output, wire::REJECTED, b"native_images_invalid");
+    }
+    if !request.images.is_empty() {
+        let Some(encoder) = vision else {
+            return respond(output, wire::REJECTED, b"native_images_unsupported");
+        };
+        let pad = match tokenizer.encode("<|image_pad|>", true) {
+            Ok(p) if p.len() == 1 => p[0],
+            _ => return respond(output, wire::REJECTED, b"native_images_unsupported"),
+        };
+        if tokens.iter().filter(|&&t| t == pad).count() != request.images.len() {
+            return respond(output, wire::REJECTED, b"native_images_invalid");
+        }
+        for bytes in &request.images {
+            let picture = kuno_llm::vision::decode_image(bytes, 16384).and_then(|(rgb, w, h)| {
+                let rgb = Zeroizing::new(rgb);
+                encoder.encode_picture(&rgb, w, h, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS)
+            });
+            match picture {
+                Ok(p) => images.push(p),
+                Err("vision_image_invalid") => return respond(output, wire::REJECTED, b"native_images_invalid"),
+                Err(_) => return failed(output, "native_worker_failed"),
+            }
+        }
+        let mut wide = Zeroizing::new(Vec::with_capacity(tokens.len() + images.iter().map(|i| i.nx * i.ny).sum::<usize>()));
+        let mut k = 0;
+        for &t in tokens.iter() {
+            if t == pad {
+                wide.extend(std::iter::repeat(pad).take(images[k].nx * images[k].ny));
+                k += 1;
+            } else {
+                wide.push(t);
+            }
+        }
+        tokens = wide;
+    }
     // Models whose prompts start with BOS (Llama 3, Mistral) get it unless the text has it.
     if tokenizer.adds_bos() && tokens.first() != Some(&tokenizer.bos_token_id()) {
         tokens.insert(0, tokenizer.bos_token_id());
@@ -272,7 +345,10 @@ fn serve(
     // exactly, else the longest saved point it extends that the caches still hold, else 0.
     let live = engine.sequence().to_vec();
     let mut used = None;
-    let from = if !live.is_empty() && tokens.len() > live.len() && tokens.starts_with(&live) {
+    // (A request with pictures starts over: tokens alone cannot tell pictures apart.)
+    let from = if !images.is_empty() {
+        0
+    } else if !live.is_empty() && tokens.len() > live.len() && tokens.starts_with(&live) {
         live.len()
     } else if let Some(slot) = saved.best(engine, &tokens) {
         match engine.rewind(slot) {
@@ -317,6 +393,9 @@ fn serve(
     };
     // (Every draft the engine can take: decode drafts fewer where they do not pay.)
     let drafts = usize::MAX;
+    if !images.is_empty() && engine.set_images(std::mem::take(&mut images)).is_err() {
+        return respond(output, wire::REJECTED, b"native_images_unsupported");
+    }
     let result = engine.decode(&feed, request.outputs as usize, drafts, &mut sampler, Some(slot), constraint, &mut |token| {
         first.get_or_insert_with(Instant::now);
         if stops.contains(&token) {

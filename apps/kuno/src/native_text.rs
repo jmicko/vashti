@@ -59,9 +59,17 @@ impl Config {
             ],
         }
     }
+    /// Whether the enrolled settings name a vision encoder (pictures are then read).
+    pub fn vision(&self) -> bool {
+        std::fs::read_to_string(&self.settings)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| v["mmproj"]["path"].is_string())
+    }
     pub fn show(&self) -> Value {
+        let capabilities: Vec<&str> = if self.vision() { vec!["completion", "thinking", "tools", "vision"] } else { vec!["completion", "thinking", "tools"] };
         json!({"license":"See model artifact license","parameters":"temperature 0.7\ntop_p 0.8\ntop_k 20\nnum_ctx 32768\nnum_predict 1024",
-            "template":"{{ .Prompt }}", "capabilities":["completion","thinking","tools"],
+            "template":"{{ .Prompt }}", "capabilities":capabilities,
             "details":self.metadata()["details"],"model_info":{"general.architecture":"qwen4exp","qwen4exp.context_length":32768},"kuno_backend":"rust-intel"})
     }
 }
@@ -89,7 +97,32 @@ fn preload() -> wire::Generate {
         min_p: 0.,
         top_k: 1,
         continuation: false,
+        images: Vec::new(),
     }
+}
+/// The request's pictures in prompt order (each message's `images`, or /api/generate's),
+/// decoded from base64.
+fn pictures(value: &Value, chat: bool) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    use base64::Engine;
+    let lists: Vec<&Value> = if chat {
+        value.get("messages").and_then(Value::as_array).map(|ms| ms.iter().filter_map(|m| m.get("images")).collect()).unwrap_or_default()
+    } else {
+        value.get("images").into_iter().collect()
+    };
+    let mut out = Vec::new();
+    for list in lists.into_iter().filter(|v| !v.is_null()) {
+        for item in list.as_array().ok_or("native_images_invalid")? {
+            let b64 = item.as_str().ok_or("native_images_invalid")?;
+            // (A data URL's header aside.)
+            let b64 = b64.split_once(";base64,").map_or(b64, |(_, d)| d);
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| "native_images_invalid")?;
+            if bytes.is_empty() || bytes.len() > wire::MAX_IMAGE_BYTES || out.len() >= wire::MAX_IMAGES {
+                return Err("native_images_invalid");
+            }
+            out.push(Zeroizing::new(bytes));
+        }
+    }
+    Ok(out)
 }
 /// A fresh per-request sampling seed (OS-seeded hasher keys mixed with time).
 fn random_seed() -> u64 {
@@ -189,6 +222,7 @@ pub fn prepare_for(
             "template",
             "context",
             "format",
+            "images",
         ][..]
     };
     if object.keys().any(|k| !allowed.contains(&k.as_str())) {
@@ -350,7 +384,11 @@ pub fn prepare_for(
             if !system.is_empty() {
                 messages.push(json!({"role":"system","content":system}));
             }
-            messages.push(json!({"role":"user","content":input}));
+            let mut user = json!({"role":"user","content":input});
+            if let Some(images) = value.get("images").filter(|v| !v.is_null()) {
+                user["images"] = images.clone();
+            }
+            messages.push(user);
             let rendered = render(&messages, output.definitions(), thinking, None);
             messages.iter_mut().for_each(scrub_json);
             prompt = rendered?;
@@ -366,7 +404,11 @@ pub fn prepare_for(
         min_p: float("min_p", 0.)?,
         top_k,
         continuation: open.is_some(),
+        images: pictures(value, chat)?,
     };
+    if !request.images.is_empty() && (template.is_some() || format != Format::Qwen || value.get("raw").and_then(Value::as_bool) == Some(true)) {
+        return Err(if template.is_some() { "native_forward" } else { "native_images_unsupported" });
+    }
     request.validate().map_err(|_| "native_options_invalid")?;
     Ok(Prepared {
         request: Some(request),
@@ -793,4 +835,20 @@ mod tests {
         .unwrap();
         assert!(!plain.request.unwrap().continuation);
     }
+    #[test]
+    fn chat_pictures_render_vision_markers_and_travel_decoded() {
+        // "hi" in base64, before a user's text.
+        let body = json!({"messages":[{"role":"user","content":"What is it?","images":["aGk="]}]});
+        let p = prepare_for("/api/chat", &body, crate::native_chat::Format::Qwen, None).unwrap();
+        let r = p.request.unwrap();
+        let prompt = String::from_utf8(r.prompt.to_vec()).unwrap();
+        assert!(prompt.contains("<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is it?"));
+        assert_eq!(r.images.len(), 1);
+        assert_eq!(&r.images[0][..], b"hi");
+        // Not for GLM, and not on an assistant's message.
+        assert!(prepare_for("/api/chat", &body, crate::native_chat::Format::Glm, None).is_err());
+        let bad = json!({"messages":[{"role":"assistant","content":"x","images":["aGk="]}]});
+        assert!(prepare_for("/api/chat", &bad, crate::native_chat::Format::Qwen, None).is_err());
+    }
+
 }

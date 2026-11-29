@@ -190,8 +190,10 @@ pub fn render_open(
             .get("role")
             .and_then(Value::as_str)
             .ok_or("native_messages_invalid")?;
-        if m.get("images")
-            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+        // Pictures: on user messages only (each shown to the model before the text).
+        if role != "user"
+            && m.get("images")
+                .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
         {
             return Err("native_images_unsupported");
         }
@@ -272,16 +274,16 @@ pub fn render_open(
         }) {
             return Err("native_message_feature_unsupported");
         }
-        if m.get("images")
-            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
-        {
-            return Err("native_images_unsupported");
-        }
         let role = m["role"].as_str().ok_or("native_messages_invalid")?;
         let content = text(m)?;
+        let pictures = m.get("images").and_then(Value::as_array).map_or(0, Vec::len);
         match role {
             "user" => {
                 push(&mut out, "<|im_start|>user\n")?;
+                // (One image token each: the worker widens it to the picture's rows.)
+                for _ in 0..pictures {
+                    push(&mut out, "<|vision_start|><|image_pad|><|vision_end|>")?;
+                }
                 push(&mut out, content)?;
                 push(&mut out, "<|im_end|>\n")?;
             }

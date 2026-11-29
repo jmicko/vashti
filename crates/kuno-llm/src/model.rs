@@ -27,6 +27,11 @@ pub trait Model {
     }
     /// Drafts a step takes at most (0: no draft block loaded).
     fn draft_limit(&self) -> usize;
+    /// Pictures for the next prompt, in order (each fills the next run of image tokens);
+    /// models without vision decline.
+    fn set_images(&mut self, images: Vec<crate::vision::Encoded>) -> Result<()> {
+        if images.is_empty() { Ok(()) } else { Err("native_images_unsupported") }
+    }
     /// The tokens at its positions.
     fn sequence(&self) -> &[u32];
     /// The next position.

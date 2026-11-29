@@ -8,6 +8,12 @@ pub const REQUEST_MAGIC: &[u8; 4] = b"KNT2";
 pub const REQUEST_MAGIC_FLAGS: &[u8; 4] = b"KNT3";
 /// The prompt ends inside the model's reply: the first token may not end it.
 pub const FLAG_CONTINUATION: u32 = 1;
+/// Pictures follow the flags: a count, then each as its length and its file bytes (JPEG, PNG,
+/// ...), before the prompt; the prompt marks each with one image token (the worker widens it
+/// to the picture's rows).
+pub const FLAG_IMAGES: u32 = 2;
+pub const MAX_IMAGES: usize = 16;
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const RESPONSE_MAGIC: &[u8; 4] = b"KNR2";
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
@@ -33,6 +39,8 @@ pub struct Generate {
     pub top_k: i32,
     /// Continues the reply the prompt ends in (`FLAG_CONTINUATION`).
     pub continuation: bool,
+    /// Pictures, in prompt order (`FLAG_IMAGES`).
+    pub images: Vec<Zeroizing<Vec<u8>>>,
 }
 impl Drop for Generate {
     fn drop(&mut self) {
@@ -85,10 +93,14 @@ impl Generate {
     pub fn header(&self) -> io::Result<Zeroizing<Vec<u8>>> {
         let raw = self.controls()?;
         let mut out = Zeroizing::new(Vec::with_capacity(4 + CONTROL_BYTES + 4));
-        if self.continuation {
+        if self.continuation || !self.images.is_empty() {
+            let flags = if self.continuation { FLAG_CONTINUATION } else { 0 } | if self.images.is_empty() { 0 } else { FLAG_IMAGES };
             out.extend_from_slice(REQUEST_MAGIC_FLAGS);
             out.extend_from_slice(&*raw);
-            out.extend_from_slice(&FLAG_CONTINUATION.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            if !self.images.is_empty() {
+                out.extend_from_slice(&(self.images.len() as u32).to_le_bytes());
+            }
         } else {
             out.extend_from_slice(REQUEST_MAGIC);
             out.extend_from_slice(&*raw);
@@ -143,15 +155,33 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
         min_p: f32::from_bits(word(24)),
         top_k: i32::from_le_bytes(raw[28..32].try_into().unwrap()),
         continuation: false,
+        images: Vec::new(),
     };
     if flags {
         let mut word = [0u8; 4];
         reader.read_exact(&mut word)?;
         let bits = u32::from_le_bytes(word);
-        if bits & !FLAG_CONTINUATION != 0 {
+        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES) != 0 {
             return Err(bad());
         }
         request.continuation = bits & FLAG_CONTINUATION != 0;
+        if bits & FLAG_IMAGES != 0 {
+            reader.read_exact(&mut word)?;
+            let count = u32::from_le_bytes(word) as usize;
+            if count == 0 || count > MAX_IMAGES {
+                return Err(bad());
+            }
+            for _ in 0..count {
+                reader.read_exact(&mut word)?;
+                let n = u32::from_le_bytes(word) as usize;
+                if n == 0 || n > MAX_IMAGE_BYTES {
+                    return Err(bad());
+                }
+                let mut bytes = Zeroizing::new(vec![0u8; n]);
+                reader.read_exact(&mut bytes)?;
+                request.images.push(bytes);
+            }
+        }
     }
     reader.read_exact(&mut request.prompt)?;
     request.validate()?;
@@ -159,6 +189,13 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
 }
 pub fn write_request(writer: &mut impl Write, request: &Generate) -> io::Result<()> {
     writer.write_all(&request.header()?)?;
+    for image in &request.images {
+        if image.is_empty() || image.len() > MAX_IMAGE_BYTES || request.images.len() > MAX_IMAGES {
+            return Err(bad());
+        }
+        writer.write_all(&(image.len() as u32).to_le_bytes())?;
+        writer.write_all(image)?;
+    }
     writer.write_all(&request.prompt)?;
     writer.flush()
 }
@@ -188,7 +225,21 @@ mod tests {
             min_p: 0.,
             top_k: 20,
             continuation: false,
+            images: Vec::new(),
         }
+    }
+    #[test]
+    fn pictures_round_trip_before_the_prompt() {
+        let mut r = request();
+        r.images = vec![Zeroizing::new(vec![1, 2, 3]), Zeroizing::new(vec![9; 10])];
+        r.continuation = true;
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, &r).unwrap();
+        let back = read_request(&mut &bytes[..]).unwrap().unwrap();
+        assert!(back.continuation);
+        assert_eq!(back.images.len(), 2);
+        assert_eq!(&back.images[1][..], &[9; 10][..]);
+        assert_eq!(&back.prompt[..], &r.prompt[..]);
     }
     #[test]
     fn continuation_is_a_flagged_frame_and_plain_frames_stay_knt2() {

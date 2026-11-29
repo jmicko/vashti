@@ -2382,6 +2382,9 @@ impl crate::model::Model for Qwen4Exp<'_> {
     fn draft_limit(&self) -> usize {
         if self.mtp.is_some() { DRAFTS } else { 0 }
     }
+    fn set_images(&mut self, images: Vec<crate::vision::Encoded>) -> Result<()> {
+        Qwen4Exp::set_images(self, images)
+    }
     fn sequence(&self) -> &[u32] {
         Qwen4Exp::sequence(self)
     }
