@@ -178,7 +178,7 @@ async fn run() -> Result<(), &'static str> {
                 model: "kuno-glm-5.3-flash:iq3_xxs".into(),
                 models: std::path::PathBuf::from(args.next().ok_or("missing_glm_models")?),
                 pci_address: "0000:2d:00.0".into(),
-                context: kuno::native_protocol::MAX_CONTEXT,
+                context: kuno::native_protocol::DEFAULT_CONTEXT,
                 mmproj: None,
             }),
             _ => return Err("missing_glm_configuration"),

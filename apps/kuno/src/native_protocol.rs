@@ -26,7 +26,9 @@ pub const READY: u8 = 5;
 pub const REJECTED: u8 = 6;
 pub const CONTROL_BYTES: usize = 36;
 pub const DEFAULT_CONTEXT: u32 = 32768;
-pub const MAX_CONTEXT: u32 = 32768;
+/// The most positions a worker or request may ask for (engines with growing caches take
+/// memory only for what a conversation uses).
+pub const MAX_CONTEXT: u32 = 131072;
 
 pub struct Generate {
     pub prompt: Zeroizing<Vec<u8>>,
@@ -333,7 +335,7 @@ mod tests {
         assert!(read_request(&mut bytes.as_slice()).is_err());
         r.context = 511;
         assert!(r.validate().is_err());
-        r.context = 32769;
+        r.context = MAX_CONTEXT + 1;
         assert!(r.validate().is_err());
         assert!(write_response(&mut Vec::new(), REJECTED, b"native_context_exceeded").is_ok());
     }

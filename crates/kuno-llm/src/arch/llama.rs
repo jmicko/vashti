@@ -18,6 +18,9 @@ pub const POINTS: usize = 2;
 /// Token rows the products may write past a batch (cooperative matrices pad to 8; 64 to be
 /// safe with every kernel).
 const PAD: usize = 64;
+/// The caches grow (and shrink) in steps of this many positions: memory for the context a
+/// conversation uses, not the most it may use.
+pub const KV_STEP: usize = 4096;
 
 fn zeros(gpu: &Gpu, n: usize) -> Result<Buffer> {
     upload(gpu, bytes_of(&vec![0f32; n.max(4)]))
@@ -122,6 +125,8 @@ pub struct Llama<'g> {
     cand: Mapped,
     rows: kuno_text::gguf::PositionalReader<'g>,
     max_positions: usize,
+    /// Positions the caches hold now (a multiple of KV_STEP, at most max_positions).
+    capacity: usize,
     pos: usize,
     history: Vec<u32>,
     /// The token each cache position holds (u32::MAX: none).
@@ -170,7 +175,9 @@ impl<'g> Llama<'g> {
         let vec = |name: &str| -> Result<Buffer> { upload(&gpu, bytes_of(&g.vector(name)?)) };
         // f16 caches where the attention kernels take them (KUNO_LLM_KV32: f32).
         let kv16 = o.flash2.is_some() && crate::ops::flash_decode_groups(dm.heads, dm.kv_heads, dm.head_dim) && std::env::var_os("KUNO_LLM_KV32").is_none();
-        let cache = (max_positions + PAD) * dm.kv() / if kv16 { 2 } else { 1 };
+        // (KUNO_LLM_KV_STATIC: the whole context from the start, as before growing caches.)
+        let capacity = if std::env::var_os("KUNO_LLM_KV_STATIC").is_some() { max_positions } else { KV_STEP.min(max_positions) };
+        let cache = (capacity + PAD) * dm.kv() / if kv16 { 2 } else { 1 };
         // Blocks read in parallel (positional reads straight into the staging memory).
         use rayon::prelude::*;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().map_err(|_| "native_load_failed")?;
@@ -244,6 +251,7 @@ impl<'g> Llama<'g> {
             o,
             gpu,
             max_positions,
+            capacity,
             pos: 0,
             history: Vec::new(),
             written: vec![u32::MAX; max_positions],
@@ -285,6 +293,9 @@ impl<'g> Llama<'g> {
         let dm = self.dims.clone();
         if t == 0 || t > MAX_BATCH || self.pos + t > self.max_positions || tokens.iter().any(|&x| x as usize >= dm.vocab) {
             return Err("native_context_exceeded");
+        }
+        if self.pos + t > self.capacity {
+            self.resize((self.pos + t).next_multiple_of(KV_STEP).min(self.max_positions))?;
         }
         self.embed(tokens)?;
         let (n, qd, kvd, ff, pos) = (dm.n, dm.q(), dm.kv(), dm.ff, self.pos);
@@ -502,6 +513,50 @@ impl<'g> Llama<'g> {
         Ok((p, Some(x)))
     }
 
+    /// The caches resized to `capacity` positions, block by block (each block's old caches
+    /// freed as its new ones fill: the most extra memory is one block's), keeping what fits.
+    fn resize(&mut self, capacity: usize) -> Result<()> {
+        if capacity == self.capacity {
+            return Ok(());
+        }
+        let per = self.dims.kv() / if self.kv16 { 2 } else { 1 };
+        let words = (capacity + PAD) * per;
+        let kept = ((self.capacity.min(capacity) + PAD) * per * 4) as u64;
+        for l in 0..self.blocks.len() {
+            for which in 0..2 {
+                // (Unwritten positions zero, as the first caches were: attention reads padding.)
+                let fresh = self.gpu.buffer((words * 4) as u64).map_err(|_| "native_context_memory")?;
+                {
+                    let mut p = Pass::new(&self.o);
+                    p.ew(9, words, &fresh, 0, &fresh, 0, &fresh, 0, 0.0);
+                    p.run(&self.gpu)?;
+                }
+                let b = &mut self.blocks[l];
+                let old = if which == 0 { &mut b.kc } else { &mut b.vc };
+                // SAFETY: both buffers are the engine's; nothing else uses them meanwhile (the
+                // copy is waited for before either is read or freed).
+                unsafe { self.gpu.copy_regions_begin(&[(&*old, &fresh, &[(0, 0, kept)])], &[], &[]) }?.wait()?;
+                *old = fresh;
+            }
+        }
+        // Positions past a smaller capacity are gone, and points past them.
+        for w in self.written.iter_mut().skip(capacity) {
+            *w = u32::MAX;
+        }
+        for pt in self.points.iter_mut() {
+            if pt.is_some_and(|n| n > capacity) {
+                *pt = None;
+            }
+        }
+        self.capacity = capacity;
+        Ok(())
+    }
+
+    /// The positions the caches hold now.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
         for c in tokens.chunks(MAX_BATCH) {
             self.forward(c)?;
@@ -571,9 +626,16 @@ impl crate::model::Model for Llama<'_> {
         self.history.truncate(len);
         Ok(true)
     }
+    /// A new sequence: the caches shrunk to what the saved points still need (memory a long
+    /// conversation took back for the next one).
     fn reset(&mut self) -> Result<()> {
         self.pos = 0;
         self.history.clear();
+        let keep = self.points.iter().flatten().copied().max().unwrap_or(0);
+        let target = keep.max(1).next_multiple_of(KV_STEP).min(self.max_positions);
+        if target < self.capacity {
+            self.resize(target)?;
+        }
         Ok(())
     }
     fn forget_points(&mut self) {

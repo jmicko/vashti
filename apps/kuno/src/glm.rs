@@ -21,7 +21,8 @@ use crate::native_protocol as wire;
 pub const IDLE: Duration = Duration::from_secs(300);
 
 fn default_context() -> u32 {
-    wire::MAX_CONTEXT
+    // (GLM's caches are reserved whole: the default stays modest.)
+    wire::DEFAULT_CONTEXT
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

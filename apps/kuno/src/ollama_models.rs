@@ -15,13 +15,14 @@ pub struct Config {
     /// The Ollama model names Kuno serves (e.g. "hf.co/bartowski/Llama-3.1-8B-Ultra-Instruct-GGUF:Q8_0").
     pub models: Vec<String>,
     pub pci_address: String,
-    /// Positions each worker holds.
+    /// Positions each worker holds at most (and at most the model's trained context; its
+    /// caches grow with the conversation).
     #[serde(default = "default_context")]
     pub context: u32,
 }
 
 fn default_context() -> u32 {
-    32768
+    crate::native_protocol::MAX_CONTEXT
 }
 
 impl Config {
@@ -77,14 +78,16 @@ fn blob(dir: &Path, digest: &str) -> Result<PathBuf> {
     Ok(dir.join("blobs").join(format!("sha256-{d}")))
 }
 
-/// The GGUF's architecture and tokenizer (header keys only).
-fn gguf_kind(path: &Path) -> Result<(String, String)> {
+/// The GGUF's architecture, tokenizer and trained context (header keys only).
+fn gguf_kind(path: &Path) -> Result<(String, String, Option<u32>)> {
     let file = kuno_text::GgufFile::open(path, kuno_text::GgufLimits::default()).map_err(|_| "ollama_model_unreadable")?;
     let text = |k: &str| match file.metadata().get(k) {
         Some(kuno_text::MetadataValue::String(s)) => s.clone(),
         _ => String::new(),
     };
-    Ok((text("general.architecture"), text("tokenizer.ggml.pre")))
+    let arch = text("general.architecture");
+    let trained = file.metadata().get(&format!("{arch}.context_length")).and_then(kuno_text::MetadataValue::as_u64).map(|v| v.min(u32::MAX as u64) as u32);
+    Ok((arch, text("tokenizer.ggml.pre"), trained))
 }
 
 /// Whether Kuno's engine serves a model of this architecture and tokenizer.
@@ -120,7 +123,7 @@ fn load_one(config: &Config, name: &str) -> Result<Model> {
     }) {
         return Err("ollama_model_feature_unsupported");
     }
-    let (arch, pre) = gguf_kind(&path)?;
+    let (arch, pre, trained) = gguf_kind(&path)?;
     if !served(&arch, &pre) {
         return Err("ollama_model_architecture_unsupported");
     }
@@ -139,7 +142,10 @@ fn load_one(config: &Config, name: &str) -> Result<Model> {
         template,
         tool_template,
         pci_address: config.pci_address.clone(),
-        context: config.context,
+        context: match trained {
+            Some(t) if t >= 2048 => config.context.min(t),
+            _ => config.context,
+        },
     })
 }
 

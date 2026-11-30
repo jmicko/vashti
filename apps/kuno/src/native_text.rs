@@ -364,6 +364,8 @@ pub fn prepare_for(
     }
     let get = |name: &str| options.and_then(|o| o.get(name));
     let context = match get("num_ctx") {
+        // (A taken-over model: as much as its worker holds, as Ollama gives its whole context.)
+        None if template.is_some() => wire::MAX_CONTEXT,
         None => wire::DEFAULT_CONTEXT,
         Some(v) => u32::try_from(v.as_u64().ok_or("native_context_option_unsupported")?)
             .map_err(|_| "native_context_option_unsupported")?,
@@ -800,7 +802,7 @@ mod tests {
         for v in [
             json!({"prompt":"hi","format":"json"}),
             json!({"prompt":"hi","think":"invalid"}),
-            json!({"prompt":"hi","options":{"num_ctx":32769}}),
+            json!({"prompt":"hi","options":{"num_ctx":131073}}),
             json!({"prompt":"hi","options":{"temperature":"x"}}),
             json!({"prompt":"hi","options":{"repeat_penalty":1.1}}),
         ] {
