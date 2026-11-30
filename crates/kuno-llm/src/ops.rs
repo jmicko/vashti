@@ -852,12 +852,26 @@ impl<'a> Pass<'a> {
         let g = heads / kv_heads.max(1);
         let grouped = flash_decode_groups(heads, kv_heads, dim) && (kv16 || std::env::var_os("KUNO_LLM_NO_FLASHG").is_none());
         let _ = g;
-        // (B70, Llama 3.1 8B: 16 best below 512 positions, 128 at 1.6K, 256 at 6.5K.)
-        let auto = if n < 512 { 16 } else if n < 1024 { 32 } else if n < 3072 { 128 } else { 256 };
+        // (B70, Llama 3.1 8B, examples/decode_attn_bench: 32 best below 512 positions, 128 at
+        // 1.6K-3K, 512 at 6.5K, 1024 at 12K-32K, 2048 at 64K, 4096 at 120K.)
+        let long = g * dim <= 512;
+        let auto = match n {
+            0..512 => 32,
+            512..1024 => 64,
+            1024..4096 => 128,
+            _ if !long => 256,
+            4096..8192 => 512,
+            8192..49152 => 1024,
+            49152..98304 => 2048,
+            _ => 4096,
+        };
         // The grouped kernel's last split workgroup merges (no second pass).
         // (Opt-in: the merging workgroup straggles at long contexts.)
         let merge = grouped && kv_heads <= 1024 && std::env::var_os("KUNO_LLM_SPLIT_MERGE").is_some();
-        let span = if grouped { std::env::var("KUNO_LLM_FLASHG_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(auto).clamp(16, 256) } else { 256 };
+        // (Spans past 256 run in blocks with a running softmax: the kernel's fast value path
+        // only, G * dim <= 512.)
+        let most = if g * dim <= 512 { 4096 } else { 256 };
+        let span = if grouped { std::env::var("KUNO_LLM_FLASHG_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(auto).clamp(16, most) } else { 256 };
         let c = |phase: u32| vec![phase, heads as u32, kv_heads as u32, dim as u32, n as u32, f(1.0 / (dim as f32).sqrt()), splits as u32, outq.is_some() as u32, fuse.is_some() as u32, ko as u32, vo as u32, rot as u32, span as u32, kv16 as u32, merge as u32];
         let oq = outq.unwrap_or(&self.o.dummy);
         let kernel = if g <= 4 { &self.o.flashd4 } else { &self.o.flashd };
