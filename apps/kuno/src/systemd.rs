@@ -782,6 +782,7 @@ fn validate_installed_config(original: &Config, current: &Config) -> Result<()> 
     expected.native_text = None;
     expected.audio = None;
     expected.glm = None;
+    expected.ollama_takeover = None;
     expected.response_header_timeout_seconds = current.response_header_timeout_seconds;
     expected.stream_idle_timeout_seconds = current.stream_idle_timeout_seconds;
     let mut actual = current.clone();
@@ -790,6 +791,7 @@ fn validate_installed_config(original: &Config, current: &Config) -> Result<()> 
     actual.native_text = None;
     actual.audio = None;
     actual.glm = None;
+    actual.ollama_takeover = None;
     if serde_json::to_value(expected).map_err(|_| "config_encoding_failed")?
         != serde_json::to_value(actual).map_err(|_| "config_encoding_failed")?
     {

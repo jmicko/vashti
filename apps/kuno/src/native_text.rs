@@ -584,15 +584,14 @@ impl Runtime {
             }
             let worker = state.as_mut().ok_or("native_worker_unavailable")?;
             let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
-            let header = request.header().map_err(|_| "native_request_invalid")?;
+            // The whole frame (header, pictures, prompt), as the worker reads it.
+            let mut frame = Zeroizing::new(Vec::new());
+            wire::write_request(&mut *frame, &request).map_err(|_| "native_request_invalid")?;
             input
-                .write_all(&header)
+                .write_all(&frame)
                 .await
                 .map_err(|_| "native_worker_pipe_failed")?;
-            input
-                .write_all(&request.prompt)
-                .await
-                .map_err(|_| "native_worker_pipe_failed")?;
+            drop(frame);
             input
                 .flush()
                 .await

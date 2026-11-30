@@ -190,8 +190,30 @@ pub(crate) fn configured_gateway_unit(
         unit.push_str(&format!(
             "\n[Unit]\nRequiresMountsFor=\"{source}\"\n\n[Service]\nBindReadOnlyPaths=\"{source}\":/var/lib/kuno/glm-models\n"
         ));
+        if let Some(mmproj) = &glm.mmproj {
+            let dir = mmproj.parent().ok_or("glm_mmproj_path_invalid")?;
+            let source = bind_source(dir, "glm_mmproj_path_invalid")?;
+            unit.push_str(&format!(
+                "\n[Unit]\nRequiresMountsFor=\"{source}\"\n\n[Service]\nBindReadOnlyPaths=\"{source}\":/var/lib/kuno/glm-vision\n"
+            ));
+        }
+    }
+    if let Some(t) = &config.ollama_takeover {
+        let source = bind_source(&t.models_dir, "ollama_takeover_path_invalid")?;
+        unit.push_str(&format!(
+            "\n[Unit]\nRequiresMountsFor=\"{source}\"\n\n[Service]\nBindReadOnlyPaths=\"{source}\":/var/lib/kuno/takeover-models\n"
+        ));
     }
     Ok(unit)
+}
+
+/// A host path as a quoted unit-file bind source.
+fn bind_source(path: &std::path::Path, invalid: &'static str) -> Result<String, &'static str> {
+    let source = path.to_str().ok_or(invalid)?;
+    if !source.starts_with('/') || source.chars().any(|c| c.is_control() || c == ':') {
+        return Err(invalid);
+    }
+    Ok(source.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
 }
 
 /// Generate reviewable installation inputs in a new private directory. This is

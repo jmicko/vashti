@@ -581,6 +581,12 @@ async fn serve(mut config: Config) -> Result<(), &'static str> {
         }
         if let Some(glm) = &mut config.glm {
             glm.models = config.state_dir.join("glm-models");
+            if let Some(name) = glm.mmproj.as_ref().and_then(|p| p.file_name()) {
+                glm.mmproj = Some(config.state_dir.join("glm-vision").join(name));
+            }
+        }
+        if let Some(t) = &mut config.ollama_takeover {
+            t.models_dir = config.state_dir.join("takeover-models");
         }
         let client = reqwest::Client::builder()
             .no_proxy()
