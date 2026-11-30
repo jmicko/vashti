@@ -899,6 +899,33 @@ pub fn configure_glm(glm: Option<crate::glm::Config>) -> Result<()> {
     )
 }
 
+/// Names the Ollama models Kuno serves itself (each must be in Ollama's models directory).
+pub fn configure_takeover(takeover: Option<crate::ollama_models::Config>) -> Result<()> {
+    require_root()?;
+    let transaction = Transaction::open(Path::new("/"), Path::new(SETUP))?;
+    transaction.verify_installed()?;
+    let mut installation = current_installation()?;
+    if let Some(t) = &takeover {
+        t.validate()?;
+        if t.models.is_empty() {
+            return Err("ollama_takeover_configuration_invalid");
+        }
+        let (_, skipped) = crate::ollama_models::load(t);
+        if let Some((name, code)) = skipped.first() {
+            eprintln!("kuno: {name}: {code}");
+            return Err("ollama_takeover_model_unavailable");
+        }
+    }
+    installation.config.ollama_takeover = takeover;
+    installation.config.validate()?;
+    let executable = fs::read(std::env::current_exe().map_err(|_| "executable_unavailable")?)
+        .map_err(|_| "executable_unavailable")?;
+    transaction.replace(
+        &artifacts(&installation, executable)?,
+        &mut SystemdHost { installation },
+    )
+}
+
 const NATIVE_TEXT_WORKER: &str = "/usr/local/lib/kuno/native-text-worker";
 const NATIVE_TEXT_SETTINGS: &str = "/etc/kuno/native-text-settings.json";
 fn native_text_artifacts(config: Option<&crate::native_text::Config>) -> Result<Vec<Artifact>> {
@@ -941,6 +968,7 @@ fn attest_native_models(
         .shards
         .iter_mut()
         .chain(std::iter::once(&mut model.mtp))
+        .chain(model.mmproj.as_mut())
     {
         let namespace_path = item.path.clone();
         if let Ok(tail) = item.path.strip_prefix("/var/lib/kuno/models") {

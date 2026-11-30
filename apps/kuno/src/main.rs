@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 use tokio::net::TcpListener;
 
 const HELP: &str = "Kuno — local inference gateway (development)\n\n\
-Usage:\n  kuno [--host URL] [--config FILE] run MODEL [PROMPT] [OLLAMA_OPTIONS]\n  kuno [--host URL] [--config FILE] COMMAND [ARGS]\n    Commands: list (ls), ps, show, pull, push, stop, cp, rm, create\n  kuno fetch-models COLLECTION --directory ABSOLUTE_DIRECTORY\n  kuno serve [--config FILE]\n  kuno resources [--config FILE]\n  kuno check [--config FILE]\n  kuno doctor [--service ollama.service]\n  kuno install [--yes] [--service ollama.service] [--cli-user USER]\n  kuno upgrade [--yes] [--cli-user USER]\n  kuno configure-cli [--user USER]\n  kuno configure-managed (--workers FILE | --disable) [--yes]\n  kuno configure-image (--settings FILE | --disable) [--yes]\n  kuno configure-audio (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] | --disable) [--yes]\n  kuno configure-glm (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] [--context TOKENS] | --disable) [--yes]\n  kuno configure-native-text (--settings FILE | --disable) [--yes]\n  kuno configure-timeouts [--response-headers SECONDS] [--stream-idle SECONDS] [--yes]\n  kuno recover [--yes]\n  kuno takeover-restore [--yes]\n  kuno takeover-plan [--config FILE] [--service ollama.service]\n  kuno takeover-bundle --output NEW_DIRECTORY [--config FILE] [--service ollama.service]\n\n\
+Usage:\n  kuno [--host URL] [--config FILE] run MODEL [PROMPT] [OLLAMA_OPTIONS]\n  kuno [--host URL] [--config FILE] COMMAND [ARGS]\n    Commands: list (ls), ps, show, pull, push, stop, cp, rm, create\n  kuno fetch-models COLLECTION --directory ABSOLUTE_DIRECTORY\n  kuno serve [--config FILE]\n  kuno resources [--config FILE]\n  kuno check [--config FILE]\n  kuno doctor [--service ollama.service]\n  kuno install [--yes] [--service ollama.service] [--cli-user USER]\n  kuno upgrade [--yes] [--cli-user USER]\n  kuno configure-cli [--user USER]\n  kuno configure-managed (--workers FILE | --disable) [--yes]\n  kuno configure-image (--settings FILE | --disable) [--yes]\n  kuno configure-audio (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] | --disable) [--yes]\n  kuno configure-glm (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] [--context TOKENS] [--mmproj FILE] | --disable) [--yes]\n  kuno configure-takeover (--models OLLAMA_MODELS_DIRECTORY --model NAME... [--gpu PCI_ADDRESS] [--context TOKENS] | --disable) [--yes]\n  kuno configure-native-text (--settings FILE | --disable) [--yes]\n  kuno configure-timeouts [--response-headers SECONDS] [--stream-idle SECONDS] [--yes]\n  kuno recover [--yes]\n  kuno takeover-restore [--yes]\n  kuno takeover-plan [--config FILE] [--service ollama.service]\n  kuno takeover-bundle --output NEW_DIRECTORY [--config FILE] [--service ollama.service]\n\n\
 Inference CLI endpoint: --host, KUNO_HOST, selected/installed config.listen, then 127.0.0.1:11434.\n\
 The original Ollama client is required on PATH; its readline history starts disabled.\n\
 OLLAMA_HOST never selects Kuno's CLI endpoint.\n\
@@ -169,6 +169,36 @@ async fn run() -> Result<(), &'static str> {
             .await
             .map_err(|_| "native_configuration_task_failed")??;
         println!("native_text_configuration_active");
+        return Ok(());
+    }
+    if command == "configure-takeover" {
+        let mut takeover = match args.next().as_deref() {
+            Some("--disable") => None,
+            Some("--models") => Some(kuno::ollama_models::Config {
+                models_dir: std::path::PathBuf::from(args.next().ok_or("missing_takeover_models")?),
+                models: Vec::new(),
+                pci_address: "0000:2d:00.0".into(),
+                context: kuno::native_protocol::MAX_CONTEXT,
+            }),
+            _ => return Err("missing_takeover_configuration"),
+        };
+        let mut yes = false;
+        while let Some(arg) = args.next() {
+            match (arg.as_str(), takeover.as_mut()) {
+                ("--model", Some(t)) => t.models.push(args.next().ok_or("missing_takeover_model")?),
+                ("--gpu", Some(t)) => t.pci_address = args.next().ok_or("missing_takeover_gpu")?,
+                ("--context", Some(t)) => {
+                    t.context = args.next().and_then(|v| v.parse().ok()).ok_or("takeover_context_invalid")?;
+                }
+                ("--yes", _) => yes = true,
+                _ => return Err("unknown_argument"),
+            }
+        }
+        confirm_interruption(yes)?;
+        tokio::task::spawn_blocking(move || systemd::configure_takeover(takeover))
+            .await
+            .map_err(|_| "takeover_configuration_task_failed")??;
+        println!("takeover_configuration_active");
         return Ok(());
     }
     if command == "configure-glm" {

@@ -45,6 +45,9 @@ pub struct Artifact {
 pub struct Settings {
     pub shards: Vec<Artifact>,
     pub mtp: Artifact,
+    /// The vision encoder, when pictures are enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<Artifact>,
     pub device_id: u32,
 }
 /// Returns whether a full hash was necessary. Verify unchanged metadata after
