@@ -229,6 +229,7 @@ pub async fn run_with_previews(
     if previews.is_some() {
         command.env("KUNO_IMAGE_PREVIEWS", "1");
     }
+    use_bundled_driver(&mut command, executable);
     let parent = std::process::id();
     unsafe {
         command.pre_exec(move || {
@@ -433,5 +434,15 @@ mod preview_tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+/// TEMPORARY (2026-11-29): the system's Mesa 26.3.1 breaks the image engine (static output) while
+/// 26.2.6 is correct. When a Vulkan driver manifest is installed beside the executable
+/// (`mesa/intel_icd.x86_64.json`), image and video workers use only that driver. Remove once the
+/// engine no longer depends on the system's driver version.
+pub fn use_bundled_driver(command: &mut Command, executable: &Path) {
+    if let Some(icd) = executable.parent().map(|d| d.join("mesa").join("intel_icd.x86_64.json")).filter(|p| p.is_file()) {
+        command.env("VK_DRIVER_FILES", &icd).env("VK_ICD_FILENAMES", &icd);
     }
 }
