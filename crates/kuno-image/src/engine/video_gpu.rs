@@ -196,6 +196,7 @@ impl Host {
             .then(|| LevelZero::open().ok())
             .flatten()
             .filter(|fast| product(fast, TILE, OUT).is_ok());
+        super::dit_gpu::self_check(gpu, fast.as_ref())?;
         let streamed = fast.is_some();
         let matrix = |name: &str, which: usize| {
             let (rows, columns) = PRODUCTS[which];

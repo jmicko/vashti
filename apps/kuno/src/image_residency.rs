@@ -313,7 +313,7 @@ async fn spawn(identity: Identity, config: &ImageConfig) -> Result<Worker, &'sta
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    crate::image_runtime::use_bundled_driver(&mut command, &identity.executable);
+    crate::gpu_driver::apply(&mut command, &identity.executable);
     let parent = std::process::id();
     unsafe {
         command.pre_exec(move || {

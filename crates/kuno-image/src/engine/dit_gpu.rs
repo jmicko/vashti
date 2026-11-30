@@ -156,6 +156,83 @@ pub(super) fn fast_kernel(
     });
     fast.kernel(&native, "product", 3)
 }
+/// A known-answer check of the GPU stack, run before a model uses it: a small 8-bit product
+/// (whose sums are exact integers) on the CPU, as the Vulkan shader and, with `fast`, as our
+/// machine code reading memory the shader side wrote. Any difference means the driver
+/// underneath changed behaviour (as Mesa 26.3 did by compressing shared memory), and the
+/// engine refuses to run rather than produce garbage.
+pub fn self_check(gpu: &Gpu, fast: Option<&LevelZero>) -> Result<(), &'static str> {
+    let fail = "gpu_driver_check_failed";
+    let (tokens, rows, columns) = (256usize, 256usize, 512usize);
+    let mut state = 0x5eed_u32;
+    let mut random = |count: usize| -> Vec<u8> {
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect()
+    };
+    let (bytes, weight) = (random(tokens * columns), random(rows * columns));
+    let mut want = vec![0i32; tokens * rows];
+    for t in 0..tokens {
+        for r in 0..rows {
+            let (a, b) = (&bytes[t * columns..][..columns], &weight[r * columns..][..columns]);
+            want[t * rows + r] = a.iter().zip(b).map(|(&x, &y)| x as i8 as i32 * y as i8 as i32).sum();
+        }
+    }
+    let same = |got: &[u8]| got.chunks_exact(4).zip(&want).all(|(g, w)| i32::from_le_bytes([g[0], g[1], g[2], g[3]]) == *w);
+    let sums_size = (tokens * rows * 4) as u64;
+    let gemm8 = gpu.gemm8()?;
+    let (plain_bytes, plain_weight, plain_sums) = (
+        gpu.buffer(bytes.len() as u64)?,
+        gpu.buffer(weight.len() as u64)?,
+        gpu.buffer(sums_size)?,
+    );
+    gpu.upload(&plain_bytes, 0, &bytes)?;
+    gpu.upload(&plain_weight, 0, &weight)?;
+    run(gpu, &[Call::Shader {
+        kernel: &gemm8,
+        buffers: vec![&plain_bytes, &plain_weight, &plain_sums],
+        constants: vec![columns as u32, 0, 0, 0, rows as u32],
+        groups: [(rows / 256) as u32, (tokens / TILE) as u32, 1],
+    }])?;
+    if !same(&gpu.download(&plain_sums, 0, sums_size as usize)?) {
+        return Err(fail);
+    }
+    let Some(fast) = fast else { return Ok(()) };
+    let mut streamed = vec![0u8; bytes.len() + int8::SLACK];
+    for token in 0..tokens {
+        for word in 0..columns / 16 {
+            let at = int8::token_word(token, word, columns) * 16;
+            streamed[at..at + 16].copy_from_slice(&bytes[token * columns + word * 16..][..16]);
+        }
+    }
+    let mut weights = vec![0u8; weight.len() + int8::SLACK];
+    int8::weight_stream(&weight, rows, columns, &mut weights);
+    let (stream_bytes, stream_weight, sums) = (
+        gpu.shared(streamed.len() as u64)?,
+        gpu.shared(weights.len() as u64)?,
+        gpu.shared(sums_size)?,
+    );
+    gpu.upload(&stream_bytes, 0, &streamed)?;
+    gpu.upload(&stream_weight, 0, &weights)?;
+    let import = |buffer: &Buffer| fast.import(&gpu.export(buffer)?, buffer.bytes());
+    let memory = (import(&stream_bytes)?, import(&stream_weight)?, import(&sums)?);
+    let shape = int8::Shape::linear(tokens, rows, columns).ok_or(fail)?;
+    let kernel = fast_kernel(fast, &shape)?;
+    run(gpu, &[Call::Product {
+        fast,
+        kernel: &kernel,
+        memory: vec![&memory.0, &memory.1, &memory.2],
+        groups: shape.groups(rows),
+    }])?;
+    if !same(&gpu.download(&sums, 0, sums_size as usize)?) {
+        return Err(fail);
+    }
+    Ok(())
+}
+
 impl Kernels {
     /// Uses the machine-code integer product when this machine can run it (an Intel Xe2
     /// card with Level Zero installed), the shader otherwise.
@@ -165,6 +242,7 @@ impl Kernels {
             .then(|| LevelZero::open().ok())
             .flatten()
             .filter(|fast| fast_product(fast, PAD, PRODUCTS[OUT].0, PRODUCTS[OUT].1).is_ok());
+        self_check(gpu, fast.as_ref())?;
         Self::with(gpu, fast)
     }
     /// Shader kernels only.
@@ -1094,6 +1172,16 @@ mod tests {
                 started.elapsed().as_secs_f64() * 250.0
             );
         }
+    }
+
+    /// The startup check passes on this machine's driver.
+    #[test]
+    #[ignore = "needs the Intel GPU with Level Zero"]
+    fn driver_self_check_passes() {
+        let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
+        let fast = LevelZero::open().unwrap();
+        self_check(&gpu, Some(&fast)).unwrap();
+        self_check(&gpu, None).unwrap();
     }
 
     /// The machine-code product against the shader on the same operands: integer sums, so

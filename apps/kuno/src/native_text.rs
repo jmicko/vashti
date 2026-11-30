@@ -669,6 +669,7 @@ async fn start(launch: &Launch) -> Result<Worker> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::gpu_driver::apply(&mut command, &launch.executable);
     unsafe {
         command.pre_exec(move || {
             // systemd signals the whole cgroup on stop. The worker shuts down

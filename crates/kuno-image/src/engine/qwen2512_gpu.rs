@@ -638,6 +638,7 @@ impl Qwen2512Gpu {
         }
         let model = Qwen2512Dit::open(path)?;
         let fast = LevelZero::open()?;
+        super::dit_gpu::self_check(&gpu, Some(&fast))?;
         let next = std::sync::atomic::AtomicUsize::new(0);
         let loaded: Vec<Vec<(usize, Result<Layer, &'static str>)>> = std::thread::scope(|scope| {
             let loaders: Vec<_> = (0..3)

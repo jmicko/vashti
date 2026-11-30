@@ -52,6 +52,10 @@ struct Core {
     pool: vk::CommandPool,
     descriptors: vk::DescriptorPool,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// Whether kernels can ask for 16-bit subnormals to be kept (float controls), which
+    /// every kernel using 16-bit floats then does: the default is the driver's choice, and
+    /// Mesa 26.3 changed it to flushing.
+    preserve16: bool,
     /// Present when the device can hand buffers to another interface as dma-bufs.
     sharing: Option<ash::khr::external_memory_fd::Device>,
     name: String,
@@ -588,6 +592,12 @@ impl Gpu {
                 // `push_next` below appends the chain that starts at `matrix`.
                 matrix.p_next = (&mut matrix2 as *mut Matrix2Features).cast();
             }
+            let preserve16 = {
+                let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
+                instance.get_physical_device_properties2(physical, &mut p2);
+                p12.shader_denorm_preserve_float16 == vk::TRUE
+            };
             let features = vk::PhysicalDeviceFeatures::default().shader_float64(true);
             let created = instance.create_device(
                 physical,
@@ -698,6 +708,7 @@ impl Gpu {
                     pool,
                     descriptors,
                     memory,
+                    preserve16,
                     sharing,
                     name,
                     vendor: properties.vendor_id,
@@ -743,12 +754,23 @@ impl Gpu {
             }
             let buffer = check(core.device.create_buffer(&info, None), "gpu_memory")?;
             let need = core.device.get_buffer_memory_requirements(buffer);
-            let index = (0..core.memory.memory_type_count).find(|i| {
-                need.memory_type_bits & (1 << i) != 0
-                    && core.memory.memory_types[*i as usize]
-                        .property_flags
-                        .contains(wanted)
-            });
+            let pick = |flags: vk::MemoryPropertyFlags| {
+                (0..core.memory.memory_type_count).find(|i| {
+                    need.memory_type_bits & (1 << i) != 0
+                        && core.memory.memory_types[*i as usize]
+                            .property_flags
+                            .contains(flags)
+                })
+            };
+            // Memory another interface reads (Level Zero) must hold plain bytes: a driver may
+            // compress device memory (Mesa 26.3 does on Xe2) and only its own kernels undo
+            // that. Memory the host can map is never compressed, so shared buffers take a
+            // host-visible device-local type when there is one.
+            let index = if shared {
+                pick(wanted | vk::MemoryPropertyFlags::HOST_VISIBLE).or_else(|| pick(wanted))
+            } else {
+                pick(wanted)
+            };
             let memory = index.and_then(|index| {
                 let mut info = vk::MemoryAllocateInfo::default()
                     .allocation_size(need.size)
@@ -1450,10 +1472,13 @@ impl Gpu {
         spec: &[u32],
     ) -> Result<Kernel, &'static str> {
         let core = &self.core;
-        let words: Vec<u32> = spirv
+        let mut words: Vec<u32> = spirv
             .chunks_exact(4)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
+        if core.preserve16 {
+            preserve_half_subnormals(&mut words);
+        }
         // SAFETY: the kernel owns every object created here; on failure the partly built
         // kernel is dropped, and destroying null handles is allowed.
         unsafe {
@@ -2115,6 +2140,57 @@ pub fn floats(bytes: &[u8]) -> Vec<f32> {
 }
 
 #[cfg(test)]
+mod float_controls_tests {
+    /// Every shipped kernel stays a valid module after `preserve_half_subnormals`, and those
+    /// with 16-bit floats gain the mode (checked with spirv-val when it is installed).
+    #[test]
+    fn preserved_modules_validate() {
+        let dirs = [
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/gpu/shaders"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../kuno-llm/shaders"),
+        ];
+        let validator = std::process::Command::new("spirv-val").arg("--version").output().is_ok();
+        let out = std::env::temp_dir().join(format!("kuno-fc-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let (mut changed, mut total) = (0, 0);
+        let mut files = Vec::new();
+        for dir in dirs {
+            let mut stack = vec![std::path::PathBuf::from(dir)];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|x| x == "spv") {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        for path in files {
+            let bytes = std::fs::read(&path).unwrap();
+            let mut words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let before = words.len();
+            super::preserve_half_subnormals(&mut words);
+            total += 1;
+            if words.len() == before {
+                continue;
+            }
+            changed += 1;
+            if validator {
+                let file = out.join("m.spv");
+                std::fs::write(&file, words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+                let r = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&file).output().unwrap();
+                assert!(r.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&r.stderr));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&out);
+        println!("{changed} of {total} kernels gained DenormPreserve 16 (validated: {validator})");
+        assert!(changed > 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     /// `KUNO_GPU_VENDOR=<hex>` (default NVIDIA): prints the device's cooperative matrix shapes.
     #[test]
@@ -2691,4 +2767,59 @@ mod tests {
             );
         }
     }
+}
+
+/// Adds `OpExecutionMode DenormPreserve 16` (with its capability and extension) to a module
+/// that uses 16-bit floats and states no 16-bit subnormal mode, so tiny half values are kept
+/// on every driver instead of whatever its default is. Other modules are left alone.
+pub(crate) fn preserve_half_subnormals(words: &mut Vec<u32>) {
+    const CAPABILITY: u32 = 17;
+    const EXTENSION: u32 = 10;
+    const ENTRY_POINT: u32 = 15;
+    const EXECUTION_MODE: u32 = 16;
+    const TYPE_FLOAT: u32 = 22;
+    const DENORM_PRESERVE: u32 = 4459;
+    const DENORM_FLUSH: u32 = 4460;
+    const DENORM_PRESERVE_CAPABILITY: u32 = 4464;
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return;
+    }
+    let (mut at, mut half, mut stated) = (5usize, false, false);
+    let (mut last_capability, mut last_entry, mut entries) = (5usize, None, Vec::new());
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let op = words[at] & 0xffff;
+        if count == 0 || at + count > words.len() {
+            return;
+        }
+        match op {
+            CAPABILITY => last_capability = at + count,
+            ENTRY_POINT if count > 2 => {
+                entries.push(words[at + 2]);
+                last_entry = Some(at + count);
+            }
+            EXECUTION_MODE if count >= 4
+                && matches!(words[at + 2], DENORM_PRESERVE | DENORM_FLUSH)
+                && words[at + 3] == 16 => stated = true,
+            TYPE_FLOAT if count >= 3 && words[at + 2] == 16 => half = true,
+            _ => {}
+        }
+        at += count;
+    }
+    let Some(last_entry) = last_entry else { return };
+    if !half || stated {
+        return;
+    }
+    // Later positions first, so the earlier ones stay valid.
+    let modes: Vec<u32> = entries
+        .iter()
+        .flat_map(|&id| [(4 << 16) | EXECUTION_MODE, id, DENORM_PRESERVE, 16])
+        .collect();
+    words.splice(last_entry..last_entry, modes);
+    let mut name = b"SPV_KHR_float_controls".to_vec();
+    name.resize(name.len() / 4 * 4 + 4, 0);
+    let mut extension = vec![(((1 + name.len() / 4) as u32) << 16) | EXTENSION];
+    extension.extend(name.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    words.splice(last_capability..last_capability, extension);
+    words.splice(last_capability..last_capability, [(2 << 16) | CAPABILITY, DENORM_PRESERVE_CAPABILITY]);
 }

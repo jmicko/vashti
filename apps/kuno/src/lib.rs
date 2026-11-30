@@ -11,6 +11,7 @@ mod image_access;
 pub mod image_engine;
 pub mod image_privacy;
 pub mod image_residency;
+pub mod gpu_driver;
 pub mod image_runtime;
 mod image_stream;
 pub mod image_worker;
