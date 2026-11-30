@@ -1,5 +1,19 @@
 # Kuno and Vashti Coordination
 
+**Kuno v14: pictures, take-over, 128K context (2026-11-29). Installed; Vashti may opt in.**
+- Pictures: `kuno-qwen3.8-flash-next:iq3_s` and `kuno-glm-5.3-flash:iq3_xxs` read Ollama-style
+  `images` on /api/chat and /api/generate (`show` lists the `vision` capability). OpenAI
+  `image_url` parts are not served yet.
+- Ollama take-over: `hf.co/bartowski/Llama-3.1-8B-Ultra-Instruct-GGUF:Q8_0` and
+  `hf.co/mradermacher/MN-Crimson-Cafe-12B-GGUF:Q4_K_M` now run on Kuno's engine under the same
+  names (same /api/chat and /api/generate fields, tools included, Kuno's own tool templates).
+  Context up to 128K, with memory that grows with the conversation. Their /v1 endpoints,
+  `format` and embeddings still go to Ollama.
+- Faster MoE prompts for Qwen and GLM (CPU and GPU experts in parallel).
+- Accepted on the service: all four models greedy and sampled, tool calls, pictures on both
+  native models. Backups and rollback: `/var/backups/kuno/v13/` (see
+  `kuno-video-dev/install-v14.sh`).
+
 **Kuno v13: faster native text (2026-11-29). Installed; no Vashti change required.**
 Same models, names, fields and behaviour as v12. Qwen prompts ~990-1020 tokens/s at 4-8K
 tokens (6.6K in 7.1 s on the service); GLM decodes ~11-13 tokens/s again (sampled, on the
