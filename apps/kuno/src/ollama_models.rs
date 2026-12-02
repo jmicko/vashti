@@ -173,10 +173,11 @@ impl Model {
             "details": {"format": "gguf", "family": "llama", "families": ["llama"]}, "kuno_backend": "rust-intel"})
     }
     pub fn show(&self) -> Value {
+        // (Kuno continues a trailing assistant reply for these models, as for its own.)
         let capabilities = if self.supports_tools() {
-            json!(["completion", "tools"])
+            json!(["completion", "tools", "continuation"])
         } else {
-            json!(["completion"])
+            json!(["completion", "continuation"])
         };
         json!({"parameters": "", "capabilities": capabilities,
             "details": self.metadata()["details"], "kuno_backend": "rust-intel"})

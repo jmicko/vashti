@@ -140,7 +140,7 @@ async fn native_metadata_extends_catalog_without_discarding_upstream_fields() {
         .unwrap();
     assert_eq!(
         show["capabilities"],
-        json!(["completion", "thinking", "tools"])
+        json!(["completion", "thinking", "tools", "continuation"])
     );
     assert_eq!(f.forwards.load(Ordering::SeqCst), 0);
 }

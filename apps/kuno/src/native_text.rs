@@ -67,7 +67,10 @@ impl Config {
             .is_some_and(|v| v["mmproj"]["path"].is_string())
     }
     pub fn show(&self) -> Value {
-        let capabilities: Vec<&str> = if self.vision() { vec!["completion", "thinking", "tools", "vision"] } else { vec!["completion", "thinking", "tools"] };
+        let mut capabilities = vec!["completion", "thinking", "tools", "continuation"];
+        if self.vision() {
+            capabilities.push("vision");
+        }
         json!({"license":"See model artifact license","parameters":"temperature 0.7\ntop_p 0.8\ntop_k 20\nnum_ctx 32768\nnum_predict 1024",
             "template":"{{ .Prompt }}", "capabilities":capabilities,
             "details":self.metadata()["details"],"model_info":{"general.architecture":"qwen4exp","qwen4exp.context_length":32768},"kuno_backend":"rust-intel"})
@@ -223,6 +226,10 @@ pub fn render_template(template: &crate::chat_template::ChatTemplate, messages: 
         }
         list.push(entry);
     }
+    // An empty last reply of the assistant's: the reply starts afresh.
+    if list.last().is_some_and(|m| m["role"] == "assistant" && m["content"] == "" && m.get("tool_calls").is_none()) {
+        list.pop();
+    }
     let generation = list.last().is_none_or(|m| m["role"] != "assistant");
     let rendered = template.render_tools(&list, tools, generation);
     list.iter_mut().for_each(scrub_json);
@@ -317,9 +324,13 @@ pub fn prepare_for(
     }
     // A chat whose last message is the assistant's continues that reply (from inside its
     // reasoning when it stops there); the response is the continuation only.
-    // (Templates render a last assistant message themselves, as Ollama does.)
+    // (Templates render a last assistant message themselves, left open; the worker then heals
+    // a cut word and does not end at once, as for the native formats.)
     let open = match (chat, value.get("messages").and_then(Value::as_array)) {
-        (true, Some(messages)) if template.is_none() => crate::native_chat::continuation(messages, thinking)?,
+        (true, Some(messages)) => crate::native_chat::continuation(messages, thinking)?.filter(|_| {
+            template.is_none()
+                || messages.last().and_then(|m| m.get("content")).and_then(Value::as_str).is_some_and(|c| !c.is_empty())
+        }),
         _ => None,
     };
     let mut output = crate::native_chat::Output::with_format(
@@ -903,6 +914,24 @@ mod tests {
         )
         .unwrap();
         assert!(!plain.request.unwrap().continuation);
+    }
+    #[test]
+    fn template_models_continue_a_trailing_reply() {
+        let t = crate::chat_template::ChatTemplate::new(crate::chat_template::MISTRAL_TOOLS, "<s>", "</s>").unwrap();
+        let body = json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello, fr"}]});
+        let r = prepare_for("/api/chat", &body, crate::native_chat::Format::Qwen, Some(&t)).unwrap().request.unwrap();
+        assert!(r.continuation);
+        assert!(r.prompt.ends_with(b"Hello, fr"));
+        // An empty reply starts afresh, as without it.
+        let empty = json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":""}]});
+        let fresh = json!({"messages":[{"role":"user","content":"Hi"}]});
+        let a = prepare_for("/api/chat", &empty, crate::native_chat::Format::Qwen, Some(&t)).unwrap().request.unwrap();
+        let b = prepare_for("/api/chat", &fresh, crate::native_chat::Format::Qwen, Some(&t)).unwrap().request.unwrap();
+        assert!(!a.continuation && !b.continuation);
+        assert_eq!(&a.prompt[..], &b.prompt[..]);
+        // Tool calls cannot be continued.
+        let call = json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"f","arguments":{}}}]}]});
+        assert!(prepare_for("/api/chat", &call, crate::native_chat::Format::Qwen, Some(&t)).is_err());
     }
     #[test]
     fn mistral_tool_chats_render_as_nemo_instruct() {

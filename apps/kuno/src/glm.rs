@@ -112,7 +112,7 @@ impl Config {
     pub fn show(&self) -> Value {
         json!({"license":"See model artifact license",
             "parameters":format!("temperature 1\ntop_p 0.95\ntop_k 40\nnum_ctx {}\nnum_predict 1024", self.context),
-            "template":"{{ .Prompt }}","capabilities":if self.mmproj.is_some() { json!(["completion","thinking","tools","vision"]) } else { json!(["completion","thinking","tools"]) },
+            "template":"{{ .Prompt }}","capabilities":if self.mmproj.is_some() { json!(["completion","thinking","tools","continuation","vision"]) } else { json!(["completion","thinking","tools","continuation"]) },
             "details":self.metadata()["details"],
             "model_info":{"general.architecture":"glm5next","glm5next.context_length":self.context},
             "kuno_backend":"rust-vulkan"})

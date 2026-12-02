@@ -1,5 +1,16 @@
 # Kuno and Vashti Coordination
 
+**Kuno v18: models advertise reply continuation (2026-12-02). Built, not installed; Vashti handoff.**
+`/api/show` `capabilities` now include `continuation` for every model Kuno serves itself:
+`kuno-qwen3.8-flash-next:iq3_s`, `kuno-glm-5.3-flash:iq3_xxs` and the Ollama models Kuno has
+taken over (Llama 3.1 8B Ultra, MN Crimson Cafe). Contract:
+[Kuno GLM, Continuing a reply](kuno-glm.md#continuing-a-reply): send the chat with the
+assistant's reply last (as far as it is kept, edited or cut short) and append the response.
+Taken-over models now heal a cut word and do not end at once, as the native ones do. Models
+without the capability (plain Ollama models) need Vashti's existing instruction-based Continue.
+Vashti work: read the capability (Vashti already passes `capabilities` through) and continue
+natively when present.
+
 **Kuno v17: no Level Zero (2026-12-02). Installed; no Vashti change required.**
 Same models, names, fields and behaviour. Image and video machine-code kernels now run through
 Kuno's own Intel driver (Mesa 26.3.1 plus Kuno's large-register-file patch) instead of Intel's

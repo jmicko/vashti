@@ -54,8 +54,11 @@ reply as far as it should be kept, possibly edited or cut short:
 - A reply cut mid-word ("Once upon a ti") is healed: its last token is decided again
   among those that complete it ("time"), and only what follows the text sent comes back.
 - A last message with `tool_calls` cannot be continued (`native_continuation_unsupported`).
-- The native Qwen model renders continuations too, but its worker neither heals nor stops
-  the reply from ending at once.
+- Which models do this: those whose `/api/show` `capabilities` include `continuation`
+  (Kuno's native models and the Ollama models Kuno serves itself, since v18). Other models
+  are Ollama's: what a trailing assistant message does there depends on their template.
+- For a model Kuno took over from Ollama, the model's own chat template renders the reply
+  open (reasoning is not sent to those models); an empty last reply starts afresh.
 
 The worker reuses its state only where it matches the request token for token: the live
 state when the request extends exactly what it holds (continuing straight after a reply),
