@@ -221,6 +221,10 @@ impl Drop for Kernel {
 
 impl LevelZero {
     pub fn open() -> Result<Self, &'static str> {
+        // KUNO_NO_LEVEL_ZERO: never load it (the Vulkan engines run instead).
+        if std::env::var_os("KUNO_NO_LEVEL_ZERO").is_some() {
+            return Err("gpu_unavailable");
+        }
         let api = Api::load()?;
         // SAFETY: plain setup calls with out-parameters that live across each call; the
         // handles are owned by `Core`, which destroys them.

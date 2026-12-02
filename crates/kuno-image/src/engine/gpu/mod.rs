@@ -1,6 +1,7 @@
 //! Vulkan compute for the Rust engine: one device, storage buffers, compute kernels and
 //! batched dispatch. Kernels are GLSL in `shaders/`, checked in as SPIR-V next to their
 //! source (see `shaders::tests`).
+pub mod native;
 pub mod shaders;
 
 use std::{
@@ -87,6 +88,9 @@ struct Core {
     /// Unsignaled fences for reuse: creating one costs about 250 us on NVIDIA's driver,
     /// far more than the submission it guards.
     fences: std::sync::Mutex<Vec<vk::Fence>>,
+    /// Machine-code kernels (`native`), on Kuno's Mesa for Intel. Buffers then have device
+    /// addresses.
+    native: Option<native::Native>,
 }
 static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// KUNO_GPU_FRESH_SETS: a new descriptor set for every step of every pass (as before the
@@ -141,7 +145,11 @@ impl Core {
             return;
         }
         let own: Vec<vk::DescriptorSet> = match self.sets.lock() {
-            Ok(cache) => sets.iter().filter(|s| !cache.kept.contains(s)).copied().collect(),
+            Ok(cache) => sets
+                .iter()
+                .filter(|s| **s != vk::DescriptorSet::null() && !cache.kept.contains(s))
+                .copied()
+                .collect(),
             Err(_) => return,
         };
         if !own.is_empty() {
@@ -215,6 +223,8 @@ pub struct Buffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     bytes: u64,
+    /// The device address, when the device runs machine-code kernels (else 0).
+    address: u64,
 }
 /// A buffer's contents in host memory (`Gpu::staged`): no video memory is held.
 /// A copy started by `Gpu::copy_staged_begin`.
@@ -555,6 +565,9 @@ impl Buffer {
 }
 pub struct Kernel {
     core: Arc<Core>,
+    /// A machine-code kernel (`Gpu::native`), bound instead of `pipeline`; its arguments are
+    /// its buffers' addresses.
+    shader: vk::ShaderEXT,
     module: vk::ShaderModule,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -567,6 +580,11 @@ impl Drop for Kernel {
         // SAFETY: as for `Buffer`.
         unsafe {
             let d = &self.core.device;
+            if let Some(native) = &self.core.native
+                && self.shader != vk::ShaderEXT::null()
+            {
+                native.loader.destroy_shader(self.shader, None);
+            }
             d.destroy_pipeline(self.pipeline, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
@@ -734,6 +752,21 @@ impl Gpu {
             let sharing =
                 has(c"VK_KHR_external_memory_fd") && has(c"VK_EXT_external_memory_dma_buf");
             let mut extensions = vec![c"VK_KHR_cooperative_matrix".as_ptr()];
+            // Machine-code kernels: Kuno's Mesa (with the large-register patch) on Intel.
+            let native_ok = properties.vendor_id == 0x8086
+                && has(c"VK_EXT_shader_object")
+                && std::env::var_os("KUNO_NO_NATIVE").is_none()
+                && {
+                    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+                    instance.get_physical_device_properties2(physical, &mut p2);
+                    driver
+                        .driver_info_as_c_str()
+                        .is_ok_and(|i| i.to_string_lossy().contains(native::LARGE_GRF))
+                };
+            if native_ok {
+                extensions.push(c"VK_EXT_shader_object".as_ptr());
+            }
             // Reductions, conversions and per-element operations on cooperative matrices
             // (NVIDIA), for attention that keeps its scores in registers.
             let mut matrix2 = Matrix2Features {
@@ -787,7 +820,10 @@ impl Gpu {
                 .shader_float16(true)
                 .shader_int8(true)
                 .timeline_semaphore(true)
-                .vulkan_memory_model(true);
+                .vulkan_memory_model(true)
+                .buffer_device_address(native_ok);
+            let mut shader_object =
+                vk::PhysicalDeviceShaderObjectFeaturesEXT::default().shader_object(true);
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
                 .subgroup_size_control(true)
                 .compute_full_subgroups(true);
@@ -804,18 +840,18 @@ impl Gpu {
                 p12.shader_denorm_preserve_float16 == vk::TRUE
             };
             let features = vk::PhysicalDeviceFeatures::default().shader_float64(true);
-            let created = instance.create_device(
-                physical,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&queues)
-                    .enabled_extension_names(&extensions)
-                    .enabled_features(&features)
-                    .push_next(&mut v11)
-                    .push_next(&mut v12)
-                    .push_next(&mut v13)
-                    .push_next(&mut matrix),
-                None,
-            );
+            let mut info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&extensions)
+                .enabled_features(&features)
+                .push_next(&mut v11)
+                .push_next(&mut v12)
+                .push_next(&mut v13)
+                .push_next(&mut matrix);
+            if native_ok {
+                info = info.push_next(&mut shader_object);
+            }
+            let created = instance.create_device(physical, &info, None);
             let device = match created {
                 Ok(device) => device,
                 Err(_) => {
@@ -903,6 +939,15 @@ impl Gpu {
                 .collect();
             let sharing =
                 sharing.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+            let native = if native_ok {
+                let made = native::Native::new(&instance, &device);
+                if std::env::var_os("KUNO_GPU_DEBUG").is_some() {
+                    eprintln!("native kernels: {:?}", made.as_ref().err());
+                }
+                made.ok()
+            } else {
+                None
+            };
             Ok(Self {
                 core: Arc::new(Core {
                     _entry: entry,
@@ -927,6 +972,7 @@ impl Gpu {
                     sets: std::sync::Mutex::new(SetCache::default()),
                     fences: std::sync::Mutex::new(Vec::new()),
                     pipeline_cache: std::sync::Mutex::new(vk::PipelineCache::null()),
+                    native,
                 }),
             })
         }
@@ -947,6 +993,11 @@ impl Gpu {
         let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(kind);
         // SAFETY: the buffer and its memory are owned by the returned `Buffer`.
         unsafe {
+            let usage = if core.native.is_some() {
+                usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            } else {
+                usage
+            };
             let mut info = vk::BufferCreateInfo::default()
                 .size(bytes.max(4))
                 .usage(usage);
@@ -984,6 +1035,11 @@ impl Gpu {
                 if shared {
                     info = info.push_next(&mut export);
                 }
+                let mut addressed = vk::MemoryAllocateFlagsInfo::default()
+                    .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                if core.native.is_some() {
+                    info = info.push_next(&mut addressed);
+                }
                 core.device.allocate_memory(&info, None).ok()
             });
             let Some(memory) = memory else {
@@ -996,11 +1052,18 @@ impl Gpu {
                 buffer,
                 memory,
                 bytes,
+                address: 0,
             };
+            let mut out = out;
             check(
                 core.device.bind_buffer_memory(buffer, memory, 0),
                 "gpu_memory",
             )?;
+            if core.native.is_some() {
+                out.address = core
+                    .device
+                    .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            }
             Ok(out)
         }
     }
@@ -1710,6 +1773,7 @@ impl Gpu {
             let d = &core.device;
             let mut kernel = Kernel {
                 core: core.clone(),
+                shader: vk::ShaderEXT::null(),
                 module: vk::ShaderModule::null(),
                 set_layout: vk::DescriptorSetLayout::null(),
                 layout: vk::PipelineLayout::null(),
@@ -1783,6 +1847,44 @@ impl Gpu {
                 )
                 .map_err(|_| "gpu_kernel")?;
             kernel.pipeline = pipelines[0];
+            Ok(kernel)
+        }
+    }
+    /// Whether machine-code kernels run here (`native`).
+    pub fn has_native(&self) -> bool {
+        self.core.native.is_some()
+    }
+    /// A machine-code kernel (`engine::xe2`): `code` for Xe2 with 256 registers, run by
+    /// `threads` 16-lane threads per group, taking `pointers` buffers (at most four) whose
+    /// addresses arrive in register 1. A `Step` runs it like any kernel.
+    pub fn native(&self, code: &[u8], pointers: usize, threads: u32) -> Result<Kernel, &'static str> {
+        let core = &self.core;
+        let native = core.native.as_ref().ok_or("gpu_unsupported")?;
+        if pointers > 4 || threads == 0 {
+            return Err("gpu_kernel");
+        }
+        // SAFETY: the kernel owns the layout and the shader; on failure the partly built
+        // kernel is dropped, and destroying null handles is allowed.
+        unsafe {
+            let mut kernel = Kernel {
+                core: core.clone(),
+                shader: vk::ShaderEXT::null(),
+                module: vk::ShaderModule::null(),
+                set_layout: vk::DescriptorSetLayout::null(),
+                layout: vk::PipelineLayout::null(),
+                pipeline: vk::Pipeline::null(),
+                bindings: pointers,
+                constants: 0,
+            };
+            let ranges = native::push_ranges();
+            kernel.layout = check(
+                core.device.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges),
+                    None,
+                ),
+                "gpu_kernel",
+            )?;
+            kernel.shader = native.shader(code, threads)?;
             Ok(kernel)
         }
     }
@@ -2138,6 +2240,10 @@ impl Gpu {
             {
                 return Err("gpu_kernel");
             }
+            if step.kernel.shader != vk::ShaderEXT::null() {
+                sets.push(vk::DescriptorSet::null());
+                continue;
+            }
             let n = step.buffers.len();
             let key = (keep && (1..=KEPT_BINDINGS).contains(&n)).then(|| {
                 let mut ids = [0u64; KEPT_BINDINGS];
@@ -2367,6 +2473,26 @@ unsafe fn record_steps_timed(
             device.cmd_write_timestamp(commands, vk::PipelineStageFlags::COMPUTE_SHADER, pool, 0);
         }
         for (index, (step, set)) in steps.iter().zip(sets).enumerate() {
+            if step.kernel.shader != vk::ShaderEXT::null()
+                && let Some(native) = &step.kernel.core.native
+            {
+                native.loader.cmd_bind_shaders(
+                    commands,
+                    &[vk::ShaderStageFlags::COMPUTE],
+                    &[step.kernel.shader],
+                );
+                let mut addresses = [0u64; 4];
+                for (a, buffer) in addresses.iter_mut().zip(step.buffers) {
+                    *a = buffer.address;
+                }
+                device.cmd_push_constants(
+                    commands,
+                    step.kernel.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytes_of(&addresses),
+                );
+            } else {
             device.cmd_bind_pipeline(
                 commands,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2393,6 +2519,7 @@ unsafe fn record_steps_timed(
                     0,
                     &bytes,
                 );
+            }
             }
             device.cmd_dispatch(commands, step.groups[0], step.groups[1], step.groups[2]);
             if let Some(pool) = times {

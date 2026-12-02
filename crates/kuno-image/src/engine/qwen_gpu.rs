@@ -83,7 +83,8 @@ impl Kernels {
             prefix: gpu.kernel(shaders::QPREFIX, 4, 4, None)?,
             mask: gpu.kernel(shaders::QMASK, 4, 5, Some(16))?,
             embed: gpu.kernel(shaders::QEMBED, 3, 1, None)?,
-            fast: LevelZero::open()?,
+            // Without Level Zero (not installed, or no device for it): the Vulkan engine.
+            fast: LevelZero::open().map_err(|_| "gpu_unsupported")?,
         })
     }
 }
@@ -1604,6 +1605,105 @@ mod tests {
                 ],
                 (tokens * DIM * 4) as f64,
             );
+        }
+    }
+
+    /// `VK_DRIVER_FILES=<Kuno's Mesa with the large-register patch>`: the machine-code
+    /// products run through Vulkan (`Gpu::native`) give Level Zero's bytes, and their speed.
+    #[test]
+    #[ignore]
+    fn native_products_match_level_zero() {
+        let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
+        assert!(gpu.has_native(), "the driver has no native kernels");
+        let fast = LevelZero::open().unwrap();
+        let padded = (111 * 74usize).next_multiple_of(PAD);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |bytes: usize| -> Shared {
+            let s = Shared::new(&gpu, &fast, bytes as u64).unwrap();
+            let data: Vec<u8> = (0..bytes)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            gpu.upload(&s.buffer, 0, &data).unwrap();
+            s
+        };
+        let a = random(padded * HIDDEN + int8::SLACK);
+        for (which, name) in [(QKV, "qkv"), (OUT, "out"), (FC1, "fc1"), (FC2, "fc2")] {
+            let (rows, columns) = PRODUCTS[which];
+            let b = random(rows * columns + int8::SLACK);
+            let out = (padded * rows * 4) as u64;
+            let c = Shared::new(&gpu, &fast, out).unwrap();
+            let shape = balanced(int8::Shape::linear(padded, rows, columns).unwrap());
+            let groups = shape.groups(rows);
+            let code = int8::kernel(&shape);
+            let level = fast_kernel(&fast, &shape).unwrap();
+            let native = gpu.native(&code, 3, 1).unwrap();
+            const N: usize = 20;
+            let mut best = [f64::MAX; 2];
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let mut batch = fast.batch().unwrap();
+                for _ in 0..N {
+                    batch
+                        .launch(
+                            &level,
+                            &[
+                                level_zero::Arg::Memory(&a.memory),
+                                level_zero::Arg::Memory(&b.memory),
+                                level_zero::Arg::Memory(&c.memory),
+                            ],
+                            groups,
+                        )
+                        .unwrap();
+                }
+                batch.run().unwrap();
+                best[0] = best[0].min(started.elapsed().as_secs_f64() / N as f64);
+            }
+            let want = gpu.download(&c.buffer, 0, out as usize).unwrap();
+            gpu.upload(&c.buffer, 0, &vec![0u8; out as usize]).unwrap();
+            // NATIVE_LOCAL: device-local copies (not the host-visible shared memory).
+            let local = std::env::var_os("NATIVE_LOCAL").is_some();
+            let copies = local.then(|| {
+                [&a.buffer, &b.buffer, &c.buffer].map(|x| {
+                    let y = gpu.buffer(x.bytes()).unwrap();
+                    gpu.copy(x, 0, x.bytes(), &y, 0).unwrap();
+                    y
+                })
+            });
+            let buffers = match &copies {
+                Some([x, y, z]) => [x, y, z],
+                None => [&a.buffer, &b.buffer, &c.buffer],
+            };
+            let steps: Vec<super::super::gpu::Step> = (0..N)
+                .map(|_| super::super::gpu::Step {
+                    kernel: &native,
+                    buffers: &buffers,
+                    constants: &[],
+                    groups,
+                })
+                .collect();
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let free = vec![std::env::var_os("NATIVE_INDEPENDENT").is_some(); N];
+                gpu.pass_with(&steps, &free).unwrap();
+                best[1] = best[1].min(started.elapsed().as_secs_f64() / N as f64);
+            }
+            let got = gpu.download(buffers[2], 0, out as usize).unwrap();
+            let same = want.iter().zip(&got).filter(|(x, y)| x == y).count();
+            let tops = |s: f64| 2.0 * (padded * rows * columns) as f64 / s / 1e12;
+            println!(
+                "{name}: level zero {:.3} ms ({:.0} TOPS), vulkan {:.3} ms ({:.0} TOPS); {same} of {} bytes identical",
+                best[0] * 1e3,
+                tops(best[0]),
+                best[1] * 1e3,
+                tops(best[1]),
+                want.len()
+            );
+            assert_eq!(want, got);
         }
     }
 

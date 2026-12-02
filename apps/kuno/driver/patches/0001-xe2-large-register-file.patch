@@ -1,0 +1,108 @@
+Kuno: run Kuno's Xe2 machine-code kernels (256 registers, loaded as VK_EXT_shader_object
+binaries by crates/kuno-image/src/engine/gpu/native.rs) with the large register file and
+round-robin thread arbitration, and advertise it in driverInfo ("kuno-large-grf").
+Mesa's own shaders never use more than 128 registers on Xe2, so nothing else changes.
+
+diff -ru a/src/intel/vulkan/anv_genX.h b/src/intel/vulkan/anv_genX.h
+--- a/src/intel/vulkan/anv_genX.h
++++ b/src/intel/vulkan/anv_genX.h
+@@ -232,6 +232,8 @@
+ 
+ void genX(cmd_buffer_flush_gfx)(struct anv_cmd_buffer *cmd_buffer);
+ 
++void genX(kuno_set_large_grf)(struct anv_cmd_buffer *cmd_buffer, bool large);
++
+ void genX(cmd_buffer_flush_compute_state)(struct anv_cmd_buffer *cmd_buffer,
+                                           struct anv_indirect_execution_set *indirect_set);
+ 
+diff -ru a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -1407,7 +1407,7 @@
+             "Intel open-source Mesa driver");
+    memset(p->driverInfo, 0, sizeof(p->driverInfo));
+    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
+-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
++            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 " kuno-large-grf");
+ 
+    p->conformanceVersion = (VkConformanceVersion) {
+       .major = 1,
+diff -ru a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -4708,6 +4708,9 @@
+    uint8_t pixel_async_compute_thread_limit;
+    uint8_t z_pass_async_compute_thread_limit;
+    uint8_t np_z_async_throttle_settings;
++
++   /* Kuno: whether STATE_COMPUTE_MODE's large register file (256 registers per thread) is on. */
++   bool kuno_large_grf;
+ };
+ 
+ struct anv_cmd_ray_tracing_state {
+diff -ru a/src/intel/vulkan/genX_cmd_buffer.c b/src/intel/vulkan/genX_cmd_buffer.c
+--- a/src/intel/vulkan/genX_cmd_buffer.c
++++ b/src/intel/vulkan/genX_cmd_buffer.c
+@@ -4362,6 +4362,12 @@
+       }
+    }
+ 
++#if GFX_VER == 20
++   /* Kuno: leave the next command buffer the default register file. */
++   if (anv_cmd_buffer_is_render_or_compute_queue(cmd_buffer))
++      genX(kuno_set_large_grf)(cmd_buffer, false);
++#endif
++
+    /* Flush any in-progress CCS/MCS operations in preparation for chaining. */
+    genX(cmd_buffer_update_color_aux_op)(cmd_buffer, ANV_COLOR_AUX_OP_CLASS_NONE);
+ 
+diff -ru a/src/intel/vulkan/genX_cmd_compute.c b/src/intel/vulkan/genX_cmd_compute.c
+--- a/src/intel/vulkan/genX_cmd_compute.c
++++ b/src/intel/vulkan/genX_cmd_compute.c
+@@ -784,6 +784,35 @@
+ 
+ #endif /* #if GFX_VERx10 >= 125 */
+ 
++#if GFX_VER == 20
++/* Kuno: Xe2 kernels that use more than 128 registers (Kuno's machine code, loaded as shader
++ * binaries; Mesa's compiler never exceeds 128 on Xe2) run with the large register file. The
++ * mode is switched only when it changes, after the running work drains, and is switched back
++ * off at the end of the command buffer.
++ */
++void
++genX(kuno_set_large_grf)(struct anv_cmd_buffer *cmd_buffer, bool large)
++{
++   if (cmd_buffer->state.compute.kuno_large_grf == large)
++      return;
++   cmd_buffer->state.compute.kuno_large_grf = large;
++   genx_batch_emit_pipe_control(&cmd_buffer->batch, cmd_buffer->device->info,
++                                cmd_buffer->state.current_pipeline,
++                                ANV_PIPE_CS_STALL_BIT |
++                                ANV_PIPE_UNTYPED_DATAPORT_CACHE_FLUSH_BIT |
++                                ANV_PIPE_HDC_PIPELINE_FLUSH_BIT);
++   anv_batch_emit(&cmd_buffer->batch, GENX(STATE_COMPUTE_MODE), cm) {
++      cm.LargeGRFMode = large;
++      cm.LargeGRFModeMask = true;
++      /* Round-robin thread arbitration: 2-8% faster for Kuno's products than the default
++       * (and up to 1.8x for some shapes), on par with Level Zero.
++       */
++      cm.EUThreadSchedulingModeOverride = large ? 2 : 0;
++      cm.EUThreadSchedulingModeOverrideMask = 3;
++   }
++}
++#endif
++
+ static inline void
+ emit_cs_walker(struct anv_cmd_buffer *cmd_buffer,
+                const struct brw_cs_prog_data *prog_data,
+@@ -805,6 +834,10 @@
+ 
+    genX(emit_breakpoint)(&cmd_buffer->batch, cmd_buffer->device, true);
+ 
++#if GFX_VER == 20
++   genX(kuno_set_large_grf)(cmd_buffer, prog_data->base.grf_used > 128);
++#endif
++
+ #if GFX_VERx10 >= 125
+    /* For unaligned dispatch, we need to tweak the dispatch value with
+     * MI_MATH, so we can't use indirect HW instructions.

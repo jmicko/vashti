@@ -1,0 +1,12 @@
+#version 460
+// Template for Kuno's machine-code kernels (`gpu::native`): the driver compiles this to learn
+// the shader-binary layout, then the code and the program data are replaced. It reads three
+// 64-bit push constants (six dwords), which the driver passes in the thread's inline data.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 16) in;
+layout(buffer_reference, std430) buffer Words { uint w[]; };
+layout(push_constant) uniform Pointers { uint64_t a, b, c; } p;
+void main() {
+    Words(p.a).w[0] = uint(p.b) ^ uint(p.b >> 32) ^ uint(p.c) ^ uint(p.c >> 32);
+}

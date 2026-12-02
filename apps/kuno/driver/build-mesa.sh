@@ -24,6 +24,8 @@ mkdir -p "$work" "$out"
 rm -rf "${work:?}/$name"
 tar -xf "$tarball" -C "$work"
 cd "$work/$name"
+# Kuno's changes (patches/): the large register file for Kuno's machine-code kernels.
+for p in "$here"/patches/*.patch; do patch -p1 --forward < "$p"; done
 PY=${PYTHON:-python3}
 "$PY" -m mesonbuild.mesonmain setup build-kuno \
   -Dbuildtype=release -Db_ndebug=true -Dprefix="$work/$name/out" \
@@ -36,6 +38,7 @@ strip -o "$out/libvulkan_intel.so" build-kuno/src/intel/vulkan/libvulkan_intel.s
 api=$(sed -n 's/.*"api_version": *"\([0-9.]*\)".*/\1/p' build-kuno/src/intel/vulkan/intel_icd.x86_64.json)
 echo "$version" > "$out/VERSION"
 echo "$api" > "$out/API_VERSION"
-echo "Mesa $version (archive.mesa3d.org, sha256 $sha), Intel Vulkan only, built for Kuno by apps/kuno/driver/build-mesa.sh" > "$out/SOURCE.txt"
+patches=$(cd "$here/patches" && ls *.patch | tr '\n' ' ')
+echo "Mesa $version (archive.mesa3d.org, sha256 $sha) with Kuno's patches ($patches), Intel Vulkan only, built for Kuno by apps/kuno/driver/build-mesa.sh" > "$out/SOURCE.txt"
 ldd "$out/libvulkan_intel.so" | awk '{print $1}' > "$out/LIBRARIES"
 echo "staged Mesa $version (Vulkan $api) in $out"

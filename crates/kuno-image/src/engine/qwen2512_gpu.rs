@@ -637,7 +637,8 @@ impl Qwen2512Gpu {
             return Err("gpu_unsupported");
         }
         let model = Qwen2512Dit::open(path)?;
-        let fast = LevelZero::open()?;
+        // Without Level Zero (not installed, or no device for it): the Vulkan engine.
+        let fast = LevelZero::open().map_err(|_| "gpu_unsupported")?;
         super::dit_gpu::self_check(&gpu, Some(&fast))?;
         let next = std::sync::atomic::AtomicUsize::new(0);
         let loaded: Vec<Vec<(usize, Result<Layer, &'static str>)>> = std::thread::scope(|scope| {

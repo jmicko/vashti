@@ -11,6 +11,8 @@ pub const GEMM8_NV: &[u8] = include_bytes!("shaders/gemm8nv.spv");
 pub const GEMM16_NV: &[u8] = include_bytes!("shaders/gemm16nv.spv");
 /// Fused attention on 16 x 16 x 16 half-precision matrices, 32-lane subgroups.
 pub const FATTEND16: &[u8] = include_bytes!("shaders/fattend16.spv");
+/// Template for machine-code kernels (`gpu::native`), never run.
+pub const NATIVE: &[u8] = include_bytes!("shaders/native.spv");
 /// `fattend16` on VK_NV_cooperative_matrix2 workgroup-scope matrices (64-query blocks).
 pub const FATTEND16_NV: &[u8] = include_bytes!("shaders/fattend16nv.spv");
 /// `fattend16nv` with int8 queries and keys, each row with a scale (fast attention).
