@@ -1,6 +1,6 @@
 # Kuno and Vashti Coordination
 
-**Kuno v18: models advertise reply continuation (2026-12-02). Built, not installed; Vashti handoff.**
+**Kuno v18: models advertise reply continuation (2026-12-02). Installed; Vashti handoff.**
 `/api/show` `capabilities` now include `continuation` for every model Kuno serves itself:
 `kuno-qwen3.8-flash-next:iq3_s`, `kuno-glm-5.3-flash:iq3_xxs` and the Ollama models Kuno has
 taken over (Llama 3.1 8B Ultra, MN Crimson Cafe). Contract:
@@ -8,6 +8,9 @@ taken over (Llama 3.1 8B Ultra, MN Crimson Cafe). Contract:
 assistant's reply last (as far as it is kept, edited or cut short) and append the response.
 Taken-over models now heal a cut word and do not end at once, as the native ones do. Models
 without the capability (plain Ollama models) need Vashti's existing instruction-based Continue.
+(A taken-over model's show is still Ollama's, with `continuation` added.) Accepted on the
+service: all four continue a reply cut after a word and mid-word, and an empty reply starts
+afresh; plain Ollama models' capabilities are unchanged.
 Vashti work: read the capability (Vashti already passes `capabilities` through) and continue
 natively when present.
 

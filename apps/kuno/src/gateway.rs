@@ -297,6 +297,30 @@ impl Gateway {
             .with_state(self.clone())
     }
 
+    /// Ollama's `/api/show` for a model Kuno took over, with `continuation` among its
+    /// capabilities (Kuno continues a trailing assistant reply for it).
+    async fn takeover_show(&self, body: axum::body::Bytes) -> Option<serde_json::Value> {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/api/show", self.config.upstream))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .ok()?;
+        let mut show: serde_json::Value = tokio::time::timeout(Duration::from_secs(30), async {
+            let response = self.client.request(request).await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let bytes = axum::body::to_bytes(Body::new(response.into_body()), 64 * 1024 * 1024).await.ok()?;
+            serde_json::from_slice(&bytes).ok()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        with_continuation(&mut show);
+        Some(show)
+    }
+
     async fn catalog_model(&self, name: &str) -> Option<CatalogModel> {
         let mut cache = self.catalog.lock().await;
         if cache
@@ -324,6 +348,17 @@ impl Gateway {
             *cache = Some((std::time::Instant::now(), fetched));
         }
         cache.as_ref()?.1.resolve(name).cloned()
+    }
+}
+
+/// Adds `continuation` to a show response's capabilities (once).
+fn with_continuation(show: &mut serde_json::Value) {
+    let Some(map) = show.as_object_mut() else { return };
+    let list = map.entry("capabilities").or_insert_with(|| serde_json::json!(["completion"]));
+    if let Some(list) = list.as_array_mut()
+        && !list.iter().any(|c| c == "continuation")
+    {
+        list.push("continuation".into());
     }
 }
 
@@ -1137,6 +1172,13 @@ async fn forward(
                             .and_then(serde_json::Value::as_str)
                             .and_then(|name| gateway.native_named(name))
                     });
+                // A taken-over model's show is Ollama's, with the capability Kuno adds.
+                if parts.uri.path() == "/api/show"
+                    && let Some(Native::Ollama(_)) = named
+                    && let Some(show) = gateway.takeover_show(bytes.clone()).await
+                {
+                    return Json(show).into_response();
+                }
                 // Taken-over models: Kuno serves their chats and generations it can; the rest
                 // (show, pull, delete, the OpenAI endpoints, tools, images) stay Ollama's.
                 let named = match named {
@@ -1967,5 +2009,21 @@ mod response_deadline_tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn taken_over_shows_gain_continuation_once() {
+        let mut show = json!({"capabilities": ["completion", "tools"], "template": "t"});
+        super::with_continuation(&mut show);
+        super::with_continuation(&mut show);
+        assert_eq!(show["capabilities"], json!(["completion", "tools", "continuation"]));
+        let mut bare = json!({"template": "t"});
+        super::with_continuation(&mut bare);
+        assert_eq!(bare["capabilities"], json!(["completion", "continuation"]));
     }
 }
