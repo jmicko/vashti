@@ -28,11 +28,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls"] }
 sha2 = "0.10"
+miniz_oxide = "0.8"
 rayon = "1"
 zeroize = "1.9"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 minijinja = { version = "2", features = ["preserve_order", "builtins"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
+
+[build-dependencies]
+miniz_oxide = "0.8"
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

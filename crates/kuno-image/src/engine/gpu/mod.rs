@@ -4,6 +4,7 @@
 pub mod shaders;
 
 use std::{
+    collections::HashMap,
     ffi::CStr,
     os::fd::{FromRawFd, OwnedFd},
     sync::Arc,
@@ -69,6 +70,8 @@ struct Core {
     matrix2: bool,
     /// Command and descriptor pools and the queue are used by one thread at a time.
     turn: std::sync::Mutex<()>,
+    /// Descriptor sets kept for reuse (taken after `turn` when both are held).
+    sets: std::sync::Mutex<SetCache>,
     /// A dedicated copy queue (its family, queue and command pool, used by one thread at a
     /// time), on GPUs other than Intel's that have one: copies there run beside compute.
     /// Buffers are then shared by both families (`families`).
@@ -85,7 +88,67 @@ struct Core {
     /// far more than the submission it guards.
     fences: std::sync::Mutex<Vec<vk::Fence>>,
 }
+static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// KUNO_GPU_FRESH_SETS: a new descriptor set for every step of every pass (as before the
+/// cache; for comparisons).
+static FRESH_SETS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("KUNO_GPU_FRESH_SETS").is_some());
+/// Bindings of the sets `SetCache` keeps (kernels with more get a set per pass).
+const KEPT_BINDINGS: usize = 8;
+/// What `SetCache` may hold of the descriptor pool (8192 sets, 65536 descriptors), leaving
+/// the rest for passes' own sets.
+const KEPT_SETS: usize = 4096;
+const KEPT_DESCRIPTORS: usize = 1 << 15;
+/// A set's key: its binding count and buffers. Every kernel's layout is that many storage
+/// buffers, so a set serves any kernel with the same count (identically defined layouts).
+type SetKey = (u8, [u64; KEPT_BINDINGS]);
+/// Descriptor sets written once and bound by every later pass over the same buffers (most
+/// passes repeat each token): allocating and writing sets per pass cost 2-5 ms a token.
+/// A set goes when one of its buffers is dropped (no pass can still use it then).
+#[derive(Default)]
+struct SetCache {
+    sets: HashMap<SetKey, vk::DescriptorSet>,
+    kept: std::collections::HashSet<vk::DescriptorSet>,
+    by_buffer: HashMap<u64, Vec<SetKey>>,
+    /// Sets of dropped buffers, freed under `turn`.
+    retired: Vec<vk::DescriptorSet>,
+    descriptors: usize,
+}
+impl SetCache {
+    fn forget(&mut self, buffer: u64) {
+        for key in self.by_buffer.remove(&buffer).unwrap_or_default() {
+            let Some(set) = self.sets.remove(&key) else { continue };
+            self.kept.remove(&set);
+            self.retired.push(set);
+            self.descriptors -= usize::from(key.0);
+            for other in &key.1[..usize::from(key.0)] {
+                if *other != buffer
+                    && let Some(list) = self.by_buffer.get_mut(other)
+                {
+                    list.retain(|k| *k != key);
+                }
+            }
+        }
+    }
+}
 impl Core {
+    /// Frees a pass's sets except the kept ones. Called under `turn`.
+    ///
+    /// # Safety
+    /// No pending submission uses the sets.
+    unsafe fn release_sets(&self, sets: &[vk::DescriptorSet]) {
+        if sets.is_empty() {
+            return;
+        }
+        let own: Vec<vk::DescriptorSet> = match self.sets.lock() {
+            Ok(cache) => sets.iter().filter(|s| !cache.kept.contains(s)).copied().collect(),
+            Err(_) => return,
+        };
+        if !own.is_empty() {
+            // SAFETY: the caller's contract; the pool is used under `turn`.
+            let _ = unsafe { self.device.free_descriptor_sets(self.descriptors, &own) };
+        }
+    }
     /// An unsignaled fence, from the pool when it has one.
     fn fence(&self) -> ash::prelude::VkResult<vk::Fence> {
         if let Some(fence) = self.fences.lock().ok().and_then(|mut f| f.pop()) {
@@ -147,6 +210,8 @@ pub struct Gpu {
 }
 pub struct Buffer {
     core: Arc<Core>,
+    /// Unique for the process's lifetime (handles can be reused; `SetCache` keys on this).
+    id: u64,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     bytes: u64,
@@ -191,6 +256,137 @@ impl Drop for Copying {
         let _ = self.finish();
     }
 }
+/// Driver-overhead measurement, for benchmarks (off unless `Gpu::timing_start`): host time
+/// spent preparing, recording and submitting passes, host time blocked waiting for them,
+/// and each pass's device start and end.
+pub mod timing {
+    use ash::vk;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    pub(super) static ON: AtomicBool = AtomicBool::new(false);
+    pub(super) static HOST_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static SETS_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static PASSES: AtomicU64 = AtomicU64::new(0);
+    pub(super) static STEPS: AtomicU64 = AtomicU64::new(0);
+    pub(super) const SLOTS: u32 = 1 << 15;
+    pub(super) struct Stamps {
+        pub device: vk::Device,
+        pub pool: vk::QueryPool,
+        pub next: u32,
+        pub period: f64,
+        pub spans: Vec<(u64, u64)>,
+    }
+    pub(super) static STAMPS: Mutex<Option<Stamps>> = Mutex::new(None);
+
+    /// What was measured since the last `take`.
+    #[derive(Debug, Default)]
+    pub struct Report {
+        pub passes: u64,
+        pub steps: u64,
+        pub host_ns: u64,
+        /// Of `host_ns`: allocating and writing descriptor sets.
+        pub sets_ns: u64,
+        pub wait_ns: u64,
+        /// Device time each pass ran (start, end), in ns of the device clock.
+        pub spans: Vec<(f64, f64)>,
+    }
+    impl Report {
+        /// Nanoseconds the device was running at least one pass.
+        pub fn busy_ns(&self) -> f64 {
+            let mut spans = self.spans.clone();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (mut busy, mut end) = (0.0, f64::MIN);
+            for (s, e) in spans {
+                if s >= end {
+                    busy += e - s;
+                    end = e;
+                } else if e > end {
+                    busy += e - end;
+                    end = e;
+                }
+            }
+            busy
+        }
+    }
+    pub(super) fn on() -> bool {
+        ON.load(Ordering::Relaxed)
+    }
+    pub(super) fn add(counter: &AtomicU64, since: std::time::Instant) {
+        counter.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    /// The counters and spans so far, resetting them.
+    pub fn take() -> Report {
+        let spans = STAMPS
+            .lock()
+            .ok()
+            .and_then(|mut s| s.as_mut().map(|s| (std::mem::take(&mut s.spans), s.period)))
+            .map(|(spans, period)| {
+                spans
+                    .into_iter()
+                    .map(|(a, b)| (a as f64 * period, b as f64 * period))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Report {
+            passes: PASSES.swap(0, Ordering::Relaxed),
+            steps: STEPS.swap(0, Ordering::Relaxed),
+            host_ns: HOST_NS.swap(0, Ordering::Relaxed),
+            wait_ns: WAIT_NS.swap(0, Ordering::Relaxed),
+            sets_ns: SETS_NS.swap(0, Ordering::Relaxed),
+            spans,
+        }
+    }
+}
+/// Starts a pass's device timing: two queries, reset and the first written. None when not
+/// timing this device.
+///
+/// # Safety
+/// `commands` is being recorded on `device`.
+unsafe fn stamp_begin(device: &ash::Device, commands: vk::CommandBuffer, steps: usize) -> Option<u32> {
+    if !timing::on() {
+        return None;
+    }
+    timing::PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    timing::STEPS.fetch_add(steps as u64, std::sync::atomic::Ordering::Relaxed);
+    let mut stamps = timing::STAMPS.lock().ok()?;
+    let s = stamps.as_mut().filter(|s| s.device == device.handle())?;
+    let slot = s.next;
+    s.next = (s.next + 2) % timing::SLOTS;
+    // SAFETY: the caller's contract; the pool belongs to this device.
+    unsafe {
+        device.cmd_reset_query_pool(commands, s.pool, slot, 2);
+        device.cmd_write_timestamp(commands, vk::PipelineStageFlags::TOP_OF_PIPE, s.pool, slot);
+    }
+    Some(slot)
+}
+/// # Safety
+/// As `stamp_begin`, with its slot.
+unsafe fn stamp_end(device: &ash::Device, commands: vk::CommandBuffer, slot: Option<u32>) {
+    let Some(slot) = slot else { return };
+    let Ok(stamps) = timing::STAMPS.lock() else { return };
+    if let Some(s) = stamps.as_ref() {
+        // SAFETY: the caller's contract.
+        unsafe {
+            device.cmd_write_timestamp(commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, s.pool, slot + 1)
+        };
+    }
+}
+/// Reads a finished pass's two timestamps into the spans.
+fn stamp_read(device: &ash::Device, slot: Option<u32>) {
+    let Some(slot) = slot else { return };
+    let Ok(mut stamps) = timing::STAMPS.lock() else { return };
+    let Some(s) = stamps.as_mut() else { return };
+    let mut ticks = [0u64; 2];
+    // SAFETY: the pass has completed, so both queries are written.
+    let read = unsafe {
+        device.get_query_pool_results(s.pool, slot, &mut ticks, vk::QueryResultFlags::TYPE_64)
+    };
+    if read.is_ok() {
+        s.spans.push((ticks[0], ticks[1]));
+    }
+}
 /// A pass started by `Gpu::pass_begin`, which the device may still be running.
 pub struct Passing {
     pending: Option<(
@@ -201,6 +397,8 @@ pub struct Passing {
     )>,
     /// The command pool its buffer came from (the side queue's, or the main one).
     pool: Option<vk::CommandPool>,
+    /// Its timing queries, when measuring (`timing`).
+    stamp: Option<u32>,
 }
 /// A timeline semaphore (`Gpu::timeline`): passes wait for and signal its values.
 pub struct Timeline {
@@ -255,11 +453,16 @@ impl Passing {
         // SAFETY: the fence, command buffer and sets were made for this pass; after the
         // wait the device no longer uses them. The pools are used under `turn`.
         unsafe {
+            let since = std::time::Instant::now();
             let waited = core.device.wait_for_fences(&[fence], true, u64::MAX);
+            if timing::on() {
+                timing::add(&timing::WAIT_NS, since);
+            }
             if waited.is_err() {
                 let _ = core.device.device_wait_idle();
             }
             if waited.is_ok() {
+                stamp_read(&core.device, self.stamp.take());
                 core.recycle(fence);
             } else {
                 core.device.destroy_fence(fence, None);
@@ -267,9 +470,7 @@ impl Passing {
             let _turn = core.turn.lock();
             core.device
                 .free_command_buffers(self.pool.unwrap_or(core.pool), &[commands]);
-            if !sets.is_empty() {
-                let _ = core.device.free_descriptor_sets(core.descriptors, &sets);
-            }
+            core.release_sets(&sets);
             waited.map_err(|_| "gpu_failed")
         }
     }
@@ -290,6 +491,10 @@ impl Staged {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // Its kept descriptor sets are never bound again (freed by the next pass, under `turn`).
+        if let Ok(mut cache) = self.core.sets.lock() {
+            cache.forget(self.id);
+        }
         // SAFETY: the buffer is unused once its last user dropped; passes wait before return.
         unsafe {
             self.core.device.destroy_buffer(self.buffer, None);
@@ -719,6 +924,7 @@ impl Gpu {
                     side,
                     families,
                     turn: std::sync::Mutex::new(()),
+                    sets: std::sync::Mutex::new(SetCache::default()),
                     fences: std::sync::Mutex::new(Vec::new()),
                     pipeline_cache: std::sync::Mutex::new(vk::PipelineCache::null()),
                 }),
@@ -786,6 +992,7 @@ impl Gpu {
             };
             let out = Buffer {
                 core: core.clone(),
+                id: NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 buffer,
                 memory,
                 bytes,
@@ -1350,6 +1557,14 @@ impl Gpu {
         &self,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<(), &'static str> {
+        self.run_locked_from(None, record)
+    }
+    /// `run_locked`, counting host time from `host` (when timing) to the submission.
+    fn run_locked_from(
+        &self,
+        host: Option<std::time::Instant>,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(), &'static str> {
         let core = &self.core;
         // SAFETY: the command buffer is recorded, submitted and freed here, and the wait
         // keeps every referenced object alive until the device is done with it.
@@ -1368,7 +1583,9 @@ impl Gpu {
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
+                let stamp = stamp_begin(&core.device, commands[0], 0);
                 record(&core.device, commands[0]);
+                stamp_end(&core.device, commands[0], stamp);
                 core.device.end_command_buffer(commands[0])?;
                 let fence = core.fence()?;
                 let submitted = core.device.queue_submit(
@@ -1376,12 +1593,20 @@ impl Gpu {
                     &[vk::SubmitInfo::default().command_buffers(&commands)],
                     fence,
                 );
+                if let Some(since) = host {
+                    timing::add(&timing::HOST_NS, since);
+                }
+                let since = std::time::Instant::now();
                 let waited =
                     submitted.and_then(|()| core.device.wait_for_fences(&[fence], true, u64::MAX));
+                if timing::on() {
+                    timing::add(&timing::WAIT_NS, since);
+                }
                 if waited.is_err() {
                     let _ = core.device.device_wait_idle();
                     core.device.destroy_fence(fence, None);
                 } else {
+                    stamp_read(&core.device, stamp);
                     core.recycle(fence);
                 }
                 waited
@@ -1570,19 +1795,21 @@ impl Gpu {
     /// reads or writes). Missing entries mean a barrier, as in `pass`.
     pub fn pass_with(&self, steps: &[Step], independent: &[bool]) -> Result<(), &'static str> {
         let core = &self.core;
+        let host = timing::on().then(std::time::Instant::now);
         let _turn = core.turn.lock().map_err(|_| "gpu_failed")?;
         let mut sets = Vec::with_capacity(steps.len());
         let result = self.sets_for(steps, &mut sets).and_then(|()| {
-            self.run_locked(|device, commands| {
+            self.run_locked_from(host, |device, commands| {
+                if timing::on() {
+                    timing::STEPS.fetch_add(steps.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 // SAFETY: the sets were made for these steps, whose buffers are alive.
                 unsafe { record_steps(device, commands, steps, &sets, independent, false) }
             })
         });
         if !sets.is_empty() {
             // SAFETY: the pass has finished (or never started), so the sets are unused.
-            unsafe {
-                let _ = core.device.free_descriptor_sets(core.descriptors, &sets);
-            }
+            unsafe { core.release_sets(&sets) };
         }
         result
     }
@@ -1646,9 +1873,7 @@ impl Gpu {
         });
         // SAFETY: the pass has finished (or never started), so the sets and pool are unused.
         unsafe {
-            if !sets.is_empty() {
-                let _ = core.device.free_descriptor_sets(core.descriptors, &sets);
-            }
+            core.release_sets(&sets);
             core.device.destroy_query_pool(pool, None);
         }
         read?;
@@ -1656,6 +1881,31 @@ impl Gpu {
             .windows(2)
             .map(|w| w[1].saturating_sub(w[0]) as f64 * f64::from(period))
             .collect())
+    }
+    /// Starts measuring driver overhead on this device (`timing`); for benchmarks.
+    pub fn timing_start(&self) -> Result<(), &'static str> {
+        let core = &self.core;
+        // SAFETY: plain queries of the device this core owns; the pool lives until exit.
+        let (period, pool) = unsafe {
+            let period = core.instance.get_physical_device_properties(core.physical).limits.timestamp_period;
+            let pool = core.device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(timing::SLOTS),
+                None,
+            );
+            (period, check(pool, "gpu_failed")?)
+        };
+        *timing::STAMPS.lock().map_err(|_| "gpu_failed")? = Some(timing::Stamps {
+            device: core.device.handle(),
+            pool,
+            next: 0,
+            period: f64::from(period),
+            spans: Vec::new(),
+        });
+        timing::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = timing::take();
+        Ok(())
     }
     /// Whether `open_side` found a second compute queue.
     pub fn has_side(&self) -> bool {
@@ -1699,14 +1949,13 @@ impl Gpu {
             (true, Some((_, q, p))) => (*q, *p),
             (true, None) => return Err("gpu_unsupported"),
         };
+        let host = timing::on().then(std::time::Instant::now);
         let _turn = core.turn.lock().map_err(|_| "gpu_failed")?;
         let mut sets = Vec::with_capacity(steps.len());
         let free = |sets: &[vk::DescriptorSet]| {
             if !sets.is_empty() {
                 // SAFETY: nothing was submitted with these sets.
-                unsafe {
-                    let _ = core.device.free_descriptor_sets(core.descriptors, sets);
-                }
+                unsafe { core.release_sets(sets) };
             }
         };
         if let Err(e) = self.sets_for(steps, &mut sets) {
@@ -1737,7 +1986,9 @@ impl Gpu {
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
+                let stamp = stamp_begin(&core.device, commands, steps.len());
                 record_steps(&core.device, commands, steps, &sets, independent, true);
+                stamp_end(&core.device, commands, stamp);
                 core.device.end_command_buffer(commands)?;
                 let fence = core.fence()?;
                 let one = [commands];
@@ -1754,12 +2005,16 @@ impl Gpu {
                     core.recycle(fence);
                     return Err(e);
                 }
-                Ok(fence)
+                if let Some(since) = host {
+                    timing::add(&timing::HOST_NS, since);
+                }
+                Ok((fence, stamp))
             })();
             match submitted {
-                Ok(fence) => Ok(Passing {
+                Ok((fence, stamp)) => Ok(Passing {
                     pending: Some((core.clone(), commands, fence, sets)),
                     pool: Some(pool),
+                    stamp,
                 }),
                 Err(_) => {
                     core.device.free_command_buffers(pool, &[commands]);
@@ -1784,14 +2039,13 @@ impl Gpu {
         independent: &[bool],
     ) -> Result<Passing, &'static str> {
         let core = &self.core;
+        let host = timing::on().then(std::time::Instant::now);
         let _turn = core.turn.lock().map_err(|_| "gpu_failed")?;
         let mut sets = Vec::with_capacity(steps.len());
         let free = |sets: &[vk::DescriptorSet]| {
             if !sets.is_empty() {
                 // SAFETY: nothing was submitted with these sets.
-                unsafe {
-                    let _ = core.device.free_descriptor_sets(core.descriptors, sets);
-                }
+                unsafe { core.release_sets(sets) };
             }
         };
         if let Err(e) = self.sets_for(steps, &mut sets) {
@@ -1818,7 +2072,9 @@ impl Gpu {
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
+                let stamp = stamp_begin(&core.device, commands, steps.len());
                 record_steps(&core.device, commands, steps, &sets, independent, true);
+                stamp_end(&core.device, commands, stamp);
                 core.device.end_command_buffer(commands)?;
                 let fence = core.fence()?;
                 let one = [commands];
@@ -1830,12 +2086,16 @@ impl Gpu {
                     core.recycle(fence);
                     return Err(e);
                 }
-                Ok(fence)
+                if let Some(since) = host {
+                    timing::add(&timing::HOST_NS, since);
+                }
+                Ok((fence, stamp))
             })();
             match submitted {
-                Ok(fence) => Ok(Passing {
+                Ok((fence, stamp)) => Ok(Passing {
                     pending: Some((core.clone(), commands, fence, sets)),
                     pool: None,
+                    stamp,
                 }),
                 Err(_) => {
                     core.device.free_command_buffers(core.pool, &[commands]);
@@ -1852,12 +2112,45 @@ impl Gpu {
         steps: &[Step],
         sets: &mut Vec<vk::DescriptorSet>,
     ) -> Result<(), &'static str> {
+        let since = timing::on().then(std::time::Instant::now);
+        let result = self.sets_for_untimed(steps, sets);
+        if let Some(since) = since {
+            timing::add(&timing::SETS_NS, since);
+        }
+        result
+    }
+    fn sets_for_untimed(
+        &self,
+        steps: &[Step],
+        sets: &mut Vec<vk::DescriptorSet>,
+    ) -> Result<(), &'static str> {
         let core = &self.core;
+        let mut cache = core.sets.lock().map_err(|_| "gpu_failed")?;
+        if !cache.retired.is_empty() {
+            // SAFETY: under `turn`; no pass binds a dropped buffer's sets.
+            let _ = unsafe { core.device.free_descriptor_sets(core.descriptors, &cache.retired) };
+            cache.retired.clear();
+        }
+        let keep = !*FRESH_SETS;
         for step in steps {
             if step.buffers.len() != step.kernel.bindings
                 || step.constants.len() != step.kernel.constants
             {
                 return Err("gpu_kernel");
+            }
+            let n = step.buffers.len();
+            let key = (keep && (1..=KEPT_BINDINGS).contains(&n)).then(|| {
+                let mut ids = [0u64; KEPT_BINDINGS];
+                for (id, buffer) in ids.iter_mut().zip(step.buffers) {
+                    *id = buffer.id;
+                }
+                (n as u8, ids)
+            });
+            if let Some(key) = key
+                && let Some(&set) = cache.sets.get(&key)
+            {
+                sets.push(set);
+                continue;
             }
             let layouts = [step.kernel.set_layout];
             // SAFETY: the caller frees the sets once the device is done with them.
@@ -1892,6 +2185,20 @@ impl Gpu {
                 .collect();
             // SAFETY: the set and every buffer are alive.
             unsafe { core.device.update_descriptor_sets(&writes, &[]) };
+            if let Some(key) = key
+                && cache.sets.len() < KEPT_SETS
+                && cache.descriptors + n <= KEPT_DESCRIPTORS
+            {
+                cache.sets.insert(key, set);
+                cache.kept.insert(set);
+                cache.descriptors += n;
+                for id in &key.1[..n] {
+                    let list = cache.by_buffer.entry(*id).or_default();
+                    if !list.contains(&key) {
+                        list.push(key);
+                    }
+                }
+            }
         }
         Ok(())
     }

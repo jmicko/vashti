@@ -443,6 +443,10 @@ pub(crate) fn ollama_drop_in(upstream: SocketAddr) -> String {
 
 fn artifacts(installation: &Installation, executable: Vec<u8>) -> Result<Vec<Artifact>> {
     let mut artifacts = base_artifacts(installation, executable)?;
+    // Kuno's own Intel driver, from inside the executable.
+    for (path, bytes, mode) in crate::gpu_driver::artifacts()? {
+        artifacts.push(Artifact { path: path.into(), bytes, mode });
+    }
     artifacts.extend(native_text_artifacts(
         installation.config.native_text.as_ref(),
     )?);

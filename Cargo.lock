@@ -2797,6 +2797,7 @@ dependencies = [
  "libc",
  "minijinja",
  "minijinja-contrib",
+ "miniz_oxide",
  "rayon",
  "reqwest 0.12.28",
  "serde",

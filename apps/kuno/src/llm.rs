@@ -189,6 +189,9 @@ pub fn run_worker() -> Result<(), &'static str> {
             {
                 let _ = gpu.seed_pipeline_cache(&data);
             }
+            // The driver computes correctly (a known answer) before any request is served.
+            let ops = kuno_llm::ops::Ops::new(&gpu).map_err(|_| "native_load_failed")?;
+            kuno_llm::self_check::self_check(&gpu, &ops)?;
             Ok(gpu)
         });
     // The vision encoder first (its memory before the language model's placement), on the

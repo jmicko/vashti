@@ -16,6 +16,7 @@ pub mod model;
 pub mod ops;
 pub mod quant;
 pub mod sample;
+pub mod self_check;
 pub mod vision;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
