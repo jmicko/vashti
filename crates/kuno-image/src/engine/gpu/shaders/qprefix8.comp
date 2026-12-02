@@ -1,0 +1,52 @@
+// qprefix.comp for the int8 attention (xe2/attend.rs, `Shape::int8`): the cached prefix keys
+// as signed bytes, each key scaled to its largest magnitude (127, as qqk8.comp scales keys),
+// its scale at word 512 + key % 16 of the chunk; values as in qprefix.comp. Sixteen
+// invocations (8 channels each) are one key.
+// Dispatch: x = rows * 16 / 64 (rounded up), y = heads.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Keys { uvec4 k[]; };
+layout(set = 0, binding = 1) readonly buffer Values { f16vec4 vs[]; };
+layout(set = 0, binding = 2) writeonly buffer KeyStream { uint ks[]; };
+layout(set = 0, binding = 3) writeonly buffer ValueStream { float16_t vh[]; };
+layout(push_constant) uniform Constants { uint count; uint base; uint stride; uint capacity; } p;
+
+uint bytes(vec4 x) {
+    ivec4 c = ivec4(clamp(roundEven(x), -128.0, 127.0));
+    return uint(c.x & 255) | uint(c.y & 255) << 8 | uint(c.z & 255) << 16 | uint(c.w & 255) << 24;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint head = gl_GlobalInvocationID.y;
+    uint row = index >> 4, part = index & 15;
+    // Whole keys only: the count's last group of 16 is complete or absent.
+    bool live = row < p.count;
+    uint from = (head * p.capacity + row) * 16 + part;
+    uvec4 w = live ? k[from] : uvec4(0);
+    vec4 lo = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+    vec4 hi = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+    vec4 m = max(abs(lo), abs(hi));
+    float top = max(max(m.x, m.y), max(m.z, m.w));
+    float scale = max(subgroupClusteredMax(top, 16), 1e-30) / 127.0;
+    if (!live) return;
+    uint key = p.base + row;
+    uint chunk = head * (p.stride >> 4) + (key >> 4);
+    // Keys: chunk of 2048 words; channel block part/4 (32 channels) at 64 words... in uvec2
+    // units: chunk * 1024 + (part / 4) * 64 + key % 16 * 4 + part % 4.
+    uint at2 = chunk * 1024 + (part >> 2) * 64 + (key & 15) * 4 + (part & 3);
+    ks[at2 * 2] = bytes(lo / scale);
+    ks[at2 * 2 + 1] = bytes(hi / scale);
+    if (part == 0) ks[chunk * 2048 + 512 + (key & 15)] = floatBitsToUint(scale);
+    f16vec4 a = vs[from * 2], b = vs[from * 2 + 1];
+    uint at = chunk * 4096 + 2048 + part * 8 * 16 + (key & 15);
+    for (uint e = 0; e < 4; e++) {
+        vh[at + e * 16] = a[e];
+        vh[at + (4 + e) * 16] = b[e];
+    }
+}

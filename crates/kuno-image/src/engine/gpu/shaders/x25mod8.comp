@@ -1,0 +1,38 @@
+// Qwen Image 2512 modulation from INT8 rows in the rotated basis: `rows` outputs of
+// `[rows][3072]` signed bytes times `t` (rotated the same way), each times its row's scale,
+// plus bias, at `out[first + row]`. One subgroup per row. Dispatch: x = rows / 16.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "x25common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Weight { uvec4 w[]; };
+layout(set = 0, binding = 1) readonly buffer RowScales { float scales[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float bias[]; };
+layout(set = 0, binding = 3) readonly buffer Time { vec4 t[]; };
+layout(set = 0, binding = 4) writeonly buffer Out { float out_[]; };
+layout(push_constant) uniform Constants { uint rows; uint first; } p;
+shared vec4 tm[DIM4];
+
+vec4 widen8(uint word) {
+    return vec4(ivec4(int(word << 24) >> 24, int(word << 16) >> 24, int(word << 8) >> 24,
+                      int(word) >> 24));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    for (uint i = lane; i < DIM4; i += 256) tm[i] = t[i];
+    barrier();
+    uint row = gl_WorkGroupID.x * 16 + gl_SubgroupID;
+    uint sl = gl_SubgroupInvocationID;
+    if (row >= p.rows) return;
+    float sum = 0.0;
+    for (uint k = sl; k < DIM / 16; k += 16) {
+        uvec4 b = w[row * (DIM / 16) + k];
+        uint c = k * 4;
+        sum += dot(widen8(b.x), tm[c]) + dot(widen8(b.y), tm[c + 1]) +
+               dot(widen8(b.z), tm[c + 2]) + dot(widen8(b.w), tm[c + 3]);
+    }
+    sum = subgroupAdd(sum);
+    if (sl == 0) out_[p.first + row] = sum * scales[row] + bias[row];
+}

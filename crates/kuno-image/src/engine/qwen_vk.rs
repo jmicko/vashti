@@ -112,7 +112,7 @@ impl Layer {
                         file.i8_part_into(&tensor, &[per_part, columns], 0, to)
                     })
             })?;
-            gpu.place(&staged, false)
+            gpu.place(&staged)
         };
         let mut vectors = Vec::with_capacity(VECTORS);
         vectors.extend(file.floats(&name("attn.norm_q.weight"), &[HEAD])?);

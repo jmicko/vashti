@@ -1,6 +1,6 @@
 //! MiniMax H3 video decoder on the GPU. Same model as `video_vae` (the CPU reference), run
 //! with the Vulkan kernels in `gpu`: half-precision operands, f32 accumulation, and the
-//! residual stream kept in f32. On an Intel Xe2 card with Level Zero the heavy kernels run
+//! residual stream kept in f32. On an Intel Xe2 card with Kuno's Mesa the heavy kernels run
 //! as the engine's own machine code instead: the linear layers (`xe2::int8`, half-float
 //! form), attention (`xe2::attend`, using half of its 128-channel heads) with its operand
 //! split and merge (`xe2::heads`, `xe2::merge`), and the residual updates with the norms
@@ -20,11 +20,7 @@ use super::{
         DIM, EXTRA, HEAD, HEADS, INNER, LATENT_CHANNELS, LAYERS, PAIRS, PIXELS, REGISTERS, linear,
         rotary, unpatchify_biased,
     },
-    xe2::{
-        self, attend, heads, int8,
-        level_zero::{self, LevelZero},
-        merge, norm,
-    },
+    xe2::{attend, heads, int8, merge, norm},
 };
 
 /// Offsets of one layer's small vectors inside its f32 vector buffer.
@@ -63,10 +59,10 @@ const W2: usize = 3;
 const PROJECT: usize = 4;
 
 /// A half-float weight matrix on the GPU: plain rows for the shader, or the machine-code
-/// product's stream layout together with its Level Zero mapping.
+/// product's stream layout.
 struct Matrix {
     buffer: Buffer,
-    stream: Option<level_zero::Memory>,
+    streamed: bool,
 }
 struct Layer {
     qkv: Matrix,
@@ -76,8 +72,8 @@ struct Layer {
     vectors: Matrix,
 }
 struct Kernels {
-    /// Present when the linear layers can run as our own machine code.
-    fast: Option<LevelZero>,
+    /// Whether the linear layers run as our own machine code.
+    fast: bool,
     gemm: Kernel,
     gemm16: Kernel,
     mix: Kernel,
@@ -91,7 +87,7 @@ struct Kernels {
 struct Work {
     /// Latent width, height and frames.
     shape: (usize, usize, usize),
-    /// The machine-code kernels for this token count and the buffers as they see them.
+    /// The machine-code kernels for this token count and their own buffers.
     fast: Option<Fast>,
     stream: Buffer,
     /// Rotary turns of the shape's positions.
@@ -112,53 +108,41 @@ struct Scratch {
     mixed: Buffer,
 }
 struct Fast {
-    stream: level_zero::Memory,
-    half: level_zero::Memory,
-    wide: level_zero::Memory,
     /// The feed-forward's activation, between its two products.
-    inner: level_zero::Memory,
-    _inner: Buffer,
+    inner: Buffer,
     /// The products; the first feed-forward one with its activation (four arguments).
-    products: [(level_zero::Kernel, [u32; 3]); 5],
+    products: [(Kernel, [u32; 3]); 5],
     /// The first layer's input norm.
-    enter: level_zero::Kernel,
+    enter: Kernel,
     /// The residual update after attention with the feed-forward's input norm.
-    middle: level_zero::Kernel,
+    middle: Kernel,
     /// The update after the feed-forward with the next layer's input norm, and without a
     /// norm for the last layer.
-    next: level_zero::Kernel,
-    leave: level_zero::Kernel,
+    next: Kernel,
+    leave: Kernel,
     /// Attention: queries, keys and values (with the rotary table behind them), mixed
     /// values and weight sums; the kernels that write the first two and read the last two.
-    split: (level_zero::Kernel, [u32; 3]),
-    merge: level_zero::Kernel,
-    attend: (level_zero::Kernel, [u32; 3]),
-    streams: [level_zero::Memory; 4],
-    _attention: [Buffer; 4],
+    split: (Kernel, [u32; 3]),
+    merge: Kernel,
+    attend: (Kernel, [u32; 3]),
+    streams: [Buffer; 4],
 }
-/// A residual-and-norm kernel over every token row.
+/// A residual-and-norm kernel over every token row (stream, wide, vectors, half).
 fn rows<'a>(
-    machine: &'a LevelZero,
-    shared: &'a Fast,
-    kernel: &'a level_zero::Kernel,
-    vectors: &'a level_zero::Memory,
+    kernel: &'a Kernel,
+    buffers: [&'a Buffer; 4],
     padded: usize,
 ) -> Call<'a> {
     Call::Product {
-        fast: machine,
         kernel,
-        memory: vec![&shared.stream, &shared.wide, vectors, &shared.half],
+        buffers: buffers.to_vec(),
         groups: norm::Shape::groups(padded),
     }
 }
-fn product(
-    fast: &LevelZero,
-    tokens: usize,
-    which: usize,
-) -> Result<(level_zero::Kernel, [u32; 3]), &'static str> {
+fn product(gpu: &Gpu, tokens: usize, which: usize) -> Result<(Kernel, [u32; 3]), &'static str> {
     let (rows, columns) = PRODUCTS[which];
     let shape = int8::Shape::half(tokens, rows, columns).ok_or("gpu_unsupported")?;
-    Ok((fast_kernel(fast, &shape)?, shape.groups(rows)))
+    Ok((fast_kernel(gpu, &shape)?, shape.groups(rows)))
 }
 /// One layer's weights in host memory.
 struct LayerHost {
@@ -192,12 +176,9 @@ impl Host {
         let file = Safetensors::open(path)?;
         file.metadata("minimax_h3_video_vae")
             .ok_or("model_file_invalid")?;
-        let fast = (machine && gpu.shares())
-            .then(|| LevelZero::open().ok())
-            .flatten()
-            .filter(|fast| product(fast, TILE, OUT).is_ok());
-        super::dit_gpu::self_check(gpu, fast.as_ref())?;
-        let streamed = fast.is_some();
+        let fast = machine && gpu.has_native() && product(gpu, TILE, OUT).is_ok();
+        super::dit_gpu::self_check(gpu, fast)?;
+        let streamed = fast;
         let matrix = |name: &str, which: usize| {
             let (rows, columns) = PRODUCTS[which];
             if !streamed {
@@ -325,17 +306,9 @@ impl GpuVideoDecoder {
     pub fn place(host: std::sync::Arc<Host>) -> Result<Self, &'static str> {
         let gpu = &host.gpu;
         let matrix = |staged: &Staged| -> Result<Matrix, &'static str> {
-            let Some(fast) = &host.kernels.fast else {
-                return Ok(Matrix {
-                    buffer: gpu.place(staged, false)?,
-                    stream: None,
-                });
-            };
-            let buffer = gpu.place(staged, true)?;
-            let stream = fast.import(&gpu.export(&buffer)?, staged.bytes())?;
             Ok(Matrix {
-                buffer,
-                stream: Some(stream),
+                buffer: gpu.place(staged)?,
+                streamed: host.kernels.fast,
             })
         };
         let layers: Result<Vec<Layer>, &'static str> = host
@@ -353,7 +326,7 @@ impl GpuVideoDecoder {
             .collect();
         Ok(Self {
             layers: layers?,
-            tail: gpu.place(&host.tail, false)?,
+            tail: gpu.place(&host.tail)?,
             project: matrix(&host.project)?,
             work: std::sync::Mutex::new(None),
             host,
@@ -416,22 +389,15 @@ impl GpuVideoDecoder {
             let stream_bytes = (padded * DIM) as u64 * 4;
             let half_bytes = (padded * INNER * 2 + int8::SLACK) as u64;
             let wide_bytes = (padded * INNER * 2) as u64 * 4;
-            let (stream, half, wide) = match &k.fast {
-                Some(_) => (
-                    gpu.shared(stream_bytes)?,
-                    gpu.shared(half_bytes)?,
-                    gpu.shared(wide_bytes)?,
-                ),
-                None => (
-                    gpu.buffer(stream_bytes)?,
-                    gpu.buffer(half_bytes)?,
-                    gpu.buffer(wide_bytes)?,
-                ),
-            };
-            let fast = match &k.fast {
-                Some(fast) => {
+            let (stream, half, wide) = (
+                gpu.buffer(stream_bytes)?,
+                gpu.buffer(half_bytes)?,
+                gpu.buffer(wide_bytes)?,
+            );
+            let fast = match k.fast {
+                true => {
                     let inner_bytes = (padded * INNER * 2 + int8::SLACK) as u64;
-                    let inner = gpu.shared(inner_bytes)?;
+                    let inner = gpu.buffer(inner_bytes)?;
                     let gated =
                         int8::Shape::gated(padded, W1_BIAS as u32).ok_or("gpu_unsupported")?;
                     let glue = |update: Option<(usize, usize)>, weight: Option<usize>| {
@@ -440,7 +406,7 @@ impl GpuVideoDecoder {
                             update: update.map(|(scale, shift)| (scale as u32, shift as u32)),
                             norm: weight.map(|weight| weight as u32),
                         };
-                        xe2::load(fast, &norm::kernel(&shape), 4)
+                        gpu.native(&norm::kernel(&shape), 4, 1)
                     };
                     let tiles = HEADS * padded / attend::TILE;
                     let table = heads::rotary_table(&rotary(width, height, frames), padded);
@@ -453,13 +419,12 @@ impl GpuVideoDecoder {
                     ]
                     .map(|bytes| bytes as u64);
                     let attention = [
-                        gpu.shared(sizes[0])?,
-                        gpu.shared(sizes[1])?,
-                        gpu.shared(sizes[2])?,
-                        gpu.shared(sizes[3])?,
+                        gpu.buffer(sizes[0])?,
+                        gpu.buffer(sizes[1])?,
+                        gpu.buffer(sizes[2])?,
+                        gpu.buffer(sizes[3])?,
                     ];
                     gpu.upload(&attention[1], table_first as u64, bytes_of(&table))?;
-                    let import = |i: usize| fast.import(&gpu.export(&attention[i])?, sizes[i]);
                     let split = heads::Shape {
                         padded: np,
                         bias_first: QKV_BIAS as u32,
@@ -474,30 +439,25 @@ impl GpuVideoDecoder {
                     };
                     Some(Fast {
                         split: (
-                            xe2::load(fast, &heads::kernel(&split), 4)?,
+                            gpu.native(&heads::kernel(&split), 4, 1)?,
                             split.groups(HEADS),
                         ),
-                        merge: xe2::load(fast, &merge::kernel(np, HEADS as u32), 3)?,
+                        merge: gpu.native(&merge::kernel(np, HEADS as u32), 3, 1)?,
                         attend: (
-                            xe2::load(fast, &attend::kernel(&shape), 4)?,
+                            gpu.native(&attend::kernel(&shape), 4, 1)?,
                             shape.groups(HEADS),
                         ),
-                        streams: [import(0)?, import(1)?, import(2)?, import(3)?],
-                        _attention: attention,
-                        stream: fast.import(&gpu.export(&stream)?, stream_bytes)?,
-                        half: fast.import(&gpu.export(&half)?, half_bytes)?,
-                        wide: fast.import(&gpu.export(&wide)?, wide_bytes)?,
-                        inner: fast.import(&gpu.export(&inner)?, inner_bytes)?,
-                        _inner: inner,
+                        streams: attention,
+                        inner,
                         products: [
-                            product(fast, padded, QKV)?,
-                            product(fast, padded, OUT)?,
+                            product(gpu, padded, QKV)?,
+                            product(gpu, padded, OUT)?,
                             (
-                                xe2::load(fast, &int8::kernel(&gated), 4)?,
+                                gpu.native(&int8::kernel(&gated), 4, 1)?,
                                 gated.groups(INNER * 2),
                             ),
-                            product(fast, padded, W2)?,
-                            product(fast, padded, PROJECT)?,
+                            product(gpu, padded, W2)?,
+                            product(gpu, padded, PROJECT)?,
                         ],
                         enter: glue(None, Some(NORM1))?,
                         middle: glue(Some((SCALE1, SHIFT1)), Some(NORM2))?,
@@ -505,7 +465,7 @@ impl GpuVideoDecoder {
                         leave: glue(Some((SCALE2, SHIFT2)), None)?,
                     })
                 }
-                None => None,
+                false => None,
             };
             let scratch = match &fast {
                 Some(_) => None,
@@ -567,12 +527,11 @@ impl GpuVideoDecoder {
         }
         let gemm = tied(|weight, which| {
             let (rows, columns) = PRODUCTS[which];
-            if let (Some(machine), Some(shared), Some(weights)) = (&k.fast, fast, &weight.stream) {
+            if let (Some(shared), true) = (fast, weight.streamed) {
                 let (kernel, groups) = &shared.products[which];
                 return vec![Call::Product {
-                    fast: machine,
                     kernel,
-                    memory: vec![&shared.half, weights, &shared.wide],
+                    buffers: vec![half, &weight.buffer, wide],
                     groups: *groups,
                 }];
             }
@@ -598,13 +557,13 @@ impl GpuVideoDecoder {
         for (index, layer) in self.layers.iter().enumerate() {
             let v = &layer.vectors.buffer;
             // With machine code, the previous layer's last kernel has written this input.
-            let machine = match (&k.fast, fast, &layer.vectors.stream) {
-                (Some(machine), Some(shared), Some(vectors)) => Some((machine, shared, vectors)),
+            let machine = match (fast, layer.vectors.streamed) {
+                (Some(shared), true) => Some((shared, v)),
                 _ => None,
             };
             match machine {
-                Some((machine, shared, vectors)) if index == 0 => {
-                    steps.push(rows(machine, shared, &shared.enter, vectors, padded));
+                Some((shared, vectors)) if index == 0 => {
+                    steps.push(rows(&shared.enter, [stream, wide, vectors, half], padded));
                 }
                 Some(_) => {}
                 None => steps.push(shader(
@@ -616,24 +575,21 @@ impl GpuVideoDecoder {
             }
             steps.extend(gemm(&layer.qkv, QKV));
             match (machine, scratch) {
-                (Some((machine, shared, vectors)), _) => {
+                (Some((shared, vectors)), _) => {
                     let [query, key, mixed, sums] = &shared.streams;
                     steps.push(Call::Product {
-                        fast: machine,
                         kernel: &shared.split.0,
-                        memory: vec![&shared.wide, vectors, query, key],
+                        buffers: vec![wide, vectors, query, key],
                         groups: shared.split.1,
                     });
                     steps.push(Call::Product {
-                        fast: machine,
                         kernel: &shared.attend.0,
-                        memory: shared.streams.iter().collect(),
+                        buffers: shared.streams.iter().collect(),
                         groups: shared.attend.1,
                     });
                     steps.push(Call::Product {
-                        fast: machine,
                         kernel: &shared.merge,
-                        memory: vec![mixed, sums, &shared.half],
+                        buffers: vec![mixed, sums, half],
                         groups: merge::groups(padded, HEADS),
                     });
                 }
@@ -698,7 +654,7 @@ impl GpuVideoDecoder {
                 (None, None) => return Err("gpu_failed"),
             }
             steps.extend(gemm(&layer.out, OUT));
-            let Some((machine, shared, vectors)) = machine else {
+            let Some((shared, vectors)) = machine else {
                 steps.push(shader(
                     &k.residual,
                     vec![stream, wide, v],
@@ -727,19 +683,18 @@ impl GpuVideoDecoder {
                 ));
                 continue;
             };
-            steps.push(rows(machine, shared, &shared.middle, vectors, padded));
-            let (Some(w1), Some(w2)) = (&layer.w1.stream, &layer.w2.stream) else {
+            steps.push(rows(&shared.middle, [stream, wide, vectors, half], padded));
+            if !(layer.w1.streamed && layer.w2.streamed) {
                 return Err("gpu_failed");
-            };
-            for (which, memory) in [
-                (W1, vec![&shared.half, w1, &shared.inner, vectors]),
-                (W2, vec![&shared.inner, w2, &shared.wide]),
+            }
+            for (which, buffers) in [
+                (W1, vec![half, &layer.w1.buffer, &shared.inner, vectors]),
+                (W2, vec![&shared.inner, &layer.w2.buffer, wide]),
             ] {
                 let (kernel, groups) = &shared.products[which];
                 steps.push(Call::Product {
-                    fast: machine,
                     kernel,
-                    memory,
+                    buffers,
                     groups: *groups,
                 });
             }
@@ -748,7 +703,7 @@ impl GpuVideoDecoder {
             } else {
                 &shared.leave
             };
-            steps.push(rows(machine, shared, after, vectors, padded));
+            steps.push(rows(after, [stream, wide, vectors, half], padded));
         }
         steps.push(shader(
             &k.norm,
@@ -812,7 +767,10 @@ impl GpuVideoDecoder {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::gpu::{Select, floats},
+        super::{
+            gpu::{Select, floats},
+            xe2::launch,
+        },
         *,
     };
 
@@ -831,11 +789,10 @@ mod tests {
     /// The machine-code half-float product against the shader on the same random operands,
     /// at the decoder's two largest shapes; the second round makes every weight subnormal.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU with Kuno's Mesa"]
     fn machine_code_product_matches_shader() {
         use super::super::gpu::Step;
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
         let gemm16 = gpu.gemm16().unwrap();
         let tokens = 1920;
         for (rows, columns, tiny) in [
@@ -916,24 +873,23 @@ mod tests {
             let mut weights = vec![0u8; weight.len() + int8::SLACK];
             int8::weight_stream(&weight, rows, bytes, &mut weights);
             let (stream_input, stream_weight, sums) = (
-                gpu.shared(streamed.len() as u64).unwrap(),
-                gpu.shared(weights.len() as u64).unwrap(),
-                gpu.shared(sums_size).unwrap(),
+                gpu.buffer(streamed.len() as u64).unwrap(),
+                gpu.buffer(weights.len() as u64).unwrap(),
+                gpu.buffer(sums_size).unwrap(),
             );
             gpu.upload(&stream_input, 0, &streamed).unwrap();
             gpu.upload(&stream_weight, 0, &weights).unwrap();
-            let import = |buffer: &Buffer| {
-                fast.import(&gpu.export(buffer).unwrap(), buffer.bytes())
-                    .unwrap()
-            };
+            fn import(buffer: &Buffer) -> &Buffer {
+            buffer
+        }
             let memory = [import(&stream_input), import(&stream_weight), import(&sums)];
-            let memory: Vec<_> = memory.iter().collect();
+            let memory: Vec<&Buffer> = memory.to_vec();
             let shape = int8::Shape::half(tokens, rows, columns).unwrap();
-            let kernel = fast_kernel(&fast, &shape).unwrap();
+            let kernel = fast_kernel(&gpu, &shape).unwrap();
             let mut ms = f64::MAX;
             for _ in 0..8 {
                 let started = std::time::Instant::now();
-                fast.launch(&kernel, &memory, shape.groups(rows)).unwrap();
+                launch(&gpu, &kernel, &memory, shape.groups(rows)).unwrap();
                 ms = ms.min(started.elapsed().as_secs_f64() * 1e3);
             }
             let got = floats(&gpu.download(&sums, 0, sums_size as usize).unwrap());
@@ -952,11 +908,10 @@ mod tests {
     /// The first feed-forward product with its activation folded in, against the product
     /// shader followed by the gate shader on the same random operands.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU with Kuno's Mesa"]
     fn gated_product_matches_shaders() {
         use super::super::{gpu::Step, safetensors::widen, xe2};
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
         let gemm16 = gpu.gemm16().unwrap();
         let gate = gpu.kernel(shaders::GATE, 3, 3, None).unwrap();
         let (tokens, rows, columns) = (1920usize, 2 * int8::GATED, DIM);
@@ -976,7 +931,7 @@ mod tests {
         vectors.extend(&bias);
 
         let filled = |bytes: &[u8]| {
-            let buffer = gpu.shared(bytes.len() as u64 + int8::SLACK as u64).unwrap();
+            let buffer = gpu.buffer(bytes.len() as u64 + int8::SLACK as u64).unwrap();
             gpu.upload(&buffer, 0, bytes).unwrap();
             buffer
         };
@@ -1046,25 +1001,24 @@ mod tests {
             filled(bytes_of(&streamed)),
             filled(&weights),
             filled(bytes_of(&ordered_vectors)),
-            gpu.shared(half_bytes as u64).unwrap(),
+            gpu.buffer(half_bytes as u64).unwrap(),
         );
-        let import = |buffer: &Buffer| {
-            fast.import(&gpu.export(buffer).unwrap(), buffer.bytes())
-                .unwrap()
-        };
+        fn import(buffer: &Buffer) -> &Buffer {
+            buffer
+        }
         let memory = [
             import(&stream_input),
             import(&stream_weight),
             import(&out),
             import(&stream_v),
         ];
-        let memory: Vec<_> = memory.iter().collect();
+        let memory: Vec<&Buffer> = memory.to_vec();
         let shape = int8::Shape::gated(tokens, 64).unwrap();
-        let kernel = xe2::load(&fast, &int8::kernel(&shape), 4).unwrap();
+        let kernel = xe2::load(&gpu, &int8::kernel(&shape), 4).unwrap();
         let mut ms = f64::MAX;
         for _ in 0..8 {
             let started = std::time::Instant::now();
-            fast.launch(&kernel, &memory, shape.groups(rows)).unwrap();
+            launch(&gpu, &kernel, &memory, shape.groups(rows)).unwrap();
             ms = ms.min(started.elapsed().as_secs_f64() * 1e3);
         }
         let read = |buffer: &Buffer| -> Vec<f32> {

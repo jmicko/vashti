@@ -271,8 +271,7 @@ mod tests {
                 gpu::{Buffer, Gpu, Select, Step, bytes_of, floats, shaders},
                 safetensors::widen,
             },
-            level_zero::LevelZero,
-            load,
+                        load,
         },
         *,
     };
@@ -294,10 +293,9 @@ mod tests {
 
     /// The kernel against the residual and norm shaders on the same random rows.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU with Kuno's Mesa"]
     fn update_and_norm_match_the_shaders() {
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
         let residual = gpu.kernel(shaders::RESIDUAL, 3, 3, None).unwrap();
         let norm = gpu.kernel(shaders::NORM, 3, 5, None).unwrap();
         let (tokens, padded, row) = (1797usize, 1920usize, ROW as usize);
@@ -322,7 +320,7 @@ mod tests {
         vectors.extend(shift);
         let (stream_bytes, half_bytes) = ((padded * row * 4) as u64, (padded * row * 2) as u64);
         let filled = |values: &[f32]| {
-            let buffer = gpu.shared(values.len() as u64 * 4).unwrap();
+            let buffer = gpu.buffer(values.len() as u64 * 4).unwrap();
             gpu.upload(&buffer, 0, bytes_of(values)).unwrap();
             buffer
         };
@@ -354,27 +352,26 @@ mod tests {
             shader_ms = shader_ms.min(started.elapsed().as_secs_f64() * 1e3);
         }
 
-        let (x, h) = (filled(&start), gpu.shared(half_bytes).unwrap());
-        let import = |buffer: &Buffer| {
-            fast.import(&gpu.export(buffer).unwrap(), buffer.bytes())
-                .unwrap()
-        };
+        let (x, h) = (filled(&start), gpu.buffer(half_bytes).unwrap());
+        fn import(buffer: &Buffer) -> &Buffer {
+            buffer
+        }
         let memory = [import(&x), import(&u), import(&v), import(&h)];
-        let memory: Vec<_> = memory.iter().collect();
+        let memory: Vec<&Buffer> = memory.to_vec();
         let shape = Shape {
             tokens: n,
             update: Some((row as u32, 3 * row as u32)),
             norm: Some(2 * row as u32),
         };
-        let kernel = load(&fast, &kernel(&shape), 4).unwrap();
+        let kernel = load(&gpu, &kernel(&shape), 4).unwrap();
         let groups = Shape::groups(padded);
-        fast.launch(&kernel, &memory, groups).unwrap();
+        launch(&gpu, &kernel, &memory, groups).unwrap();
         let got_stream = floats(&gpu.download(&x, 0, stream_bytes as usize).unwrap());
         let got_half = halves(&gpu.download(&h, 0, half_bytes as usize).unwrap());
         let mut ms = f64::MAX;
         for _ in 0..8 {
             let started = std::time::Instant::now();
-            fast.launch(&kernel, &memory, groups).unwrap();
+            launch(&gpu, &kernel, &memory, groups).unwrap();
             ms = ms.min(started.elapsed().as_secs_f64() * 1e3);
         }
         let (stream_db, half_db) = (

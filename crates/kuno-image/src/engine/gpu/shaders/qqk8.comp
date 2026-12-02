@@ -1,0 +1,84 @@
+// Qwen Image 2.1 attention queries or keys as signed bytes for the int8 attention
+// (xe2/attend.rs, `Shape::int8`): as qqk.comp (unit RMS times a weight, then the rotary
+// turn), then each token scaled to its largest magnitude (127) and rounded. A group is one
+// head's 16-token tile: each subgroup of 16 turns one token's head (lanes are channel
+// pairs), the bytes meet in shared memory in the stream's layout and the group stores the
+// tile's block contiguously. The scales go to the tile's or chunk's word 512 on. Keys past
+// `tokens` are not written (the prefix's keys go there).
+// Dispatch: x = heads, y = padded tokens / 16; `side` is 0 for queries, 1 for keys.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], 4459, 16);
+
+#define SG16 (gl_LocalInvocationIndex >> 4)
+#define LANE16 (gl_LocalInvocationIndex & 15u)
+
+layout(local_size_x = 256) in;
+// Four bf16 values per uvec2.
+layout(set = 0, binding = 0) readonly buffer Sums { uvec2 g[]; };
+layout(set = 0, binding = 1) readonly buffer Vectors { vec4 v[]; };
+layout(set = 0, binding = 2) readonly buffer Rotary { vec4 turn[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { uint o[]; };
+// Offsets are in values and multiples of 4.
+layout(push_constant) uniform Constants {
+    uint tokens;
+    uint stride;
+    uint side;
+    uint weight_first;
+} p;
+const uint DIM4 = 1024;
+shared uint tile[512];
+
+vec4 widen(uvec2 b) {
+    return vec4(uintBitsToFloat(b.x << 16), uintBitsToFloat(b.x & 0xffff0000u),
+                uintBitsToFloat(b.y << 16), uintBitsToFloat(b.y & 0xffff0000u));
+}
+uint bytes(vec4 x) {
+    ivec4 c = ivec4(clamp(roundEven(x), -128.0, 127.0));
+    return uint(c.x & 255) | uint(c.y & 255) << 8 | uint(c.z & 255) << 16 | uint(c.w & 255) << 24;
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint first = gl_WorkGroupID.y * 16;
+    if (p.side == 1 && first >= p.tokens) return;
+    uint sg = SG16, lane = LANE16;
+    uint token = first + sg;
+    bool live = token < p.tokens;
+    uint from = token * (3 * DIM4) + p.side * DIM4 + head * 32 + lane * 2;
+    vec4 mine[2];
+    float squares = 0.0;
+    for (uint j = 0; j < 2; j++) {
+        mine[j] = live ? widen(g[from + j]) : vec4(0.0);
+        squares += dot(mine[j], mine[j]);
+    }
+    float norm = 1.0 / sqrt(subgroupClusteredAdd(squares, 16) / 128.0 + 1e-6);
+    vec4 rotated[2];
+    float top = 0.0;
+    for (uint j = 0; j < 2; j++) {
+        vec4 a = mine[j] * (norm * v[(p.weight_first >> 2) + lane * 2 + j]);
+        vec4 t = live ? turn[token * 32 + lane * 2 + j] : vec4(1.0, 0.0, 1.0, 0.0);
+        vec4 r = vec4(t.x * a.x - t.y * a.y, t.y * a.x + t.x * a.y,
+                      t.z * a.z - t.w * a.w, t.w * a.z + t.z * a.w);
+        rotated[j] = r;
+        vec4 m = abs(r);
+        top = max(top, max(max(m.x, m.y), max(m.z, m.w)));
+    }
+    float scale = max(subgroupClusteredMax(top, 16), 1e-30) / 127.0;
+    for (uint j = 0; j < 2; j++) {
+        uint at = p.side == 0 ? (lane >> 2) * 128 + ((lane & 3) * 2 + j) * 16 + sg
+                              : (lane >> 2) * 128 + sg * 8 + (lane & 3) * 2 + j;
+        tile[at] = bytes(rotated[j] / scale);
+    }
+    uint chunk = head * (p.stride >> 4) + (first >> 4);
+    // Words: a query tile is 1024 (bytes, then scales at 512), a key chunk 2048.
+    uint words = p.side == 0 ? 1024 : 2048;
+    if (lane == 0 && (p.side == 0 || live)) o[chunk * words + 512 + sg] = floatBitsToUint(scale);
+    barrier();
+    uint i = gl_LocalInvocationIndex;
+    if (i >= 128) return;
+    if (p.side == 1 && first + ((i * 4) & 127) / 8 >= p.tokens) return;
+    for (uint c = 0; c < 4; c++) o[chunk * words + i * 4 + c] = tile[i * 4 + c];
+}

@@ -1,0 +1,69 @@
+// Qwen Image 2512 queries or keys into the attention streams (xe2/attend.rs). One subgroup
+// per token and head: bias, the head's RMS norm, the rotary turn, then the row at
+// `first + token` (a query slot or a key index). `int8` rounds each row to bytes with its own
+// scale (`Shape::int8`), else half floats. Queries live in `tiles` tiles per head, keys in
+// `tiles` chunks. Dispatch: x = heads / 4, y = live tokens.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "x25common.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Sums { uvec2 g[]; };
+layout(set = 0, binding = 1) readonly buffer Vectors { vec4 vec[]; };
+layout(set = 0, binding = 2) readonly buffer Rotary { vec4 turn[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { uint o[]; };
+layout(push_constant) uniform Constants {
+    uint tokens;
+    uint first;
+    uint tiles;
+    uint side;
+    uint norm_first;
+    uint bias_first;
+    uint int8;
+} p;
+
+void main() {
+    uint head = gl_WorkGroupID.x * 4 + gl_SubgroupID;
+    uint token = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID;
+    if (token >= p.tokens) return;
+    uint from = token * (3 * DIM4) + p.side * DIM4 + head * 32 + lane * 2;
+    vec4 mine[2];
+    float squares = 0.0;
+    for (uint j = 0; j < 2; j++) {
+        mine[j] = widen(g[from + j]) + vec[(p.bias_first >> 2) + p.side * DIM4 + head * 32 + lane * 2 + j];
+        squares += dot(mine[j], mine[j]);
+    }
+    float norm = 1.0 / sqrt(subgroupAdd(squares) / 128.0 + 1e-6);
+    vec4 r[2];
+    float top = 0.0;
+    for (uint j = 0; j < 2; j++) {
+        vec4 a = mine[j] * (norm * vec[(p.norm_first >> 2) + lane * 2 + j]);
+        vec4 t = turn[token * 32 + lane * 2 + j];
+        r[j] = vec4(t.x * a.x - t.y * a.y, t.y * a.x + t.x * a.y,
+                    t.z * a.z - t.w * a.w, t.w * a.z + t.z * a.w);
+        vec4 m = abs(r[j]);
+        top = max(top, max(max(m.x, m.y), max(m.z, m.w)));
+    }
+    uint at = p.first + token;
+    uint chunk = head * p.tiles + (at >> 4), row = at & 15;
+    if (p.int8 != 0) {
+        float scale = max(subgroupMax(top), 1e-30) / 127.0;
+        for (uint j = 0; j < 2; j++) {
+            uint ch = lane * 8 + j * 4;
+            uint word = pack_bytes(r[j] / scale);
+            if (p.side == 0) o[chunk * 1024 + (ch >> 5) * 128 + ((ch & 31) >> 2) * 16 + row] = word;
+            else o[chunk * 2048 + (ch >> 5) * 128 + row * 8 + ((ch & 31) >> 2)] = word;
+        }
+        if (lane == 0) o[chunk * (p.side == 0 ? 1024 : 2048) + 512 + row] = floatBitsToUint(scale);
+        return;
+    }
+    for (uint j = 0; j < 2; j++) {
+        for (uint h = 0; h < 2; h++) {
+            uint ch = lane * 8 + j * 4 + h * 2;
+            uint word = packHalf2x16(h == 0 ? r[j].xy : r[j].zw);
+            if (p.side == 0) o[chunk * 1024 + (ch >> 4) * 128 + ((ch & 15) >> 1) * 16 + row] = word;
+            else o[chunk * 2048 + (ch >> 4) * 128 + row * 8 + ((ch & 15) >> 1)] = word;
+        }
+    }
+}

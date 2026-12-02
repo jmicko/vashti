@@ -1290,6 +1290,52 @@ worker with the Rust engine on any GPU (22.6 MB), and `native-image` (the C++ en
 exclusive with it. The engine picks the Xe2 DiTs on Intel GPUs that run them and the Vulkan
 ones elsewhere; the Vulkan DiTs refuse devices without 16 x 16 x 16 half-precision matrices.
 
+## Machine code through Kuno's Mesa, no Level Zero (2026-12-01)
+
+The machine-code kernels (`engine/xe2`) used to reach the card through Level
+Zero, Intel's compute runtime from the system, beside Mesa: two drivers on one
+card, dma-buf sharing between them, and a system library an OS update could
+change (`ZE_AFFINITY_MASK` alone crashed it). Without Level Zero the B70 had no
+image path, since the Vulkan Qwen engine needs 16x16x16 cooperative matrices
+and Xe2 offers 8x16x16.
+
+They now run through Vulkan on Kuno's own Mesa (`gpu/native.rs`):
+
+- The driver compiles a template shader (`shaders/native.comp`). Its binary
+  (`VK_EXT_shader_object`, Mesa's `anv_shader_serialize` layout) is parsed
+  strictly, rewritten with the kernel's code and program data, and loaded back
+  as a shader object. A layout Kuno does not know fails to load, so it can never
+  run wrongly.
+- Arguments are buffer device addresses, pushed as 32 bytes of constants.
+  Declaring push dwords 0..7 as inline data puts them in register 1, where the
+  Level Zero ABI put them, so the kernels are unchanged.
+- The kernels use 256 registers, which Mesa never does on Xe2. The patch
+  `apps/kuno/driver/patches/0001-xe2-large-register-file.patch` switches
+  STATE_COMPUTE_MODE to the large register file around such kernels, with round
+  robin thread scheduling: without it, the fc2 product ran 1.8 times slower. The
+  driver advertises the patch in its info string (`kuno-large-grf`), and the
+  engines use machine code only when it is there.
+- The OpenCL glue (`xe2/qwen.cl`, `xe2/qwen2512.cl`, compiled by `ocloc`) is
+  now GLSL. Qwen 2.1 uses its Vulkan glue plus `qqk8`/`qprefix8` for int8
+  attention. Qwen 2512 uses `x25*.comp`, ports of the OpenCL kernels with the
+  same argument order. A whole step is still one submission.
+- Level Zero, the zebin writer, dma-buf export and the `.cl`/`.bin` files are
+  gone. The worker loads no Intel compute runtime.
+
+Measured on the B70 against v16 (Level Zero):
+
+| Check | Level Zero | Kuno's Mesa |
+|---|---|---|
+| Products, attention, merge, split, norm unit tests | pass | pass (products bit-identical) |
+| Qwen 2.1 1024x1024, 8 steps, warm | 9.0 s | 9.3 s |
+| Qwen 2512 832x1248, 8 steps, warm | 10.1 s | 10.2 s |
+| Video clip (832x544, 56 frames), warm | 38.3 s | 37.5 s, same MP4 bytes |
+| Video decoder clip test | 6.90 s, 69.3 dB | 6.84 s, 69.3 dB |
+
+The images are the same pictures, but not the same bits: the GLSL glue rounds
+differently from the OpenCL C (31.9 dB for 2.1, 27.8 dB for 2512 against the
+Level Zero render of the same seed, which 8 diffusion steps amplify).
+
 ## Running the comparisons
 
 GPU tests (matrix kernel, tile, whole clip; they need the Intel GPU with enough free memory):

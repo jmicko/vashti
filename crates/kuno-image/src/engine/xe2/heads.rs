@@ -338,18 +338,16 @@ mod tests {
                 gpu::{Buffer, Gpu, Select, bytes_of},
                 safetensors::{narrow, widen},
             },
-            level_zero::LevelZero,
-            load,
+                        load,
         },
         *,
     };
 
     /// The kernel against the same arithmetic on the CPU, for random sums.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU with Kuno's Mesa"]
     fn split_matches_cpu() {
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
         let (padded, heads, channels) = (1920usize, 32usize, CHANNELS as usize);
         let tiles = padded / 16;
         let mut state = 3u32;
@@ -413,31 +411,30 @@ mod tests {
 
         let table = rotary_table(&turns, padded);
         let filled = |bytes: &[u8], size: usize| {
-            let buffer = gpu.shared(size as u64).unwrap();
+            let buffer = gpu.buffer(size as u64).unwrap();
             gpu.upload(&buffer, 0, bytes).unwrap();
             buffer
         };
         let g = filled(bytes_of(&sums), sums.len() * 4);
         let v = filled(bytes_of(&vectors), vectors.len() * 4);
-        let q = gpu.shared(want_q.len() as u64 * 2).unwrap();
-        let kv = gpu.shared((stream + table.len() * 4) as u64).unwrap();
+        let q = gpu.buffer(want_q.len() as u64 * 2).unwrap();
+        let kv = gpu.buffer((stream + table.len() * 4) as u64).unwrap();
         gpu.upload(&kv, stream as u64, bytes_of(&table)).unwrap();
-        let import = |buffer: &Buffer| {
-            fast.import(&gpu.export(buffer).unwrap(), buffer.bytes())
-                .unwrap()
-        };
+        fn import(buffer: &Buffer) -> &Buffer {
+            buffer
+        }
         let memory = [import(&g), import(&v), import(&q), import(&kv)];
-        let memory: Vec<_> = memory.iter().collect();
+        let memory: Vec<&Buffer> = memory.to_vec();
         let shape = Shape {
             padded: padded as u32,
             bias_first: 32,
             rotary_first: stream as u32,
         };
-        let kernel = load(&fast, &kernel(&shape), 4).unwrap();
+        let kernel = load(&gpu, &kernel(&shape), 4).unwrap();
         let mut ms = f64::MAX;
         for _ in 0..8 {
             let started = std::time::Instant::now();
-            fast.launch(&kernel, &memory, shape.groups(heads)).unwrap();
+            launch(&gpu, &kernel, &memory, shape.groups(heads)).unwrap();
             ms = ms.min(started.elapsed().as_secs_f64() * 1e3);
         }
         let read = |buffer: &Buffer, halves: usize| -> Vec<u16> {

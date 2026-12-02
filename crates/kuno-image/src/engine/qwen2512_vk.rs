@@ -307,7 +307,7 @@ impl Layer {
             Ok(())
         })?;
         let matrices = if resident {
-            Matrices::Device(gpu.place(&staged, false)?)
+            Matrices::Device(gpu.place(&staged)?)
         } else {
             Matrices::Host(staged)
         };

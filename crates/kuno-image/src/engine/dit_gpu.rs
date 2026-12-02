@@ -8,11 +8,7 @@ use rayon::prelude::*;
 use super::{
     dit,
     gpu::{Buffer, Gpu, Kernel, Readback, Staged, Step, bytes_of, shaders},
-    xe2::{
-        attend, int8,
-        level_zero::{self, LevelZero},
-        zebin,
-    },
+    xe2::{attend, int8},
 };
 
 mod refiner;
@@ -26,46 +22,41 @@ pub enum Call<'a> {
         constants: Vec<u32>,
         groups: [u32; 3],
     },
-    /// A machine-code kernel: an integer product (tokens, weights, sums) or attention
-    /// (queries, keys and values, mixed values, weight sums).
+    /// A machine-code kernel (`Gpu::native`) over `buffers`.
     Product {
-        fast: &'a LevelZero,
-        kernel: &'a level_zero::Kernel,
-        memory: Vec<&'a level_zero::Memory>,
+        kernel: &'a Kernel,
+        buffers: Vec<&'a Buffer>,
         groups: [u32; 3],
     },
 }
-/// Runs the calls in order and waits for them. Consecutive shader dispatches share one
-/// submission; a machine-code product runs between submissions.
+/// Runs the calls in order, in one submission, and waits for them.
 pub fn run(gpu: &Gpu, calls: &[Call]) -> Result<(), &'static str> {
-    let mut steps: Vec<Step> = Vec::new();
-    for call in calls {
-        match call {
+    let steps: Vec<Step> = calls
+        .iter()
+        .map(|call| match call {
             Call::Shader {
                 kernel,
                 buffers,
                 constants,
                 groups,
-            } => steps.push(Step {
+            } => Step {
                 kernel,
                 buffers,
                 constants,
                 groups: *groups,
-            }),
+            },
             Call::Product {
-                fast,
                 kernel,
-                memory,
+                buffers,
                 groups,
-            } => {
-                if !steps.is_empty() {
-                    gpu.pass(&steps)?;
-                    steps.clear();
-                }
-                fast.launch(kernel, memory, *groups)?;
-            }
-        }
-    }
+            } => Step {
+                kernel,
+                buffers,
+                constants: &[],
+                groups: *groups,
+            },
+        })
+        .collect();
     if steps.is_empty() {
         Ok(())
     } else {
@@ -119,8 +110,8 @@ pub struct Kernels {
     embed8: Kernel,
     parts8: Kernel,
     final8: Kernel,
-    /// Present when the integer products can run as our own machine code.
-    fast: Option<LevelZero>,
+    /// Whether the integer products and attention run as our own machine code.
+    fast: bool,
 }
 /// The four integer products of a block: weight rows and columns.
 const PRODUCTS: [(usize, usize); 4] = [
@@ -135,33 +126,23 @@ const FC1: usize = 2;
 const FC2: usize = 3;
 /// Builds the machine-code product for `tokens` padded tokens, with its thread groups.
 fn fast_product(
-    fast: &LevelZero,
+    gpu: &Gpu,
     tokens: usize,
     rows: usize,
     columns: usize,
-) -> Result<(level_zero::Kernel, [u32; 3]), &'static str> {
+) -> Result<(Kernel, [u32; 3]), &'static str> {
     let shape = int8::Shape::linear(tokens, rows, columns).ok_or("gpu_unsupported")?;
-    Ok((fast_kernel(fast, &shape)?, shape.groups(rows)))
+    Ok((fast_kernel(gpu, &shape)?, shape.groups(rows)))
 }
-pub(super) fn fast_kernel(
-    fast: &LevelZero,
-    shape: &int8::Shape,
-) -> Result<level_zero::Kernel, &'static str> {
-    let code = int8::kernel(shape);
-    let native = zebin::write(&zebin::Kernel {
-        name: "product",
-        code: &code,
-        grf: 256,
-        pointers: 3,
-    });
-    fast.kernel(&native, "product", 3)
+pub(super) fn fast_kernel(gpu: &Gpu, shape: &int8::Shape) -> Result<Kernel, &'static str> {
+    gpu.native(&int8::kernel(shape), 3, 1)
 }
 /// A known-answer check of the GPU stack, run before a model uses it: a small 8-bit product
 /// (whose sums are exact integers) on the CPU, as the Vulkan shader and, with `fast`, as our
-/// machine code reading memory the shader side wrote. Any difference means the driver
+/// machine code. Any difference means the driver
 /// underneath changed behaviour (as Mesa 26.3 did by compressing shared memory), and the
 /// engine refuses to run rather than produce garbage.
-pub fn self_check(gpu: &Gpu, fast: Option<&LevelZero>) -> Result<(), &'static str> {
+pub fn self_check(gpu: &Gpu, fast: bool) -> Result<(), &'static str> {
     let fail = "gpu_driver_check_failed";
     let (tokens, rows, columns) = (256usize, 256usize, 512usize);
     let mut state = 0x5eed_u32;
@@ -200,7 +181,9 @@ pub fn self_check(gpu: &Gpu, fast: Option<&LevelZero>) -> Result<(), &'static st
     if !same(&gpu.download(&plain_sums, 0, sums_size as usize)?) {
         return Err(fail);
     }
-    let Some(fast) = fast else { return Ok(()) };
+    if !fast {
+        return Ok(());
+    }
     let mut streamed = vec![0u8; bytes.len() + int8::SLACK];
     for token in 0..tokens {
         for word in 0..columns / 16 {
@@ -211,20 +194,18 @@ pub fn self_check(gpu: &Gpu, fast: Option<&LevelZero>) -> Result<(), &'static st
     let mut weights = vec![0u8; weight.len() + int8::SLACK];
     int8::weight_stream(&weight, rows, columns, &mut weights);
     let (stream_bytes, stream_weight, sums) = (
-        gpu.shared(streamed.len() as u64)?,
-        gpu.shared(weights.len() as u64)?,
-        gpu.shared(sums_size)?,
+        gpu.buffer(streamed.len() as u64)?,
+        gpu.buffer(weights.len() as u64)?,
+        gpu.buffer(sums_size)?,
     );
     gpu.upload(&stream_bytes, 0, &streamed)?;
     gpu.upload(&stream_weight, 0, &weights)?;
-    let import = |buffer: &Buffer| fast.import(&gpu.export(buffer)?, buffer.bytes());
-    let memory = (import(&stream_bytes)?, import(&stream_weight)?, import(&sums)?);
     let shape = int8::Shape::linear(tokens, rows, columns).ok_or(fail)?;
-    let kernel = fast_kernel(fast, &shape)?;
-    run(gpu, &[Call::Product {
-        fast,
+    let kernel = fast_kernel(gpu, &shape)?;
+    run(gpu, &[Call::Shader {
         kernel: &kernel,
-        memory: vec![&memory.0, &memory.1, &memory.2],
+        buffers: vec![&stream_bytes, &stream_weight, &sums],
+        constants: vec![],
         groups: shape.groups(rows),
     }])?;
     if !same(&gpu.download(&sums, 0, sums_size as usize)?) {
@@ -235,21 +216,18 @@ pub fn self_check(gpu: &Gpu, fast: Option<&LevelZero>) -> Result<(), &'static st
 
 impl Kernels {
     /// Uses the machine-code integer product when this machine can run it (an Intel Xe2
-    /// card with Level Zero installed), the shader otherwise.
+    /// card on Kuno's Mesa, `Gpu::native`), the shader otherwise.
     pub fn new(gpu: &Gpu) -> Result<Self, &'static str> {
-        let fast = gpu
-            .shares()
-            .then(|| LevelZero::open().ok())
-            .flatten()
-            .filter(|fast| fast_product(fast, PAD, PRODUCTS[OUT].0, PRODUCTS[OUT].1).is_ok());
-        self_check(gpu, fast.as_ref())?;
+        let fast = gpu.has_native()
+            && fast_product(gpu, PAD, PRODUCTS[OUT].0, PRODUCTS[OUT].1).is_ok();
+        self_check(gpu, fast)?;
         Self::with(gpu, fast)
     }
     /// Shader kernels only.
     pub fn shaders_only(gpu: &Gpu) -> Result<Self, &'static str> {
-        Self::with(gpu, None)
+        Self::with(gpu, false)
     }
-    fn with(gpu: &Gpu, fast: Option<LevelZero>) -> Result<Self, &'static str> {
+    fn with(gpu: &Gpu, fast: bool) -> Result<Self, &'static str> {
         Ok(Self {
             fast,
             rotate8: gpu.kernel(shaders::ROTATE8, 3, 4, Some(16))?,
@@ -273,7 +251,7 @@ impl Kernels {
     }
     /// Whether the integer products run as machine code.
     pub fn fast(&self) -> bool {
-        self.fast.is_some()
+        self.fast
     }
     /// Quantizes `rows` f32 rows of `width` values in `input` to INT8 rows in `bytes` and one
     /// scale per row in `scales`. `stream` selects the machine-code product's byte layout
@@ -304,12 +282,12 @@ impl Kernels {
     /// dispatch.
     fn product<'a>(&'a self, work: &'a Work, weight: &'a Matrix, which: usize) -> Vec<Call<'a>> {
         let (rows, columns) = PRODUCTS[which];
-        if let (Some(fast), Some(shared), Some(stream)) = (&self.fast, &work.fast, &weight.stream) {
+        if let (Some(shared), true) = (&work.fast, weight.streamed) {
             let (kernel, groups) = &shared.products[which];
-            return vec![Call::Product {
-                fast,
+            return vec![Call::Shader {
                 kernel,
-                memory: vec![&shared.bytes, stream, &shared.sums],
+                buffers: vec![&work.bytes, &weight.buffer, &work.sums],
+                constants: vec![],
                 groups: *groups,
             }];
         }
@@ -336,10 +314,10 @@ impl Kernels {
 }
 
 /// An INT8 weight matrix on the GPU: plain rows for the shader, or the machine-code
-/// product's stream layout together with its Level Zero mapping.
+/// product's stream layout.
 pub struct Matrix {
     buffer: Buffer,
-    stream: Option<level_zero::Memory>,
+    streamed: bool,
 }
 
 /// One block's weights in host memory: the four matrices (in the machine-code product's
@@ -433,18 +411,9 @@ impl Layer {
     /// Copies a block's weights into video memory.
     pub fn place(gpu: &Gpu, kernels: &Kernels, host: &LayerHost) -> Result<Self, &'static str> {
         let matrix = |which: usize| -> Result<Matrix, &'static str> {
-            let staged = &host.matrices[which];
-            let Some(fast) = kernels.fast.as_ref().filter(|_| host.streamed) else {
-                return Ok(Matrix {
-                    buffer: gpu.place(staged, false)?,
-                    stream: None,
-                });
-            };
-            let buffer = gpu.place(staged, true)?;
-            let stream = fast.import(&gpu.export(&buffer)?, staged.bytes())?;
             Ok(Matrix {
-                buffer,
-                stream: Some(stream),
+                buffer: gpu.place(&host.matrices[which])?,
+                streamed: kernels.fast && host.streamed,
             })
         };
         Ok(Self {
@@ -452,7 +421,7 @@ impl Layer {
             out: matrix(OUT)?,
             fc1: matrix(FC1)?,
             fc2: matrix(FC2)?,
-            vectors: gpu.place(&host.vectors, false)?,
+            vectors: gpu.place(&host.vectors)?,
         })
     }
 }
@@ -497,18 +466,14 @@ pub struct Work {
     outputs: Buffer,
     /// For reading the outputs back.
     readback: Readback,
-    /// The machine-code products' view of `bytes` and `sums`, and their kernels.
+    /// The machine-code kernels for this token count.
     fast: Option<Shared>,
 }
 struct Shared {
-    bytes: level_zero::Memory,
-    sums: level_zero::Memory,
     /// Kernel and thread groups of each of `PRODUCTS` at this token count.
-    products: [(level_zero::Kernel, [u32; 3]); 4],
-    /// Attention for this token count, and its view of `query`, `key` (keys and values),
-    /// `mixed` and `weights`.
-    attend: (level_zero::Kernel, [u32; 3]),
-    streams: [level_zero::Memory; 4],
+    products: [(Kernel, [u32; 3]); 4],
+    /// Attention over `query`, `key` (keys and values), `mixed` and `weights`.
+    attend: (Kernel, [u32; 3]),
 }
 impl Work {
     /// Buffers (and, with machine code, kernels) for exactly `tokens` tokens.
@@ -525,8 +490,8 @@ impl Work {
         let sums_size = (padded * HIDDEN * 2) as u64 * 4;
         let half_rows = (HEADS * padded * HEAD) as u64 * 2;
         let plain = |bytes: u64| gpu.buffer(bytes);
-        let (bytes, sums, attention, fast) = match &kernels.fast {
-            None => (
+        let (bytes, sums, attention, fast) = match kernels.fast {
+            false => (
                 gpu.buffer(bytes_size)?,
                 gpu.buffer(sums_size)?,
                 [
@@ -537,10 +502,10 @@ impl Work {
                 ],
                 None,
             ),
-            Some(fast) => {
-                let (bytes, sums) = (gpu.shared(bytes_size)?, gpu.shared(sums_size)?);
+            true => {
+                let (bytes, sums) = (gpu.buffer(bytes_size)?, gpu.buffer(sums_size)?);
                 let product =
-                    |which: usize| fast_product(fast, padded, PRODUCTS[which].0, PRODUCTS[which].1);
+                    |which: usize| fast_product(gpu, padded, PRODUCTS[which].0, PRODUCTS[which].1);
                 // Queries, keys with values, mixed values, weight sums in the attention
                 // kernel's layouts.
                 let sizes = [
@@ -550,25 +515,15 @@ impl Work {
                     (HEADS * padded) as u64 * 4,
                 ];
                 let attention = [
-                    gpu.shared(sizes[0])?,
-                    gpu.shared(sizes[1])?,
-                    gpu.shared(sizes[2])?,
-                    gpu.shared(sizes[3])?,
+                    gpu.buffer(sizes[0])?,
+                    gpu.buffer(sizes[1])?,
+                    gpu.buffer(sizes[2])?,
+                    gpu.buffer(sizes[3])?,
                 ];
-                let import = |i: usize| fast.import(&gpu.export(&attention[i])?, sizes[i]);
                 let shape = attend::Shape::new(padded, tokens, HEADS, 1.0 / (HEAD as f32).sqrt())
                     .ok_or("gpu_unsupported")?;
-                let native = zebin::write(&zebin::Kernel {
-                    name: "attend",
-                    code: &attend::kernel(&shape),
-                    grf: 256,
-                    pointers: 4,
-                });
                 let shared = Shared {
-                    attend: (fast.kernel(&native, "attend", 4)?, shape.groups(HEADS)),
-                    streams: [import(0)?, import(1)?, import(2)?, import(3)?],
-                    bytes: fast.import(&gpu.export(&bytes)?, bytes_size)?,
-                    sums: fast.import(&gpu.export(&sums)?, sums_size)?,
+                    attend: (gpu.native(&attend::kernel(&shape), 4, 1)?, shape.groups(HEADS)),
                     products: [product(QKV)?, product(OUT)?, product(FC1)?, product(FC2)?],
                 };
                 (bytes, sums, attention, Some(shared))
@@ -639,7 +594,7 @@ impl Kernels {
 
         calls.push(norm(NORM1, 0, 1));
         calls.extend(self.product(w, &layer.qkv, QKV));
-        if let (Some(fast), Some(shared)) = (&self.fast, &w.fast) {
+        if let Some(shared) = &w.fast {
             // Attention as one machine-code kernel between shaders that write its
             // operands and gather and quantize its output.
             for (side, to, weight) in [(0, &w.query, QUERY_NORM), (1, &w.key, KEY_NORM)] {
@@ -657,10 +612,10 @@ impl Kernels {
                 groups: [HEADS as u32, np / 32, 1],
             });
             let (kernel, groups) = &shared.attend;
-            calls.push(Call::Product {
-                fast,
+            calls.push(Call::Shader {
                 kernel,
-                memory: shared.streams.iter().collect(),
+                buffers: vec![&w.query, &w.key, &w.mixed, &w.weights],
+                constants: vec![],
                 groups: *groups,
             });
             calls.push(Call::Shader {
@@ -905,14 +860,14 @@ impl GpuDit {
             .collect::<Result<_, _>>()?;
         let placed = Self {
             layers,
-            modulation: gpu.place(&weights.modulation, false)?,
+            modulation: gpu.place(&weights.modulation)?,
             refiner: weights
                 .refiner
                 .as_ref()
                 .map(|refiner| refiner::Refiner::place(gpu, refiner))
                 .transpose()?,
-            embed: gpu.place(&weights.embed, false)?,
-            head: gpu.place(&weights.head, false)?,
+            embed: gpu.place(&weights.embed)?,
+            head: gpu.place(&weights.head)?,
             work: Mutex::new(None),
             host: host.clone(),
         };
@@ -1176,21 +1131,20 @@ mod tests {
 
     /// The startup check passes on this machine's driver.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU on Kuno's Mesa"]
     fn driver_self_check_passes() {
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
-        self_check(&gpu, Some(&fast)).unwrap();
-        self_check(&gpu, None).unwrap();
+        assert!(gpu.has_native());
+        self_check(&gpu, true).unwrap();
+        self_check(&gpu, false).unwrap();
     }
 
     /// The machine-code product against the shader on the same operands: integer sums, so
     /// every one must be equal. Also run in small dispatch blocks with a partial last block.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU on Kuno's Mesa"]
     fn machine_code_product_matches_shader() {
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
         let kernels = Kernels::shaders_only(&gpu).unwrap();
         for (tokens, rows, columns) in [(768usize, 1024usize, DIM), (8704, 4096, HIDDEN)] {
             let mut state = 77u32;
@@ -1234,26 +1188,21 @@ mod tests {
             let mut weights = vec![0u8; weight.len() + int8::SLACK];
             int8::weight_stream(&weight, rows, columns, &mut weights);
             let (stream_bytes, stream_weight, sums) = (
-                gpu.shared(streamed.len() as u64).unwrap(),
-                gpu.shared(weights.len() as u64).unwrap(),
-                gpu.shared(sums_size).unwrap(),
+                gpu.buffer(streamed.len() as u64).unwrap(),
+                gpu.buffer(weights.len() as u64).unwrap(),
+                gpu.buffer(sums_size).unwrap(),
             );
             gpu.upload(&stream_bytes, 0, &streamed).unwrap();
             gpu.upload(&stream_weight, 0, &weights).unwrap();
-            let import = |buffer: &Buffer| {
-                fast.import(&gpu.export(buffer).unwrap(), buffer.bytes())
-                    .unwrap()
-            };
-            let memory = (import(&stream_bytes), import(&stream_weight), import(&sums));
             let whole = int8::Shape::linear(tokens, rows, columns).unwrap();
             for shape in [whole, int8::Shape { xc: 5, ..whole }] {
                 gpu.upload(&sums, 0, &vec![0u8; sums_size as usize])
                     .unwrap();
-                let kernel = fast_kernel(&fast, &shape).unwrap();
-                let call = [Call::Product {
-                    fast: &fast,
+                let kernel = fast_kernel(&gpu, &shape).unwrap();
+                let call = [Call::Shader {
                     kernel: &kernel,
-                    memory: vec![&memory.0, &memory.1, &memory.2],
+                    buffers: vec![&stream_bytes, &stream_weight, &sums],
+                    constants: vec![],
                     groups: shape.groups(rows),
                 }];
                 run(&gpu, &call).unwrap();
@@ -1388,7 +1337,7 @@ mod tests {
                 Call::Shader { kernel, .. } => {
                     names.iter().find(|n| std::ptr::eq(n.0, *kernel)).unwrap().1
                 }
-                Call::Product { memory, .. } if memory.len() == 3 => "linear (machine code)",
+                Call::Product { buffers, .. } if buffers.len() == 3 => "linear (machine code)",
                 Call::Product { .. } => "attention (machine code)",
             };
             *totals.entry(name).or_insert(0.0) += started.elapsed().as_secs_f64();
@@ -1467,7 +1416,7 @@ mod tests {
 
     /// The text refiner on the GPU against the CPU reference's on a captured step's text.
     #[test]
-    #[ignore = "needs the Intel GPU with 25 GB free, Level Zero, the model and a captured step"]
+    #[ignore = "needs the Intel GPU with 25 GB free, Kuno's Mesa, the model and a captured step"]
     fn refiner_matches_reference() {
         let (Ok(model), Ok(golden)) = (std::env::var("KUNO_DIT"), std::env::var("KUNO_DIT_GOLDEN"))
         else {

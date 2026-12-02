@@ -7,7 +7,6 @@ pub mod shaders;
 use std::{
     collections::HashMap,
     ffi::CStr,
-    os::fd::{FromRawFd, OwnedFd},
     sync::Arc,
 };
 
@@ -58,8 +57,6 @@ struct Core {
     /// every kernel using 16-bit floats then does: the default is the driver's choice, and
     /// Mesa 26.3 changed it to flushing.
     preserve16: bool,
-    /// Present when the device can hand buffers to another interface as dma-bufs.
-    sharing: Option<ash::khr::external_memory_fd::Device>,
     name: String,
     /// The device's vendor id and the matrix shapes its cooperative matrices support.
     vendor: u32,
@@ -749,8 +746,6 @@ impl Gpu {
                     .iter()
                     .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
             };
-            let sharing =
-                has(c"VK_KHR_external_memory_fd") && has(c"VK_EXT_external_memory_dma_buf");
             let mut extensions = vec![c"VK_KHR_cooperative_matrix".as_ptr()];
             // Machine-code kernels: Kuno's Mesa (with the large-register patch) on Intel.
             let native_ok = properties.vendor_id == 0x8086
@@ -808,10 +803,6 @@ impl Gpu {
             }
             if matrix2_ok {
                 extensions.push(c"VK_NV_cooperative_matrix2".as_ptr());
-            }
-            if sharing {
-                extensions.push(c"VK_KHR_external_memory_fd".as_ptr());
-                extensions.push(c"VK_EXT_external_memory_dma_buf".as_ptr());
             }
             let mut v11 = vk::PhysicalDeviceVulkan11Features::default()
                 .storage_buffer16_bit_access(true)
@@ -937,8 +928,6 @@ impl Gpu {
                     result: p.result_type,
                 })
                 .collect();
-            let sharing =
-                sharing.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
             let native = if native_ok {
                 let made = native::Native::new(&instance, &device);
                 if std::env::var_os("KUNO_GPU_DEBUG").is_some() {
@@ -959,7 +948,6 @@ impl Gpu {
                     descriptors,
                     memory,
                     preserve16,
-                    sharing,
                     name,
                     vendor: properties.vendor_id,
                     shapes,
@@ -982,15 +970,8 @@ impl Gpu {
         bytes: u64,
         usage: vk::BufferUsageFlags,
         wanted: vk::MemoryPropertyFlags,
-        shared: bool,
     ) -> Result<Buffer, &'static str> {
         let core = &self.core;
-        if shared && core.sharing.is_none() {
-            return Err("gpu_unsupported");
-        }
-        let kind = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
-        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
-        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(kind);
         // SAFETY: the buffer and its memory are owned by the returned `Buffer`.
         unsafe {
             let usage = if core.native.is_some() {
@@ -1006,9 +987,6 @@ impl Gpu {
                     .sharing_mode(vk::SharingMode::CONCURRENT)
                     .queue_family_indices(&core.families);
             }
-            if shared {
-                info = info.push_next(&mut external);
-            }
             let buffer = check(core.device.create_buffer(&info, None), "gpu_memory")?;
             let need = core.device.get_buffer_memory_requirements(buffer);
             let pick = |flags: vk::MemoryPropertyFlags| {
@@ -1019,22 +997,11 @@ impl Gpu {
                             .contains(flags)
                 })
             };
-            // Memory another interface reads (Level Zero) must hold plain bytes: a driver may
-            // compress device memory (Mesa 26.3 does on Xe2) and only its own kernels undo
-            // that. Memory the host can map is never compressed, so shared buffers take a
-            // host-visible device-local type when there is one.
-            let index = if shared {
-                pick(wanted | vk::MemoryPropertyFlags::HOST_VISIBLE).or_else(|| pick(wanted))
-            } else {
-                pick(wanted)
-            };
+            let index = pick(wanted);
             let memory = index.and_then(|index| {
                 let mut info = vk::MemoryAllocateInfo::default()
                     .allocation_size(need.size)
                     .memory_type_index(index);
-                if shared {
-                    info = info.push_next(&mut export);
-                }
                 let mut addressed = vk::MemoryAllocateFlagsInfo::default()
                     .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
                 if core.native.is_some() {
@@ -1250,42 +1217,14 @@ impl Gpu {
             }
         }
     }
-    /// Whether buffers can be shared with another interface (`shared`, `export`).
-    pub fn shares(&self) -> bool {
-        self.core.sharing.is_some()
-    }
-    /// A dma-buf descriptor for a buffer made by `shared` or `filled_shared`.
-    pub fn export(&self, buffer: &Buffer) -> Result<OwnedFd, &'static str> {
-        let sharing = self.core.sharing.as_ref().ok_or("gpu_unsupported")?;
-        // SAFETY: the memory is alive, and the returned descriptor is ours to own.
-        unsafe {
-            let fd = check(
-                sharing.get_memory_fd(
-                    &vk::MemoryGetFdInfoKHR::default()
-                        .memory(buffer.memory)
-                        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
-                ),
-                "gpu_memory",
-            )?;
-            Ok(OwnedFd::from_raw_fd(fd))
-        }
-    }
     /// A zero-filled storage buffer in device memory.
     pub fn buffer(&self, bytes: u64) -> Result<Buffer, &'static str> {
-        self.zeroed(bytes, false)
-    }
-    /// `buffer`, exportable to another interface.
-    pub fn shared(&self, bytes: u64) -> Result<Buffer, &'static str> {
-        self.zeroed(bytes, true)
-    }
-    fn zeroed(&self, bytes: u64, shared: bool) -> Result<Buffer, &'static str> {
         let buffer = self.allocate(
             bytes,
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            shared,
         )?;
         self.run(|device, commands| unsafe {
             // SAFETY: the fill covers the whole buffer just created.
@@ -1300,23 +1239,7 @@ impl Gpu {
         bytes: u64,
         fill: impl FnOnce(&mut [u8]) -> Result<(), &'static str>,
     ) -> Result<Buffer, &'static str> {
-        self.filled_as(bytes, false, fill)
-    }
-    /// `filled`, exportable to another interface.
-    pub fn filled_shared(
-        &self,
-        bytes: u64,
-        fill: impl FnOnce(&mut [u8]) -> Result<(), &'static str>,
-    ) -> Result<Buffer, &'static str> {
-        self.filled_as(bytes, true, fill)
-    }
-    fn filled_as(
-        &self,
-        bytes: u64,
-        shared: bool,
-        fill: impl FnOnce(&mut [u8]) -> Result<(), &'static str>,
-    ) -> Result<Buffer, &'static str> {
-        self.place(&self.staged(bytes, fill)?, shared)
+        self.place(&self.staged(bytes, fill)?)
     }
     /// Contents written by `fill` into host memory that stays allocated, for `place`.
     pub fn staged(
@@ -1344,9 +1267,8 @@ impl Gpu {
         }
         Ok(Staged { stage: Some(stage) })
     }
-    /// A storage buffer on the device holding a copy of `staged` (`shared`: exportable to
-    /// another interface).
-    pub fn place(&self, staged: &Staged, shared: bool) -> Result<Buffer, &'static str> {
+    /// A storage buffer on the device holding a copy of `staged`.
+    pub fn place(&self, staged: &Staged) -> Result<Buffer, &'static str> {
         let bytes = staged.bytes();
         let buffer = self.allocate(
             bytes,
@@ -1354,7 +1276,6 @@ impl Gpu {
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            shared,
         )?;
         let Some(stage) = &staged.stage else {
             return Ok(buffer);
@@ -1482,7 +1403,6 @@ impl Gpu {
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            false,
         )?;
         self.run(|device, commands| unsafe {
             // SAFETY: the fill covers the whole buffer just created.
@@ -1515,7 +1435,6 @@ impl Gpu {
             bytes,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            false,
         )
     }
     /// Staging the host reads from: cached host memory where the device offers it (the
@@ -1527,7 +1446,6 @@ impl Gpu {
             vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT
                 | vk::MemoryPropertyFlags::HOST_CACHED,
-            false,
         )
         .or_else(|_| self.staging(bytes))
     }
@@ -1546,9 +1464,8 @@ impl Gpu {
                 bytes,
                 usage,
                 coherent | vk::MemoryPropertyFlags::HOST_CACHED,
-                false,
             )
-            .or_else(|_| self.allocate(bytes, usage, coherent, false))?;
+            .or_else(|_| self.allocate(bytes, usage, coherent))?;
         // SAFETY: the mapping lives as long as the buffer, which `Mapped` owns.
         let at = unsafe {
             check(
@@ -2990,7 +2907,7 @@ mod tests {
                 .unwrap();
             for _ in 0..3 {
                 let started = std::time::Instant::now();
-                let placed = gpu.place(&staged, false).unwrap();
+                let placed = gpu.place(&staged).unwrap();
                 let seconds = started.elapsed().as_secs_f64();
                 println!("{mb} MB: {:.2} GB/s", (mb << 20) as f64 / seconds / 1e9);
                 drop(placed);

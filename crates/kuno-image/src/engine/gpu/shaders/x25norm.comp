@@ -1,0 +1,71 @@
+// Qwen Image 2512 (`qwen2512_gpu.rs`): with `add`, the gated residual update of the stream
+//   x[token][c] += (g[token][c] * s[token] * vec[scale_first + c] + vec[bias_first + c])
+//                  * m[gate_first + c]
+// then LayerNorm (no weights, eps 1e-6), `x * (1 + scale) + shift` from the modulation rows
+// at `mod_first`, rotated in groups of 256 and rounded to INT8 with one scale per token for
+// the products. Padded tokens are not updated and quantize to zeros. Without `add`, `g` and
+// `vec` are not read. Dispatch: x = padded tokens.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define ROW_MEMORY
+#include "x25common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Stream { vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer Mods { vec4 m[]; };
+layout(set = 0, binding = 2) writeonly buffer Bytes { uvec4 q[]; };
+layout(set = 0, binding = 3) buffer Scales { float s[]; };
+layout(set = 0, binding = 4) readonly buffer Sums { ivec4 g[]; };
+layout(set = 0, binding = 5) readonly buffer Vectors { vec4 vec[]; };
+layout(push_constant) uniform Constants {
+    uint tokens;
+    uint mod_first;
+    uint scale_first;
+    uint bias_first;
+    uint gate_first;
+    uint add;
+} p;
+
+void main() {
+    uint token = gl_WorkGroupID.x;
+    uint slot = gl_LocalInvocationIndex;
+    bool live = token < p.tokens;
+    bool add = p.add != 0;
+    float row_scale = live && add ? s[token] : 0.0;
+    vec4 total = vec4(0.0);
+    for (uint c = slot; c < DIM4; c += 256) {
+        uint at = token * DIM4 + c;
+        vec4 d = x[at];
+        if (live && add) {
+            vec4 update = vec4(g[at]) * row_scale * vec[(p.scale_first >> 2) + c] +
+                          vec[(p.bias_first >> 2) + c];
+            d += update * m[(p.gate_first >> 2) + c];
+            x[at] = d;
+        }
+        total += d;
+        mem[c * 4] = d.x;
+        mem[c * 4 + 1] = d.y;
+        mem[c * 4 + 2] = d.z;
+        mem[c * 4 + 3] = d.w;
+    }
+    float mean = reduce256(total.x + total.y + total.z + total.w) / float(DIM);
+    vec4 squares = vec4(0.0);
+    for (uint c = slot; c < DIM4; c += 256) {
+        vec4 d = vec4(mem[c * 4], mem[c * 4 + 1], mem[c * 4 + 2], mem[c * 4 + 3]) - mean;
+        squares += d * d;
+    }
+    float inv = 1.0 / sqrt(reduce256(squares.x + squares.y + squares.z + squares.w) / float(DIM) + 1e-6);
+    barrier();
+    uint shift_at = p.mod_first >> 2, scale_at = (p.mod_first + DIM) >> 2;
+    for (uint c = slot; c < DIM4; c += 256) {
+        vec4 t = vec4(mem[c * 4], mem[c * 4 + 1], mem[c * 4 + 2], mem[c * 4 + 3]);
+        t = live ? (t - mean) * inv * (1.0 + m[scale_at + c]) + m[shift_at + c] : vec4(0.0);
+        mem[c * 4] = t.x;
+        mem[c * 4 + 1] = t.y;
+        mem[c * 4 + 2] = t.z;
+        mem[c * 4 + 3] = t.w;
+    }
+    barrier();
+    float top = rotate_row();
+    ROUND_ROW(q, s, token, top)
+}

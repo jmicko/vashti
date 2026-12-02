@@ -1,0 +1,40 @@
+// Qwen Image 2512 modulation: `rows` outputs of an FP8 (e4m3) matrix `[rows][3072]` times
+// `t` plus bias, at `out[first + row]`. One subgroup per row. Dispatch: x = rows / 16.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "x25common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Weight { uvec4 w[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { float bias[]; };
+layout(set = 0, binding = 2) readonly buffer Time { float t[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { float out_[]; };
+layout(push_constant) uniform Constants { uint rows; uint first; } p;
+shared float tm[DIM];
+shared float table[256];
+
+float fp8(uint b) {
+    uint e = (b >> 3) & 15u, m = b & 7u;
+    float v = e == 0 ? float(m) * 0.001953125 : uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+    return (b & 128u) != 0 ? -v : v;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    for (uint i = lane; i < DIM; i += 256) tm[i] = t[i];
+    table[lane] = fp8(lane);
+    barrier();
+    uint row = gl_WorkGroupID.x * 16 + gl_SubgroupID;
+    uint sl = gl_SubgroupInvocationID;
+    if (row >= p.rows) return;
+    float sum = 0.0;
+    for (uint k = sl; k < DIM / 16; k += 16) {
+        uvec4 b = w[row * (DIM / 16) + k];
+        uint c = k * 16;
+        float part = 0.0;
+        for (uint i = 0; i < 16; i++) part += table[(b[i >> 2] >> ((i & 3) * 8)) & 255u] * tm[c + i];
+        sum += part;
+    }
+    sum = subgroupAdd(sum);
+    if (sl == 0) out_[p.first + row] = sum + bias[row];
+}

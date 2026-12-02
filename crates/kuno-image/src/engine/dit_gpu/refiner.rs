@@ -1,12 +1,12 @@
 //! The DiT's text refiner on the GPU: two blocks of the DiT's shape with half-precision
 //! weights on the text tokens alone, without modulation or rotary turns. Linear layers are
 //! the half-precision product shader with f32 sums; attention is the DiT's machine-code
-//! kernel at the text's token count, so this needs Level Zero. The condition projection and
+//! kernel at the text's token count, so this needs Kuno's Mesa (`gpu::native`). The condition projection and
 //! the final norm stay on the CPU: they are small and run once per clip.
 use super::{
     super::{
         gpu::{Buffer, Gpu, Kernel, Staged, bytes_of, floats, shaders},
-        xe2::{attend, zebin},
+        xe2::attend,
     },
     Call, DIM, HEAD, HEADS, HIDDEN, INNER, Kernels, dit, run, staged_floats,
 };
@@ -89,11 +89,11 @@ impl Refiner {
             .iter()
             .map(|layer| {
                 Ok(Layer {
-                    qkv: gpu.place(&layer.qkv, false)?,
-                    out: gpu.place(&layer.out, false)?,
-                    fc1: gpu.place(&layer.fc1, false)?,
-                    fc2: gpu.place(&layer.fc2, false)?,
-                    vectors: gpu.place(&layer.vectors, false)?,
+                    qkv: gpu.place(&layer.qkv)?,
+                    out: gpu.place(&layer.out)?,
+                    fc1: gpu.place(&layer.fc1)?,
+                    fc2: gpu.place(&layer.fc2)?,
+                    vectors: gpu.place(&layer.vectors)?,
                 })
             })
             .collect::<Result<_, &'static str>>()?;
@@ -141,7 +141,9 @@ impl Host {
         model: &dit::Dit,
         context: &[f32],
     ) -> Result<Vec<f32>, &'static str> {
-        let fast = kernels.fast.as_ref().ok_or("gpu_unsupported")?;
+        if !kernels.fast {
+            return Err("gpu_unsupported");
+        }
         let mut x = model.condition(context)?;
         let tokens = x.len() / DIM;
         if tokens == 0 {
@@ -167,23 +169,14 @@ impl Host {
             (HEADS * padded) as u64 * 4,
         ];
         let attention = [
-            gpu.shared(sizes[0])?,
-            gpu.shared(sizes[1])?,
-            gpu.shared(sizes[2])?,
-            gpu.shared(sizes[3])?,
+            gpu.buffer(sizes[0])?,
+            gpu.buffer(sizes[1])?,
+            gpu.buffer(sizes[2])?,
+            gpu.buffer(sizes[3])?,
         ];
-        let streams = (0..4)
-            .map(|i| fast.import(&gpu.export(&attention[i])?, sizes[i]))
-            .collect::<Result<Vec<_>, _>>()?;
         let shape = attend::Shape::new(padded, tokens, HEADS, 1.0 / (HEAD as f32).sqrt())
             .ok_or("gpu_unsupported")?;
-        let native = zebin::write(&zebin::Kernel {
-            name: "attend",
-            code: &attend::kernel(&shape),
-            grf: 256,
-            pointers: 4,
-        });
-        let attend = fast.kernel(&native, "attend", 4)?;
+        let attend = gpu.native(&attend::kernel(&shape), 4, 1)?;
         let [query, key, mixed, weights] = &attention;
 
         let product =
@@ -220,10 +213,10 @@ impl Host {
                 constants: vec![n, np, 0, 1],
                 groups: [HEADS as u32, np / 32, 1],
             });
-            calls.push(Call::Product {
-                fast,
+            calls.push(Call::Shader {
                 kernel: &attend,
-                memory: streams.iter().collect(),
+                buffers: vec![query, key, mixed, weights],
+                constants: vec![],
                 groups: shape.groups(HEADS),
             });
             calls.push(Call::Shader {

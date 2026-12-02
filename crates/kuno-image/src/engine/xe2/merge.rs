@@ -155,18 +155,16 @@ mod tests {
                 safetensors::{narrow, widen},
             },
             int8,
-            level_zero::LevelZero,
-            load,
+                        load,
         },
         *,
     };
 
     /// The kernel against the same division on the CPU, for random values and sums.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU with Kuno's Mesa"]
     fn merge_matches_cpu() {
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
         let (padded, heads, channels) = (1920usize, 32usize, CHANNELS as usize);
         let tiles = padded / 16;
         let mut state = 11u32;
@@ -196,23 +194,22 @@ mod tests {
             }
         }
         let filled = |values: &[f32]| {
-            let buffer = gpu.shared(values.len() as u64 * 4).unwrap();
+            let buffer = gpu.buffer(values.len() as u64 * 4).unwrap();
             gpu.upload(&buffer, 0, bytes_of(values)).unwrap();
             buffer
         };
         let (o, s) = (filled(&mixed), filled(&sums));
-        let h = gpu.shared((padded * row) as u64).unwrap();
-        let import = |buffer: &Buffer| {
-            fast.import(&gpu.export(buffer).unwrap(), buffer.bytes())
-                .unwrap()
-        };
+        let h = gpu.buffer((padded * row) as u64).unwrap();
+        fn import(buffer: &Buffer) -> &Buffer {
+            buffer
+        }
         let memory = [import(&o), import(&s), import(&h)];
-        let memory: Vec<_> = memory.iter().collect();
-        let kernel = load(&fast, &kernel(padded as u32, heads as u32), 3).unwrap();
+        let memory: Vec<&Buffer> = memory.to_vec();
+        let kernel = load(&gpu, &kernel(padded as u32, heads as u32), 3).unwrap();
         let mut ms = f64::MAX;
         for _ in 0..8 {
             let started = std::time::Instant::now();
-            fast.launch(&kernel, &memory, groups(padded, heads))
+            launch(&gpu, &kernel, &memory, groups(padded, heads))
                 .unwrap();
             ms = ms.min(started.elapsed().as_secs_f64() * 1e3);
         }

@@ -1,0 +1,11 @@
+// Copies `count` vec4s (a prompt's text rows into its stream). Dispatch: x = count / 256.
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer From { vec4 from_[]; };
+layout(set = 0, binding = 1) writeonly buffer To { vec4 to_[]; };
+layout(push_constant) uniform Constants { uint count; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.count) to_[i] = from_[i];
+}

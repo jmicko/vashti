@@ -1,5 +1,5 @@
-//! Machine code for Intel Xe2 (Battlemage) written by the engine itself, loaded through Level
-//! Zero. The vendor libraries get their speed from generated machine code rather than from a
+//! Machine code for Intel Xe2 (Battlemage) written by the engine itself, run through Kuno's
+//! own Mesa (`gpu::native`). The vendor libraries get their speed from generated machine code rather than from a
 //! compiler (see the engine document), so the hot kernels are encoded here instruction by
 //! instruction.
 //!
@@ -9,10 +9,8 @@
 pub mod attend;
 pub mod heads;
 pub mod int8;
-pub mod level_zero;
 pub mod merge;
 pub mod norm;
-pub mod zebin;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Ty {
@@ -193,19 +191,29 @@ pub enum Cond {
     Le = 6,
 }
 
-/// Loads `code` as a kernel taking `pointers` memory arguments.
+/// Tests: `code` as a kernel taking `pointers` buffer addresses (one thread per group).
+#[cfg(test)]
 pub fn load(
-    fast: &level_zero::LevelZero,
+    gpu: &super::gpu::Gpu,
     code: &[u8],
     pointers: u32,
-) -> Result<level_zero::Kernel, &'static str> {
-    let native = zebin::write(&zebin::Kernel {
-        name: "kernel",
-        code,
-        grf: 256,
-        pointers,
-    });
-    fast.kernel(&native, "kernel", pointers as usize)
+) -> Result<super::gpu::Kernel, &'static str> {
+    gpu.native(code, pointers as usize, 1)
+}
+/// Tests: one launch of a machine-code kernel, waited for.
+#[cfg(test)]
+pub fn launch(
+    gpu: &super::gpu::Gpu,
+    kernel: &super::gpu::Kernel,
+    buffers: &[&super::gpu::Buffer],
+    groups: [u32; 3],
+) -> Result<(), &'static str> {
+    gpu.pass(&[super::gpu::Step {
+        kernel,
+        buffers,
+        constants: &[],
+        groups,
+    }])
 }
 
 /// Math functions of one source. They run in a pipe of their own: an instruction that reads

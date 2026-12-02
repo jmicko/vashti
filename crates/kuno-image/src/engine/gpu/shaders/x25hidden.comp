@@ -1,0 +1,71 @@
+// Qwen Image 2512 MLP activation: bias and GELU of the `[token][12288]` bf16 rows (the gated
+// product's output), rotated in groups of 256 and rounded to INT8 with one scale per token.
+// Each subgroup turns three groups through its own transposition tile. Dispatch: x = padded
+// tokens.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "x25common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Hidden { uvec4 h[]; };
+layout(set = 0, binding = 1) readonly buffer Vectors { float vec[]; };
+layout(set = 0, binding = 2) writeonly buffer Scales { float s[]; };
+layout(set = 0, binding = 3) writeonly buffer Bytes { uvec4 q[]; };
+layout(push_constant) uniform Constants { uint tokens; uint bias_first; } p;
+
+shared float tiles[16 * 16 * 17];
+shared float maxima[16];
+#define T(a, b) (sg * (16 * 17) + (a) * 17u + (b))
+
+void main() {
+    uint token = gl_WorkGroupID.x;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    bool live = token < p.tokens;
+    float top = 0.0;
+    float w[3][16];
+    for (uint r = 0; r < 3; r++) {
+        uint group = r * 16 + sg;
+        uint at = (token * (HIDDEN / 16) + group * 16 + lane) * 2;
+        uvec4 a = live ? h[at] : uvec4(0), b = live ? h[at + 1] : uvec4(0);
+        uint words[8] = uint[8](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+        float v[16];
+        uint c0 = group * 256 + lane * 16;
+        for (uint j = 0; j < 16; j++) {
+            uint bits = (j & 1) == 0 ? words[j >> 1] << 16 : words[j >> 1] & 0xffff0000u;
+            float pre = uintBitsToFloat(bits) + vec[p.bias_first + c0 + j];
+            v[j] = live ? gelu(pre) * 0.0625 : 0.0;
+        }
+        stages(v);
+        for (uint j = 0; j < 16; j++) tiles[T(lane, j)] = v[j];
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint j = 0; j < 16; j++) v[j] = tiles[T(j, lane)];
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        stages(v);
+        for (uint j = 0; j < 16; j++) {
+            top = max(top, abs(v[j]));
+            w[r][j] = v[j];
+        }
+    }
+    top = subgroupMax(top);
+    if (lane == 0) maxima[sg] = top;
+    barrier();
+    for (uint i = 0; i < 16; i++) top = max(top, maxima[i]);
+    float scale_out = top / 127.0;
+    float inverse = 1.0 / scale_out;
+    if (gl_LocalInvocationIndex == 0) s[token] = scale_out;
+    for (uint r = 0; r < 3; r++) {
+        uint group = r * 16 + sg;
+        for (uint j = 0; j < 16; j++) tiles[T(j, lane)] = w[r][j];
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        float v[16];
+        for (uint b = 0; b < 16; b++) v[b] = tiles[T(lane, b)];
+        uvec4 word = round16(v, scale_out, inverse);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        uint w16 = group * 16 + lane;
+        q[(((token >> 5) * (HIDDEN_GROUPS * 8) + (w16 >> 1)) * 32 + (token & 31)) * 2 + (w16 & 1)] = word;
+    }
+}

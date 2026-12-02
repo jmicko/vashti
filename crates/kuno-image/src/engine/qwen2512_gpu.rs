@@ -1,7 +1,8 @@
 //! Qwen Image 2512's diffusion transformer on the Intel GPU: the block linears as INT8
 //! machine-code products (xe2/int8.rs) with ConvRot inputs, one joint attention per block
-//! (xe2/attend.rs), and the glue as OpenCL kernels (`xe2/qwen2512.cl`), a whole pass in one
-//! Level Zero command list. Checked against the CPU reference in `qwen2512_dit.rs`.
+//! (xe2/attend.rs), both run through Kuno's Mesa (`gpu::native`), and the glue as Vulkan
+//! shaders (`x25*.comp`), a whole step in one submission. Checked against the CPU reference in
+//! `qwen2512_dit.rs`.
 //!
 //! The file's weights are FP8 (e4m3) without scales. At load the block linears are widened,
 //! rotated in groups of 256 along their inputs and rounded to INT8 per output row (13.6 GB);
@@ -19,18 +20,14 @@ use rayon::prelude::*;
 use super::{
     dit::{GROUP, linear, quantize, rotate},
     dit_gpu::fast_kernel,
-    gpu::{Buffer, Gpu, Readback, bytes_of},
+    gpu::{Buffer, Gpu, Kernel, Readback, Step, bytes_of, shaders},
     qwen_dit::{rotary, time_embedding},
     qwen2512_dit::{
         CHANNELS, CONTEXT, DIM, HEAD, HEADS, HIDDEN, PAIRS, Qwen2512Dit, outlier_norms, patchify,
         positions, silu, unpatchify,
     },
     safetensors::Safetensors,
-    xe2::{
-        attend, int8,
-        level_zero::{self, LevelZero},
-        zebin,
-    },
+    xe2::{attend, int8},
 };
 
 /// Image rows are padded to the products' token block, text rows to their token tile.
@@ -65,73 +62,88 @@ const GATE2: usize = 5 * DIM;
 const ATTEND_GROUP: u32 = 8;
 const TEXT: usize = 1;
 
-/// The glue (`xe2/qwen2512.cl`, compiled for the B70 by `ocloc` into `xe2/qwen2512.bin`).
-const GLUE: &[u8] = include_bytes!("xe2/qwen2512.bin");
+/// The glue shaders (`x25*.comp`), in the argument order of the OpenCL kernels they replaced.
 struct Glue {
-    norm: level_zero::Kernel,
-    resnorm: level_zero::Kernel,
-    resid: level_zero::Kernel,
-    qk: level_zero::Kernel,
-    value: level_zero::Kernel,
-    merge: level_zero::Kernel,
-    hidden: level_zero::Kernel,
-    embed: level_zero::Kernel,
-    copy: level_zero::Kernel,
-    final_: level_zero::Kernel,
-    modulate: level_zero::Kernel,
-    modulate8: level_zero::Kernel,
+    /// LayerNorm, modulation and quantization, after the gated residual with `add`.
+    norm: Kernel,
+    resid: Kernel,
+    qk: Kernel,
+    value: Kernel,
+    merge: Kernel,
+    hidden: Kernel,
+    embed: Kernel,
+    copy: Kernel,
+    final_: Kernel,
+    modulate: Kernel,
+    modulate8: Kernel,
 }
 impl Glue {
-    fn new(fast: &LevelZero) -> Result<Self, &'static str> {
-        let k = |name: &str, group: u32| fast.compiled_kernel(GLUE, name, [group, 1, 1]);
+    fn new(gpu: &Gpu) -> Result<Self, &'static str> {
+        let k = |spirv: &[u8], bindings: usize, constants: usize, subgroup: bool| {
+            gpu.kernel(spirv, bindings, constants, subgroup.then_some(16))
+        };
         Ok(Self {
-            norm: k("k_norm", 256)?,
-            resnorm: k("k_resnorm", 256)?,
-            resid: k("k_resid", 64)?,
-            qk: k("k_qk", 64)?,
-            value: k("k_value", 256)?,
-            merge: k("k_merge", 256)?,
-            hidden: k("k_hidden", 256)?,
-            embed: k("k_embed", 256)?,
-            copy: k("k_copy", 256)?,
-            final_: k("k_final", 256)?,
-            modulate: k("k_mod", 256)?,
-            modulate8: k("k_mod8", 256)?,
+            norm: k(shaders::X25NORM, 6, 6, true)?,
+            resid: k(shaders::X25RESID, 5, 4, false)?,
+            qk: k(shaders::X25QK, 4, 7, true)?,
+            value: k(shaders::X25VALUE, 3, 4, false)?,
+            merge: k(shaders::X25MERGE, 4, 3, true)?,
+            hidden: k(shaders::X25HIDDEN, 4, 2, true)?,
+            embed: k(shaders::X25EMBED, 4, 1, false)?,
+            copy: k(shaders::X25COPY, 2, 1, false)?,
+            final_: k(shaders::X25FINAL, 5, 1, true)?,
+            modulate: k(shaders::X25MOD, 4, 2, true)?,
+            modulate8: k(shaders::X25MOD8, 5, 2, true)?,
         })
     }
 }
 
-/// A buffer in video memory with its Level Zero view.
-struct Shared {
-    buffer: Buffer,
-    memory: level_zero::Memory,
+/// A step's launches, run as one submission.
+/// A kernel launch: buffers, push constants, thread groups.
+type Launch<'a> = (&'a Kernel, Vec<&'a Buffer>, Vec<u32>, [u32; 3]);
+#[derive(Default)]
+struct Batch<'a> {
+    launches: Vec<Launch<'a>>,
 }
-impl Shared {
-    fn new(gpu: &Gpu, fast: &LevelZero, bytes: u64) -> Result<Self, &'static str> {
-        let buffer = gpu.shared(bytes)?;
-        let memory = fast.import(&gpu.export(&buffer)?, bytes)?;
-        Ok(Self { buffer, memory })
+impl<'a> Batch<'a> {
+    fn launch(
+        &mut self,
+        kernel: &'a Kernel,
+        buffers: &[&'a Buffer],
+        constants: &[u32],
+        groups: [u32; 3],
+    ) -> Result<(), &'static str> {
+        self.launches
+            .push((kernel, buffers.to_vec(), constants.to_vec(), groups));
+        Ok(())
     }
-    fn zeroed(gpu: &Gpu, fast: &LevelZero, bytes: u64) -> Result<Self, &'static str> {
-        let buffer = gpu.filled_shared(bytes, |to| {
-            to.fill(0);
-            Ok(())
-        })?;
-        let memory = fast.import(&gpu.export(&buffer)?, bytes)?;
-        Ok(Self { buffer, memory })
+    fn run(&self, gpu: &Gpu) -> Result<(), &'static str> {
+        let steps: Vec<Step> = self
+            .launches
+            .iter()
+            .map(|(kernel, buffers, constants, groups)| Step {
+                kernel,
+                buffers,
+                constants,
+                groups: *groups,
+            })
+            .collect();
+        gpu.pass(&steps)
     }
-    fn floats(gpu: &Gpu, fast: &LevelZero, values: &[f32]) -> Result<Self, &'static str> {
-        Self::bytes(gpu, fast, bytes_of(values))
-    }
-    fn bytes(gpu: &Gpu, fast: &LevelZero, values: &[u8]) -> Result<Self, &'static str> {
-        let bytes = values.len() as u64;
-        let buffer = gpu.filled_shared(bytes, |to| {
-            to.copy_from_slice(values);
-            Ok(())
-        })?;
-        let memory = fast.import(&gpu.export(&buffer)?, bytes)?;
-        Ok(Self { buffer, memory })
-    }
+}
+
+/// Buffers in video memory: zeroed, or holding `values`.
+fn zeroed(gpu: &Gpu, bytes: u64) -> Result<Buffer, &'static str> {
+    gpu.buffer(bytes)
+}
+fn floats(gpu: &Gpu, values: &[f32]) -> Result<Buffer, &'static str> {
+    bytes(gpu, bytes_of(values))
+}
+fn bytes(gpu: &Gpu, values: &[u8]) -> Result<Buffer, &'static str> {
+    gpu.filled(values.len() as u64, |to| {
+        to.copy_from_slice(values);
+        Ok(())
+    })
 }
 
 /// A matrix (its rows split over `tensors`) in the product's weight stream layout, with each
@@ -221,19 +233,18 @@ pub(super) fn float_matrix(
 /// basis with a scale per row (converted files, or rounded at load from BF16).
 enum Modulation {
     Fp8 {
-        weight: Shared,
-        bias: Shared,
+        weight: Buffer,
+        bias: Buffer,
     },
     Int8 {
-        weight: Shared,
-        scales: Shared,
-        bias: Shared,
+        weight: Buffer,
+        scales: Buffer,
+        bias: Buffer,
     },
 }
 impl Modulation {
     fn load(
         gpu: &Gpu,
-        fast: &LevelZero,
         file: &Safetensors,
         names: &[String],
         rows: usize,
@@ -243,7 +254,7 @@ impl Modulation {
             let base = name.strip_suffix(".weight").ok_or("model_tensor_invalid")?;
             bias.extend(file.floats(&format!("{base}.bias"), &[rows])?);
         }
-        let bias = Shared::floats(gpu, fast, &bias)?;
+        let bias = floats(gpu, &bias)?;
         if names.iter().all(|n| file.is_fp8(n))
             && names.iter().all(|n| {
                 let base = n.strip_suffix(".weight").unwrap_or(n);
@@ -255,7 +266,7 @@ impl Modulation {
                 weight.extend(file.fp8_bytes(name, &[rows, DIM])?);
             }
             return Ok(Self::Fp8 {
-                weight: Shared::bytes(gpu, fast, &weight)?,
+                weight: bytes(gpu, &weight)?,
                 bias,
             });
         }
@@ -274,8 +285,8 @@ impl Modulation {
         // SAFETY: i8 and u8 have the same size and alignment.
         let raw = unsafe { std::slice::from_raw_parts(weight.as_ptr().cast::<u8>(), weight.len()) };
         Ok(Self::Int8 {
-            weight: Shared::bytes(gpu, fast, raw)?,
-            scales: Shared::floats(gpu, fast, &scales)?,
+            weight: bytes(gpu, raw)?,
+            scales: floats(gpu, &scales)?,
             bias,
         })
     }
@@ -283,8 +294,8 @@ impl Modulation {
 
 /// One stream's weights in one block.
 struct StreamWeights {
-    matrices: [Shared; 4],
-    vectors: Shared,
+    matrices: [Buffer; 4],
+    vectors: Buffer,
 }
 /// One block: the image and text streams' weights and their modulation rows
 /// (`[stream][6 * DIM][DIM]`) with biases.
@@ -297,7 +308,6 @@ struct Layer {
 impl Layer {
     fn load(
         gpu: &Gpu,
-        fast: &LevelZero,
         model: &Qwen2512Dit,
         layer: usize,
     ) -> Result<Self, &'static str> {
@@ -337,9 +347,7 @@ impl Layer {
                     }
                     Ok(())
                 })?;
-                let buffer = gpu.place(&staged, true)?;
-                let memory = fast.import(&gpu.export(&buffer)?, staged.bytes())?;
-                Ok::<_, &'static str>((Shared { buffer, memory }, scales))
+                Ok::<_, &'static str>((gpu.place(&staged)?, scales))
             };
             let a = |part: &str| name(&format!("attn.{part}.weight"));
             let (qkv_matrix, _) = matrix(&qkv.map(a), QKV, true)?;
@@ -350,7 +358,7 @@ impl Layer {
             vectors[fc2_scale_at..fc2_scale_at + DIM].copy_from_slice(&fc2_scales);
             Ok(StreamWeights {
                 matrices: [qkv_matrix, out_matrix, fc1, fc2],
-                vectors: Shared::floats(gpu, fast, &vectors)?,
+                vectors: floats(gpu, &vectors)?,
             })
         };
         let image = stream(
@@ -371,7 +379,6 @@ impl Layer {
             .collect::<Result<Vec<_>, _>>()?;
         let modulation = Modulation::load(
             gpu,
-            fast,
             file,
             &[name("img_mod.1.weight"), name("txt_mod.1.weight")],
             MOD_ROWS,
@@ -470,36 +477,35 @@ struct StreamWork {
     /// Query slot and key index of the stream's first token.
     slot: usize,
     key: usize,
-    x: Shared,
-    bytes: Shared,
-    scales: Shared,
-    sums: Shared,
-    turns: Shared,
+    x: Buffer,
+    bytes: Buffer,
+    scales: Buffer,
+    sums: Buffer,
+    turns: Buffer,
     /// Text only: the prompt's rows, copied into `x` at the start of a pass.
-    start: Option<Shared>,
-    products: [(level_zero::Kernel, [u32; 3]); 4],
+    start: Option<Buffer>,
+    products: [(Kernel, [u32; 3]); 4],
 }
 
 /// Buffers and kernels of one pass shape: an image of `height x width` tokens and a prompt
 /// of `text` tokens.
 struct Work {
     streams: [StreamWork; 2],
-    query: Shared,
-    kv: Shared,
-    mixed: Shared,
-    weights: Shared,
-    rows: Shared,
-    out: Shared,
+    query: Buffer,
+    kv: Buffer,
+    mixed: Buffer,
+    weights: Buffer,
+    rows: Buffer,
+    out: Buffer,
     readback: Readback,
     query_tiles: u32,
     key_tiles: u32,
-    attend: (level_zero::Kernel, [u32; 3]),
-    attend8: (level_zero::Kernel, [u32; 3]),
+    attend: (Kernel, [u32; 3]),
+    attend8: (Kernel, [u32; 3]),
 }
 impl Work {
     fn new(
         gpu: &Gpu,
-        fast: &LevelZero,
         height: usize,
         width: usize,
         text: usize,
@@ -525,7 +531,7 @@ impl Work {
                       turns: Vec<f32>,
                       text: bool|
          -> Result<StreamWork, &'static str> {
-            let product = |which: usize| -> Result<(level_zero::Kernel, [u32; 3]), &'static str> {
+            let product = |which: usize| -> Result<(Kernel, [u32; 3]), &'static str> {
                 let (rows, columns) = PRODUCTS[which];
                 let shape = match which {
                     QKV => int8::Shape::scaled8(padded, rows, columns, QKV_SCALES as u32),
@@ -539,9 +545,9 @@ impl Work {
                     ..shape
                 };
                 let kernel = if which == QKV || which == FC1 {
-                    super::xe2::load(fast, &int8::kernel(&shape), 4)?
+                    gpu.native(&int8::kernel(&shape), 4, 1)?
                 } else {
-                    fast_kernel(fast, &shape)?
+                    fast_kernel(gpu, &shape)?
                 };
                 Ok((kernel, shape.groups(rows)))
             };
@@ -551,13 +557,13 @@ impl Work {
                 padded,
                 slot,
                 key,
-                x: Shared::zeroed(gpu, fast, (padded * DIM * 4) as u64)?,
-                bytes: Shared::zeroed(gpu, fast, (padded * HIDDEN + int8::SLACK) as u64)?,
-                scales: Shared::zeroed(gpu, fast, ((padded + 64) * 4) as u64)?,
-                sums: Shared::zeroed(gpu, fast, sums)?,
-                turns: Shared::floats(gpu, fast, &turns)?,
+                x: zeroed(gpu, (padded * DIM * 4) as u64)?,
+                bytes: zeroed(gpu, (padded * HIDDEN + int8::SLACK) as u64)?,
+                scales: zeroed(gpu, ((padded + 64) * 4) as u64)?,
+                sums: zeroed(gpu, sums)?,
+                turns: floats(gpu, &turns)?,
                 start: if text {
-                    Some(Shared::zeroed(gpu, fast, (padded * DIM * 4) as u64)?)
+                    Some(zeroed(gpu, (padded * DIM * 4) as u64)?)
                 } else {
                     None
                 },
@@ -578,29 +584,21 @@ impl Work {
             })
             .ok_or("gpu_unsupported")?;
         let attention = |shape: &attend::Shape| -> Result<_, &'static str> {
-            let native = zebin::write(&zebin::Kernel {
-                name: "attend",
-                code: &attend::kernel(shape),
-                grf: 256,
-                pointers: 4,
-            });
-            let kernel = fast.kernel(&native, "attend", 4)?;
-            kernel.set_group([16 * ATTEND_GROUP, 1, 1])?;
-            Ok((kernel, shape.groups(HEADS)))
+            Ok((
+                gpu.native(&attend::kernel(shape), 4, ATTEND_GROUP)?,
+                shape.groups(HEADS),
+            ))
         };
         Ok(Self {
             streams,
             // Slots no pass writes stay zero (finite scores for the padding queries).
-            query: Shared::zeroed(gpu, fast, (HEADS * queries * HEAD * 2) as u64)?,
-            kv: Shared::zeroed(
-                gpu,
-                fast,
-                (HEADS * keys / attend::TILE * attend::CHUNK_BYTES + attend::SLACK) as u64,
+            query: zeroed(gpu, (HEADS * queries * HEAD * 2) as u64)?,
+            kv: zeroed(gpu, (HEADS * keys / attend::TILE * attend::CHUNK_BYTES + attend::SLACK) as u64,
             )?,
-            mixed: Shared::zeroed(gpu, fast, (HEADS * queries * HEAD * 4) as u64)?,
-            weights: Shared::zeroed(gpu, fast, (HEADS * queries * 4) as u64)?,
-            rows: Shared::zeroed(gpu, fast, (pi * CHANNELS * 4) as u64)?,
-            out: Shared::zeroed(gpu, fast, (pi * CHANNELS * 4) as u64)?,
+            mixed: zeroed(gpu, (HEADS * queries * HEAD * 4) as u64)?,
+            weights: zeroed(gpu, (HEADS * queries * 4) as u64)?,
+            rows: zeroed(gpu, (pi * CHANNELS * 4) as u64)?,
+            out: zeroed(gpu, (pi * CHANNELS * 4) as u64)?,
             readback: gpu.readback((image * CHANNELS * 4) as u64)?,
             query_tiles: (queries / attend::TILE) as u32,
             key_tiles: (keys / attend::TILE) as u32,
@@ -615,31 +613,29 @@ impl Work {
 
 pub struct Qwen2512Gpu {
     gpu: Gpu,
-    fast: LevelZero,
     glue: Glue,
     layers: Vec<Layer>,
     small: Small,
-    img_in: (Shared, Shared),
-    proj_out: (Shared, Shared),
+    img_in: (Buffer, Buffer),
+    proj_out: (Buffer, Buffer),
     final_modulation: Modulation,
     /// This step's modulation rows `[block][stream][6 * DIM]`, and the output head's (scale,
     /// shift).
-    mods: Shared,
-    final_mods: Shared,
+    mods: Buffer,
+    final_mods: Buffer,
     /// This step's `silu(time embedding)`, and rotated in groups of 256 for INT8 modulation.
-    time_rotated: Shared,
-    time: Shared,
+    time_rotated: Buffer,
+    time: Buffer,
     work: Mutex<HashMap<(usize, usize, usize), Work>>,
 }
 impl Qwen2512Gpu {
     pub fn load(gpu: Gpu, path: &Path) -> Result<Self, &'static str> {
-        if !gpu.shares() {
+        // Without machine code (another card or driver): the Vulkan engine.
+        if !gpu.has_native() {
             return Err("gpu_unsupported");
         }
         let model = Qwen2512Dit::open(path)?;
-        // Without Level Zero (not installed, or no device for it): the Vulkan engine.
-        let fast = LevelZero::open().map_err(|_| "gpu_unsupported")?;
-        super::dit_gpu::self_check(&gpu, Some(&fast))?;
+        super::dit_gpu::self_check(&gpu, true)?;
         let next = std::sync::atomic::AtomicUsize::new(0);
         let loaded: Vec<Vec<(usize, Result<Layer, &'static str>)>> = std::thread::scope(|scope| {
             let loaders: Vec<_> = (0..3)
@@ -651,7 +647,7 @@ impl Qwen2512Gpu {
                             if layer >= model.layers {
                                 return done;
                             }
-                            let result = Layer::load(&gpu, &fast, &model, layer);
+                            let result = Layer::load(&gpu, &model, layer);
                             let failed = result.is_err();
                             done.push((layer, result));
                             if failed {
@@ -679,8 +675,8 @@ impl Qwen2512Gpu {
         let small = Small::read(&model)?;
         let pair = |w: &str, ws: &[usize], b: &str, bs: &[usize]| -> Result<_, &'static str> {
             Ok((
-                Shared::floats(&gpu, &fast, &f(w, ws)?)?,
-                Shared::floats(&gpu, &fast, &f(b, bs)?)?,
+                floats(&gpu, &f(w, ws)?)?,
+                floats(&gpu, &f(b, bs)?)?,
             ))
         };
         let img_in = pair("img_in.weight", &[DIM, CHANNELS], "img_in.bias", &[DIM])?;
@@ -692,19 +688,17 @@ impl Qwen2512Gpu {
         )?;
         let final_modulation = Modulation::load(
             &gpu,
-            &fast,
             &model.file,
             &[model.name("norm_out.linear.weight")],
             2 * DIM,
         )?;
-        let mods = Shared::new(&gpu, &fast, ((layers.len() * BLOCK_MODS) * 4) as u64)?;
-        let final_mods = Shared::new(&gpu, &fast, (2 * DIM * 4) as u64)?;
-        let time = Shared::new(&gpu, &fast, (DIM * 4) as u64)?;
-        let time_rotated = Shared::new(&gpu, &fast, (DIM * 4) as u64)?;
-        let glue = Glue::new(&fast)?;
+        let mods = zeroed(&gpu, ((layers.len() * BLOCK_MODS) * 4) as u64)?;
+        let final_mods = zeroed(&gpu, (2 * DIM * 4) as u64)?;
+        let time = zeroed(&gpu, (DIM * 4) as u64)?;
+        let time_rotated = zeroed(&gpu, (DIM * 4) as u64)?;
+        let glue = Glue::new(&gpu)?;
         Ok(Self {
             gpu,
-            fast,
             glue,
             layers,
             small,
@@ -741,65 +735,25 @@ impl Qwen2512Gpu {
         times: &Times,
         fast: bool,
     ) -> Result<Vec<Vec<f32>>, &'static str> {
-        use level_zero::Arg::{Memory as M, U32 as U};
         let gpu = &self.gpu;
-        let g = &self.glue;
         let mut works = self.work.lock().map_err(|_| "gpu_failed")?;
         for prompt in prompts {
             let key = (height, width, prompt.tokens);
             if let std::collections::hash_map::Entry::Vacant(entry) = works.entry(key) {
-                entry.insert(Work::new(gpu, &self.fast, height, width, prompt.tokens)?);
+                entry.insert(Work::new(gpu, height, width, prompt.tokens)?);
             }
         }
         let rows = patchify(x, height, width);
-        gpu.upload(&self.time.buffer, 0, bytes_of(&times.silu))?;
+        gpu.upload(&self.time, 0, bytes_of(&times.silu))?;
         let mut rotated = times.silu.clone();
         for group in rotated.chunks_exact_mut(GROUP) {
             rotate(group.try_into().map_err(|_| "gpu_failed")?);
         }
-        gpu.upload(&self.time_rotated.buffer, 0, bytes_of(&rotated))?;
-        let mut batch = self.fast.batch()?;
+        gpu.upload(&self.time_rotated, 0, bytes_of(&rotated))?;
+        let mut batch = Batch::default();
         // This step's modulation rows, shared by the passes.
-        let modulate = |batch: &mut level_zero::Batch,
-                        m: &Modulation,
-                        out: &Shared,
-                        rows: usize,
-                        first: usize| {
-            let groups = [(rows / 16) as u32, 1, 1];
-            match m {
-                Modulation::Fp8 { weight, bias } => batch.launch(
-                    &g.modulate,
-                    &[
-                        M(&weight.memory),
-                        M(&bias.memory),
-                        M(&self.time.memory),
-                        M(&out.memory),
-                        U(rows as u32),
-                        U(first as u32),
-                    ],
-                    groups,
-                ),
-                Modulation::Int8 {
-                    weight,
-                    scales,
-                    bias,
-                } => batch.launch(
-                    &g.modulate8,
-                    &[
-                        M(&weight.memory),
-                        M(&scales.memory),
-                        M(&bias.memory),
-                        M(&self.time_rotated.memory),
-                        M(&out.memory),
-                        U(rows as u32),
-                        U(first as u32),
-                    ],
-                    groups,
-                ),
-            }
-        };
         for (index, layer) in self.layers.iter().enumerate() {
-            modulate(
+            self.modulate(
                 &mut batch,
                 &layer.modulation,
                 &self.mods,
@@ -807,7 +761,7 @@ impl Qwen2512Gpu {
                 index * BLOCK_MODS,
             )?;
         }
-        modulate(
+        self.modulate(
             &mut batch,
             &self.final_modulation,
             &self.final_mods,
@@ -816,63 +770,82 @@ impl Qwen2512Gpu {
         )?;
         for prompt in prompts {
             let w = &works[&(height, width, prompt.tokens)];
-            gpu.upload(&w.rows.buffer, 0, bytes_of(&rows))?;
+            gpu.upload(&w.rows, 0, bytes_of(&rows))?;
             let text = w.streams[TEXT].start.as_ref().ok_or("gpu_failed")?;
-            gpu.upload(&text.buffer, 0, bytes_of(&prompt.rows))?;
+            gpu.upload(text, 0, bytes_of(&prompt.rows))?;
             self.pass(&mut batch, w, fast)?;
         }
-        batch.run()?;
+        batch.run(gpu)?;
         let mut outputs = Vec::with_capacity(prompts.len());
         for prompt in prompts {
             let w = &works[&(height, width, prompt.tokens)];
             let mut result = vec![0f32; height * width * CHANNELS];
-            gpu.read_floats(&w.out.buffer, 0, &w.readback, &mut result)?;
+            gpu.read_floats(&w.out, 0, &w.readback, &mut result)?;
             outputs.push(unpatchify(&result, height, width));
         }
         Ok(outputs)
     }
 
+    /// The launch making `rows` modulation outputs of `m` at `out[first..]`.
+    fn modulate<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        m: &'a Modulation,
+        out: &'a Buffer,
+        rows: usize,
+        first: usize,
+    ) -> Result<(), &'static str> {
+        let g = &self.glue;
+        let groups = [(rows / 16) as u32, 1, 1];
+        let constants = [rows as u32, first as u32];
+        match m {
+            Modulation::Fp8 { weight, bias } => batch.launch(
+                &g.modulate,
+                &[weight, bias, &self.time, out],
+                &constants,
+                groups,
+            ),
+            Modulation::Int8 {
+                weight,
+                scales,
+                bias,
+            } => batch.launch(
+                &g.modulate8,
+                &[weight, scales, bias, &self.time_rotated, out],
+                &constants,
+                groups,
+            ),
+        }
+    }
+
     /// One pass's launches: embed, every block, the output head.
-    fn pass(
-        &self,
-        batch: &mut level_zero::Batch,
-        w: &Work,
+    fn pass<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        w: &'a Work,
         int8: bool,
     ) -> Result<(), &'static str> {
-        use level_zero::Arg::{Memory as M, U32 as U};
         let g = &self.glue;
-        let mods = &self.mods.memory;
+        let mods = &self.mods;
         let [image, text] = &w.streams;
         batch.launch(
             &g.embed,
-            &[
-                M(&w.rows.memory),
-                M(&self.img_in.0.memory),
-                M(&self.img_in.1.memory),
-                M(&image.x.memory),
-                U(image.tokens as u32),
-            ],
+            &[&w.rows, &self.img_in.0, &self.img_in.1, &image.x], &[image.tokens as u32],
             [image.padded as u32, 1, 1],
         )?;
         let count = (text.padded * DIM / 4) as u32;
         let start = text.start.as_ref().ok_or("gpu_failed")?;
         batch.launch(
             &g.copy,
-            &[M(&start.memory), M(&text.x.memory), U(count)],
+            &[start, &text.x], &[count],
             [count.div_ceil(256), 1, 1],
         )?;
         let base = |layer: usize, stream: usize| layer * BLOCK_MODS + stream * MOD_ROWS;
         for (s, work) in w.streams.iter().enumerate() {
             batch.launch(
                 &g.norm,
-                &[
-                    M(&work.x.memory),
-                    M(mods),
-                    M(&work.bytes.memory),
-                    M(&work.scales.memory),
-                    U(work.tokens as u32),
-                    U((base(0, s) + SHIFT1) as u32),
-                ],
+                &[&work.x, mods, &work.bytes, &work.scales, &work.sums, &work.x],
+                &[work.tokens as u32, (base(0, s) + SHIFT1) as u32, 0, 0, 0, 0],
                 [work.padded as u32, 1, 1],
             )?;
         }
@@ -882,16 +855,11 @@ impl Qwen2512Gpu {
             let int8 = int8 && !layer.outlier;
             for (s, work) in w.streams.iter().enumerate() {
                 let weights = &layer.streams[s];
-                let v = &weights.vectors.memory;
+                let v = &weights.vectors;
                 let (kernel, groups) = &work.products[QKV];
                 batch.launch(
                     kernel,
-                    &[
-                        M(&work.bytes.memory),
-                        M(&weights.matrices[QKV].memory),
-                        M(&work.sums.memory),
-                        M(&work.scales.memory),
-                    ],
+                    &[&work.bytes, &weights.matrices[QKV], &work.sums, &work.scales], &[],
                     *groups,
                 )?;
                 for (side, first, tiles, to) in [
@@ -900,45 +868,20 @@ impl Qwen2512Gpu {
                 ] {
                     batch.launch(
                         &g.qk,
-                        &[
-                            M(&work.sums.memory),
-                            M(v),
-                            M(&work.turns.memory),
-                            M(&to.memory),
-                            U(work.tokens as u32),
-                            U(first as u32),
-                            U(tiles),
-                            U(side),
-                            U(if side == 0 { QUERY_NORM } else { KEY_NORM } as u32),
-                            U(QKV_BIAS as u32),
-                            U(u32::from(int8)),
-                        ],
+                        &[&work.sums, v, &work.turns, to], &[work.tokens as u32, first as u32, tiles, side, if side == 0 { QUERY_NORM } else { KEY_NORM } as u32, QKV_BIAS as u32, u32::from(int8)],
                         [(HEADS / 4) as u32, work.tokens as u32, 1],
                     )?;
                 }
                 batch.launch(
                     &g.value,
-                    &[
-                        M(&work.sums.memory),
-                        M(v),
-                        M(&w.kv.memory),
-                        U(work.tokens as u32),
-                        U(work.key as u32),
-                        U(w.key_tiles),
-                        U(QKV_BIAS as u32),
-                    ],
+                    &[&work.sums, v, &w.kv], &[work.tokens as u32, work.key as u32, w.key_tiles, QKV_BIAS as u32],
                     [(DIM / 4 / 256) as u32, work.tokens as u32, 1],
                 )?;
             }
             let (attend, groups) = if int8 { &w.attend8 } else { &w.attend };
             batch.launch(
                 attend,
-                &[
-                    M(&w.query.memory),
-                    M(&w.kv.memory),
-                    M(&w.mixed.memory),
-                    M(&w.weights.memory),
-                ],
+                &[&w.query, &w.kv, &w.mixed, &w.weights], &[],
                 *groups,
             )?;
             for (s, work) in w.streams.iter().enumerate() {
@@ -947,110 +890,52 @@ impl Qwen2512Gpu {
                     continue;
                 }
                 let weights = &layer.streams[s];
-                let v = &weights.vectors.memory;
+                let v = &weights.vectors;
                 let b = base(index, s);
-                let product = |batch: &mut level_zero::Batch, which: usize, scaled: bool| {
+                let product = |batch: &mut Batch<'a>, which: usize, scaled: bool| {
                     let (kernel, groups) = &work.products[which];
                     if scaled {
                         batch.launch(
                             kernel,
-                            &[
-                                M(&work.bytes.memory),
-                                M(&weights.matrices[which].memory),
-                                M(&work.sums.memory),
-                                M(&work.scales.memory),
-                            ],
+                            &[&work.bytes, &weights.matrices[which], &work.sums, &work.scales], &[],
                             *groups,
                         )
                     } else {
                         batch.launch(
                             kernel,
-                            &[
-                                M(&work.bytes.memory),
-                                M(&weights.matrices[which].memory),
-                                M(&work.sums.memory),
-                            ],
+                            &[&work.bytes, &weights.matrices[which], &work.sums], &[],
                             *groups,
                         )
                     }
                 };
                 batch.launch(
                     &g.merge,
-                    &[
-                        M(&w.mixed.memory),
-                        M(&w.weights.memory),
-                        M(&work.bytes.memory),
-                        M(&work.scales.memory),
-                        U(work.tokens as u32),
-                        U(w.query_tiles),
-                        U(work.slot as u32),
-                    ],
+                    &[&w.mixed, &w.weights, &work.bytes, &work.scales], &[work.tokens as u32, w.query_tiles, work.slot as u32],
                     [work.padded as u32, 1, 1],
                 )?;
                 product(batch, OUT, false)?;
                 batch.launch(
-                    &g.resnorm,
-                    &[
-                        M(&work.x.memory),
-                        M(mods),
-                        M(&work.bytes.memory),
-                        M(&work.scales.memory),
-                        M(&work.sums.memory),
-                        M(v),
-                        U(work.tokens as u32),
-                        U((b + SHIFT2) as u32),
-                        U(OUT_SCALE as u32),
-                        U(OUT_BIAS as u32),
-                        U((b + GATE1) as u32),
-                    ],
+                    &g.norm,
+                    &[&work.x, mods, &work.bytes, &work.scales, &work.sums, v], &[work.tokens as u32, (b + SHIFT2) as u32, OUT_SCALE as u32, OUT_BIAS as u32, (b + GATE1) as u32, 1],
                     [work.padded as u32, 1, 1],
                 )?;
                 product(batch, FC1, true)?;
                 batch.launch(
                     &g.hidden,
-                    &[
-                        M(&work.sums.memory),
-                        M(v),
-                        M(&work.scales.memory),
-                        M(&work.bytes.memory),
-                        U(work.tokens as u32),
-                        U(FC1_BIAS as u32),
-                    ],
+                    &[&work.sums, v, &work.scales, &work.bytes], &[work.tokens as u32, FC1_BIAS as u32],
                     [work.padded as u32, 1, 1],
                 )?;
                 product(batch, FC2, false)?;
                 if last {
                     batch.launch(
                         &g.resid,
-                        &[
-                            M(&work.x.memory),
-                            M(&work.sums.memory),
-                            M(&work.scales.memory),
-                            M(v),
-                            M(mods),
-                            U(work.tokens as u32),
-                            U(FC2_SCALE as u32),
-                            U(FC2_BIAS as u32),
-                            U((b + GATE2) as u32),
-                        ],
+                        &[&work.x, &work.sums, &work.scales, v, mods], &[work.tokens as u32, FC2_SCALE as u32, FC2_BIAS as u32, (b + GATE2) as u32],
                         [(DIM / 4 / 64) as u32, work.padded as u32, 1],
                     )?;
                 } else {
                     batch.launch(
-                        &g.resnorm,
-                        &[
-                            M(&work.x.memory),
-                            M(mods),
-                            M(&work.bytes.memory),
-                            M(&work.scales.memory),
-                            M(&work.sums.memory),
-                            M(v),
-                            U(work.tokens as u32),
-                            U((base(index + 1, s) + SHIFT1) as u32),
-                            U(FC2_SCALE as u32),
-                            U(FC2_BIAS as u32),
-                            U((b + GATE2) as u32),
-                        ],
+                        &g.norm,
+                        &[&work.x, mods, &work.bytes, &work.scales, &work.sums, v], &[work.tokens as u32, (base(index + 1, s) + SHIFT1) as u32, FC2_SCALE as u32, FC2_BIAS as u32, (b + GATE2) as u32, 1],
                         [work.padded as u32, 1, 1],
                     )?;
                 }
@@ -1058,14 +943,7 @@ impl Qwen2512Gpu {
         }
         batch.launch(
             &g.final_,
-            &[
-                M(&image.x.memory),
-                M(&self.final_mods.memory),
-                M(&self.proj_out.0.memory),
-                M(&self.proj_out.1.memory),
-                M(&w.out.memory),
-                U(image.tokens as u32),
-            ],
+            &[&image.x, &self.final_mods, &self.proj_out.0, &self.proj_out.1, &w.out], &[image.tokens as u32],
             [image.tokens as u32, 1, 1],
         )?;
         Ok(())

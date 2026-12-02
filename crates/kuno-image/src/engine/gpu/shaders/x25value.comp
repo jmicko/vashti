@@ -1,0 +1,32 @@
+// Qwen Image 2512 values (with bias) into the key/value stream (xe2/attend.rs) at key index
+// `first + token`. Dispatch: x = 768 / 256, y = live tokens.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "x25common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Sums { uvec2 g[]; };
+layout(set = 0, binding = 1) readonly buffer Vectors { vec4 vec[]; };
+layout(set = 0, binding = 2) writeonly buffer Stream { float16_t vt[]; };
+layout(push_constant) uniform Constants {
+    uint tokens;
+    uint first;
+    uint key_tiles;
+    uint bias_first;
+} p;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint token = gl_GlobalInvocationID.y;
+    if (token >= p.tokens || c >= DIM4) return;
+    vec4 v = widen(g[token * (3 * DIM4) + 2 * DIM4 + c]) + vec[(p.bias_first >> 2) + 2 * DIM4 + c];
+    uint head = c >> 5, ch = (c & 31) * 4;
+    uint key = p.first + token;
+    uint at = (head * p.key_tiles + (key >> 4)) * 4096 + 2048 + ch * 16 + (key & 15);
+    vt[at] = float16_t(v.x);
+    vt[at + 16] = float16_t(v.y);
+    vt[at + 32] = float16_t(v.z);
+    vt[at + 48] = float16_t(v.w);
+}

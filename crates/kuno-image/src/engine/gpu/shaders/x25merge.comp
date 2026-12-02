@@ -1,0 +1,33 @@
+// Qwen Image 2512: the attention output of query slots `first..` (xe2/attend.rs's layout,
+// divided by the softmax sums) gathered into rows, rotated and rounded to INT8 for the out
+// product. Dispatch: x = padded tokens.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define ROW_MEMORY
+#include "x25common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Mixed { float o[]; };
+layout(set = 0, binding = 1) readonly buffer Weights { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer Bytes { uvec4 q[]; };
+layout(set = 0, binding = 3) writeonly buffer Scales { float s[]; };
+layout(push_constant) uniform Constants { uint tokens; uint query_tiles; uint first; } p;
+
+void main() {
+    uint token = gl_WorkGroupID.x;
+    uint slot = gl_LocalInvocationIndex;
+    uint at_slot = p.first + token;
+    for (uint i = slot; i < DIM4; i += 256) {
+        uint tile = (i >> 5) * p.query_tiles + (at_slot >> 4);
+        uint lane = at_slot & 15;
+        float scale = token < p.tokens ? 1.0 / w[tile * 16 + lane] : 0.0;
+        uint at = (tile * 128 + (i & 31) * 4) * 16 + lane;
+        mem[i * 4] = o[at] * scale;
+        mem[i * 4 + 1] = o[at + 16] * scale;
+        mem[i * 4 + 2] = o[at + 32] * scale;
+        mem[i * 4 + 3] = o[at + 48] * scale;
+    }
+    barrier();
+    float top = rotate_row();
+    ROUND_ROW(q, s, token, top)
+}

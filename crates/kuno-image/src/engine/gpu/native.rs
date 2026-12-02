@@ -170,7 +170,7 @@ impl Template {
             return Err(bad);
         }
         let code = r.u32()? as usize;
-        if code % 4 != 0 {
+        if !code.is_multiple_of(4) {
             return Err(bad);
         }
         r.bytes(code)?;

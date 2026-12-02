@@ -1,6 +1,7 @@
 //! Qwen Image 2.1's diffusion transformer on the GPU: INT8 products and attention as Xe2
-//! machine code (xe2/int8.rs, xe2/attend.rs), the glue as Vulkan shaders (`q*.comp`). Checked
-//! against the CPU reference in `qwen_dit.rs`.
+//! machine code (xe2/int8.rs, xe2/attend.rs, run through Kuno's Mesa: `gpu::native`), the
+//! glue as Vulkan shaders (`q*.comp`); a whole step is one submission. Checked against the
+//! CPU reference in `qwen_dit.rs`.
 //!
 //! The prompt and reference images form a prefix whose keys and values do not depend on the
 //! step (they are modulated with the time-zero row and never attend to the target), so they
@@ -18,11 +19,7 @@ use super::{
     gpu::{Buffer, Gpu, Kernel, Readback, bytes_of, shaders},
     qwen_dit::{self, CHANNELS, CONTEXT, DIM, HEAD, HEADS, HIDDEN, Layout, PAIRS, QwenDit},
     safetensors::Safetensors,
-    xe2::{
-        attend, int8,
-        level_zero::{self, LevelZero},
-        zebin,
-    },
+    xe2::{attend, int8},
 };
 
 /// Tokens are padded to the products' token block.
@@ -65,11 +62,15 @@ pub struct Kernels {
     prefix: Kernel,
     mask: Kernel,
     embed: Kernel,
-    fast: LevelZero,
+    /// Queries and keys, and the prefix's keys, as bytes for the int8 attention.
+    qk8: Kernel,
+    prefix8: Kernel,
+    final_: Kernel,
 }
 impl Kernels {
     pub fn new(gpu: &Gpu) -> Result<Self, &'static str> {
-        if !gpu.shares() {
+        // Without machine code (another card or driver): the Vulkan engine.
+        if !gpu.has_native() {
             return Err("gpu_unsupported");
         }
         Ok(Self {
@@ -83,8 +84,9 @@ impl Kernels {
             prefix: gpu.kernel(shaders::QPREFIX, 4, 4, None)?,
             mask: gpu.kernel(shaders::QMASK, 4, 5, Some(16))?,
             embed: gpu.kernel(shaders::QEMBED, 3, 1, None)?,
-            // Without Level Zero (not installed, or no device for it): the Vulkan engine.
-            fast: LevelZero::open().map_err(|_| "gpu_unsupported")?,
+            qk8: gpu.kernel(shaders::QQK8, 4, 4, Some(16))?,
+            prefix8: gpu.kernel(shaders::QPREFIX8, 4, 4, Some(16))?,
+            final_: gpu.kernel(shaders::QFINAL, 4, 1, Some(16))?,
         })
     }
 }
@@ -93,20 +95,13 @@ impl Kernels {
 /// stream layout (query, key and value rows as one matrix), and the vectors at the offsets
 /// above.
 pub struct Layer {
-    matrices: [(Buffer, level_zero::Memory); 4],
-    vectors: Shared,
+    matrices: [Buffer; 4],
+    vectors: Buffer,
 }
 impl Layer {
-    pub fn load(
-        gpu: &Gpu,
-        kernels: &Kernels,
-        file: &Safetensors,
-        layer: usize,
-    ) -> Result<Self, &'static str> {
+    pub fn load(gpu: &Gpu, file: &Safetensors, layer: usize) -> Result<Self, &'static str> {
         let name = |part: &str| format!("transformer_blocks.{layer}.{part}");
-        let matrix = |parts: &[&str],
-                      which: usize|
-         -> Result<(Buffer, level_zero::Memory), &'static str> {
+        let matrix = |parts: &[&str], which: usize| -> Result<Buffer, &'static str> {
             let (rows, columns) = PRODUCTS[which];
             let per_part = rows / parts.len();
             let tile = int8::OUTPUTS * columns;
@@ -146,9 +141,7 @@ impl Layer {
                     },
                 )
             })?;
-            let buffer = gpu.place(&staged, true)?;
-            let stream = kernels.fast.import(&gpu.export(&buffer)?, staged.bytes())?;
-            Ok((buffer, stream))
+            gpu.place(&staged)
         };
         let mut vectors = Vec::with_capacity(VECTORS);
         vectors.extend(file.floats(&name("attn.norm_q.weight"), &[HEAD])?);
@@ -161,7 +154,7 @@ impl Layer {
         vectors.extend(file.f32(&name("img_mlp.out.weight_scale"), &[DIM, 1])?);
         // The feed-forward input product ends in its activation (`int8::Shape::gated8`): its
         // rows are stored in `gated_rows` order with their scales after the stream.
-        let gated = || -> Result<(Buffer, level_zero::Memory), &'static str> {
+        let gated = || -> Result<Buffer, &'static str> {
             let (rows, columns) = PRODUCTS[FC1];
             let tensor = name("img_mlp.gate_up.weight");
             let scales = file.f32(&name("img_mlp.gate_up.weight_scale"), &[rows, 1])?;
@@ -185,9 +178,7 @@ impl Layer {
                     },
                 )
             })?;
-            let buffer = gpu.place(&staged, true)?;
-            let stream = kernels.fast.import(&gpu.export(&buffer)?, staged.bytes())?;
-            Ok((buffer, stream))
+            gpu.place(&staged)
         };
         Ok(Self {
             matrices: [
@@ -196,7 +187,7 @@ impl Layer {
                 gated()?,
                 matrix(&["img_mlp.out"], FC2)?,
             ],
-            vectors: Shared::floats(gpu, &kernels.fast, &vectors)?,
+            vectors: floats(gpu, &vectors)?,
         })
     }
 }
@@ -211,63 +202,12 @@ fn balanced(shape: int8::Shape) -> int8::Shape {
     }
 }
 
-/// A buffer in video memory that both Vulkan and the Level Zero kernels use.
-struct Shared {
-    buffer: Buffer,
-    memory: level_zero::Memory,
-}
-impl Shared {
-    fn new(gpu: &Gpu, fast: &LevelZero, bytes: u64) -> Result<Self, &'static str> {
-        let buffer = gpu.shared(bytes)?;
-        let memory = fast.import(&gpu.export(&buffer)?, bytes)?;
-        Ok(Self { buffer, memory })
-    }
-    fn floats(gpu: &Gpu, fast: &LevelZero, values: &[f32]) -> Result<Self, &'static str> {
-        let bytes = values.len() as u64 * 4;
-        let buffer = gpu.filled_shared(bytes, |to| {
-            to.copy_from_slice(bytes_of(values));
-            Ok(())
-        })?;
-        let memory = fast.import(&gpu.export(&buffer)?, bytes)?;
-        Ok(Self { buffer, memory })
-    }
-}
-
-/// The step's glue as OpenCL kernels (`xe2/qwen.cl`, compiled for the B70 by `ocloc` into
-/// `xe2/qwen.bin`) on the Level Zero queue.
-const GLUE: &[u8] = include_bytes!("xe2/qwen.bin");
-struct Glue {
-    norm: level_zero::Kernel,
-    resnorm: level_zero::Kernel,
-    resid: level_zero::Kernel,
-    qk: level_zero::Kernel,
-    qk8: level_zero::Kernel,
-    value: level_zero::Kernel,
-    prefix: level_zero::Kernel,
-    prefix8: level_zero::Kernel,
-    merge: level_zero::Kernel,
-    hidden: level_zero::Kernel,
-    embed: level_zero::Kernel,
-    final_: level_zero::Kernel,
-}
-impl Glue {
-    fn new(fast: &LevelZero) -> Result<Self, &'static str> {
-        let k = |name: &str, group: u32| fast.compiled_kernel(GLUE, name, [group, 1, 1]);
-        Ok(Self {
-            norm: k("q_norm", 256)?,
-            resnorm: k("q_resnorm", 256)?,
-            resid: k("q_resid", 64)?,
-            qk: k("q_qk", 256)?,
-            qk8: k("q_qk8", 256)?,
-            value: k("q_value", 256)?,
-            prefix: k("q_prefix", 64)?,
-            prefix8: k("q_prefix8", 64)?,
-            merge: k("q_merge", 256)?,
-            hidden: k("q_hidden", 256)?,
-            embed: k("q_embed", 256)?,
-            final_: k("q_final", 256)?,
-        })
-    }
+/// `values` in video memory.
+fn floats(gpu: &Gpu, values: &[f32]) -> Result<Buffer, &'static str> {
+    gpu.filled(values.len() as u64 * 4, |to| {
+        to.copy_from_slice(bytes_of(values));
+        Ok(())
+    })
 }
 
 /// The small float layers, run on the CPU.
@@ -377,76 +317,36 @@ struct Work {
     weights: Buffer,
     out: Buffer,
     readback: Readback,
-    shared: [level_zero::Memory; 6],
-    /// Level Zero views of stream, turns, rows, mods, final_scale, scales, spill and out.
-    views: [level_zero::Memory; 8],
-    products: [(level_zero::Kernel, [u32; 3]); 4],
-    attend: (level_zero::Kernel, [u32; 3]),
+    products: [(Kernel, [u32; 3]); 4],
+    attend: (Kernel, [u32; 3]),
     /// As `attend` with int8 queries and keys (fast attention).
-    attend8: (level_zero::Kernel, [u32; 3]),
+    attend8: (Kernel, [u32; 3]),
 }
 impl Work {
-    fn new(
-        gpu: &Gpu,
-        kernels: &Kernels,
-        tokens: usize,
-        earlier: usize,
-    ) -> Result<Self, &'static str> {
-        let fast = &kernels.fast;
+    fn new(gpu: &Gpu, tokens: usize, earlier: usize) -> Result<Self, &'static str> {
         let padded = tokens.next_multiple_of(PAD);
         let keys = (tokens + earlier).next_multiple_of(PAD);
-        let sizes = [
-            (padded * HIDDEN + int8::SLACK) as u64,
-            (padded * 2 * HIDDEN) as u64 * 4,
-            (HEADS * padded * HEAD) as u64 * 2,
-            (HEADS * keys * HEAD * 2) as u64 * 2 + attend::SLACK as u64,
-            (HEADS * padded * HEAD) as u64 * 4,
-            (HEADS * padded) as u64 * 4,
-        ];
-        let buffers = [
-            gpu.shared(sizes[0])?,
-            gpu.shared(sizes[1])?,
-            gpu.shared(sizes[2])?,
-            gpu.shared(sizes[3])?,
-            gpu.shared(sizes[4])?,
-            gpu.shared(sizes[5])?,
-        ];
-        let import = |i: usize| fast.import(&gpu.export(&buffers[i])?, sizes[i]);
-        let shared = [
-            import(0)?,
-            import(1)?,
-            import(2)?,
-            import(3)?,
-            import(4)?,
-            import(5)?,
-        ];
-        let product = |which: usize| -> Result<(level_zero::Kernel, [u32; 3]), &'static str> {
+        let product = |which: usize| -> Result<(Kernel, [u32; 3]), &'static str> {
             let (rows, columns) = PRODUCTS[which];
             let shape =
                 balanced(int8::Shape::linear(padded, rows, columns).ok_or("gpu_unsupported")?);
-            Ok((fast_kernel(fast, &shape)?, shape.groups(rows)))
+            Ok((fast_kernel(gpu, &shape)?, shape.groups(rows)))
         };
-        let scaled = (|| -> Result<(level_zero::Kernel, [u32; 3]), &'static str> {
+        let scaled = (|| -> Result<(Kernel, [u32; 3]), &'static str> {
             let (rows, columns) = PRODUCTS[QKV];
             let shape = balanced(
                 int8::Shape::scaled8(padded, rows, columns, QKV_SCALES as u32)
                     .ok_or("gpu_unsupported")?,
             );
-            Ok((
-                super::xe2::load(fast, &int8::kernel(&shape), 4)?,
-                shape.groups(rows),
-            ))
+            Ok((gpu.native(&int8::kernel(&shape), 4, 1)?, shape.groups(rows)))
         })();
-        let gated = (|| -> Result<(level_zero::Kernel, [u32; 3]), &'static str> {
+        let gated = (|| -> Result<(Kernel, [u32; 3]), &'static str> {
             let (rows, columns) = PRODUCTS[FC1];
             let shape = balanced(
                 int8::Shape::gated8(padded, rows, columns, GATED_SCALES as u32)
                     .ok_or("gpu_unsupported")?,
             );
-            Ok((
-                super::xe2::load(fast, &int8::kernel(&shape), 4)?,
-                shape.groups(rows),
-            ))
+            Ok((gpu.native(&int8::kernel(&shape), 4, 1)?, shape.groups(rows)))
         })();
         let shape = attend::Shape::new(keys, tokens + earlier, HEADS, 1.0 / (HEAD as f32).sqrt())
             .and_then(|s| s.with_queries(padded, HEADS))
@@ -456,71 +356,39 @@ impl Work {
             })
             .ok_or("gpu_unsupported")?;
         let attention = |shape: &attend::Shape| -> Result<_, &'static str> {
-            let native = zebin::write(&zebin::Kernel {
-                name: "attend",
-                code: &attend::kernel(shape),
-                grf: 256,
-                pointers: 4,
-            });
-            let kernel = fast.kernel(&native, "attend", 4)?;
-            kernel.set_group([16 * ATTEND_GROUP, 1, 1])?;
-            Ok((kernel, shape.groups(HEADS)))
+            Ok((
+                gpu.native(&attend::kernel(shape), 4, ATTEND_GROUP)?,
+                shape.groups(HEADS),
+            ))
         };
         let attend = attention(&shape)?;
         let attend8 = attention(&attend::Shape {
             int8: true,
             ..shape
         })?;
-        let [bytes, sums, query, kv, mixed, weights] = buffers;
-        let counts = [
-            padded * DIM,
-            padded * PAIRS * 2,
-            padded * CHANNELS,
-            2 * MODS,
-            DIM,
-            // The gated product reads the token scales 64 at a time.
-            padded + 64,
-            padded * SPILLED,
-            padded * CHANNELS,
-        ];
-        let mut made = Vec::with_capacity(8);
-        for count in counts {
-            let Shared { buffer, memory } = Shared::new(gpu, fast, count as u64 * 4)?;
-            made.push((buffer, memory));
-        }
-        let mut made = made.into_iter();
-        let mut next = || made.next().ok_or("gpu_failed");
-        let (stream, v0) = next()?;
-        let (turns, v1) = next()?;
-        let (rows, v2) = next()?;
-        let (mods, v3) = next()?;
-        let (final_scale, v4) = next()?;
-        let (scales, v5) = next()?;
-        let (spill, v6) = next()?;
-        let (out, v7) = next()?;
+        let f32s = |count: usize| gpu.buffer(count as u64 * 4);
         Ok(Self {
             turns_of: std::cell::Cell::new(0),
             tokens,
             earlier,
             padded,
             keys,
-            stream,
-            turns,
-            rows,
-            mods,
-            final_scale,
-            bytes,
-            scales,
-            sums,
-            spill,
-            query,
-            kv,
-            mixed,
-            weights,
-            out,
+            stream: f32s(padded * DIM)?,
+            turns: f32s(padded * PAIRS * 2)?,
+            rows: f32s(padded * CHANNELS)?,
+            mods: f32s(2 * MODS)?,
+            final_scale: f32s(DIM)?,
+            bytes: gpu.buffer((padded * HIDDEN + int8::SLACK) as u64)?,
+            // The gated product reads the token scales 64 at a time.
+            scales: f32s(padded + 64)?,
+            sums: gpu.buffer((padded * 2 * HIDDEN) as u64 * 4)?,
+            spill: f32s(padded * SPILLED)?,
+            query: gpu.buffer((HEADS * padded * HEAD) as u64 * 2)?,
+            kv: gpu.buffer((HEADS * keys * HEAD * 2) as u64 * 2 + attend::SLACK as u64)?,
+            mixed: gpu.buffer((HEADS * padded * HEAD) as u64 * 4)?,
+            weights: gpu.buffer((HEADS * padded) as u64 * 4)?,
+            out: f32s(padded * CHANNELS)?,
             readback: gpu.readback((padded * CHANNELS) as u64 * 4)?,
-            shared,
-            views: [v0, v1, v2, v3, v4, v5, v6, v7],
             products: [scaled?, product(OUT)?, gated?, product(FC2)?],
             attend,
             attend8,
@@ -532,11 +400,9 @@ impl Work {
 pub struct Prefix {
     /// Unique per prefix, so a pass knows whether its turns are this prefix's.
     id: u64,
-    /// Per block: keys and values `[head][capacity][128]` f16, and their Level Zero views.
+    /// Per block: keys and values `[head][capacity][128]` f16.
     keys: Vec<Buffer>,
     values: Vec<Buffer>,
-    key_views: Vec<level_zero::Memory>,
-    value_views: Vec<level_zero::Memory>,
     length: usize,
     /// The target's latent size and its tokens' rotary turns.
     height: usize,
@@ -556,11 +422,10 @@ enum Attention {
 pub struct QwenGpu {
     gpu: Gpu,
     kernels: Kernels,
-    glue: Glue,
     layers: Vec<Layer>,
     small: Small,
-    img_in: Shared,
-    proj_out: Shared,
+    img_in: Buffer,
+    proj_out: Buffer,
     /// Pass buffers by shape (own tokens, earlier keys); a request's target pass is reused
     /// every step.
     work: Mutex<HashMap<(usize, usize), Work>>,
@@ -582,7 +447,7 @@ impl QwenGpu {
                             if layer >= model.layers {
                                 return done;
                             }
-                            let result = Layer::load(&gpu, &kernels, &model.file, layer);
+                            let result = Layer::load(&gpu, &model.file, layer);
                             let failed = result.is_err();
                             done.push((layer, result));
                             if failed {
@@ -607,21 +472,10 @@ impl QwenGpu {
             .map(|(_, layer)| layer)
             .collect::<Result<Vec<_>, _>>()?;
         let small = Small::read(&model.file)?;
-        let fast = &kernels.fast;
-        let img_in = Shared::floats(
-            &gpu,
-            fast,
-            &model.file.floats("img_in.weight", &[DIM, CHANNELS])?,
-        )?;
-        let proj_out = Shared::floats(
-            &gpu,
-            fast,
-            &model.file.floats("proj_out.weight", &[CHANNELS, DIM])?,
-        )?;
-        let glue = Glue::new(fast)?;
+        let img_in = floats(&gpu, &model.file.floats("img_in.weight", &[DIM, CHANNELS])?)?;
+        let proj_out = floats(&gpu, &model.file.floats("proj_out.weight", &[CHANNELS, DIM])?)?;
         Ok(Self {
             gpu,
-            glue,
             kernels,
             layers,
             small,
@@ -648,29 +502,17 @@ impl QwenGpu {
         let layout = Layout::new(text_len, slots, &images)?;
         let rotary = qwen_dit::rotary(&layout.positions);
         let length = layout.prefix;
-        let half_rows = || {
-            Shared::new(
-                gpu,
-                &self.kernels.fast,
-                (HEADS * length.max(1) * HEAD) as u64 * 2,
-            )
-        };
-        let (mut keys, mut values, mut key_views, mut value_views) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let half_rows = || gpu.buffer((HEADS * length.max(1) * HEAD) as u64 * 2);
+        let (mut keys, mut values) = (Vec::new(), Vec::new());
         for _ in 0..self.layers.len() {
-            let (k, v) = (half_rows()?, half_rows()?);
-            keys.push(k.buffer);
-            key_views.push(k.memory);
-            values.push(v.buffer);
-            value_views.push(v.memory);
+            keys.push(half_rows()?);
+            values.push(half_rows()?);
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let prefix = Prefix {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             keys,
             values,
-            key_views,
-            value_views,
             length,
             height: target.0,
             width: target.1,
@@ -681,7 +523,7 @@ impl QwenGpu {
         for segment in layout.segments.iter().filter(|s| s.start < length) {
             let tokens = segment.end - segment.start;
             let mut works = self.work.lock().map_err(|_| "gpu_failed")?;
-            let work = Self::work_for(&mut works, gpu, &self.kernels, tokens, segment.start)?;
+            let work = Self::work_for(&mut works, gpu, tokens, segment.start)?;
             let mut turns: Vec<f32> = rotary[segment.start * PAIRS..segment.end * PAIRS]
                 .iter()
                 .flatten()
@@ -708,7 +550,7 @@ impl QwenGpu {
                 let store = (&prefix.keys[index], &prefix.values[index], length);
                 run(
                     gpu,
-                    &self.block(layer, work, 1, attention, Some(store), &prefix, index, last),
+                    &self.block(layer, work, 1, attention, Some(store), &prefix, index, last, false),
                 )?;
             }
         }
@@ -718,14 +560,13 @@ impl QwenGpu {
     fn work_for<'a>(
         works: &'a mut HashMap<(usize, usize), Work>,
         gpu: &Gpu,
-        kernels: &Kernels,
         tokens: usize,
         earlier: usize,
     ) -> Result<&'a Work, &'static str> {
         match works.entry((tokens, earlier)) {
             std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                Ok(entry.insert(Work::new(gpu, kernels, tokens, earlier)?))
+                Ok(entry.insert(Work::new(gpu, tokens, earlier)?))
             }
         }
     }
@@ -737,7 +578,7 @@ impl QwenGpu {
             &self.gpu,
             &[Call::Shader {
                 kernel: &self.kernels.embed,
-                buffers: vec![&work.rows, &self.img_in.buffer, &work.stream],
+                buffers: vec![&work.rows, &self.img_in, &work.stream],
                 constants: vec![work.tokens as u32],
                 groups: [work.tokens as u32, 1, 1],
             }],
@@ -761,8 +602,7 @@ impl QwenGpu {
     }
 
     /// As `step`, with the timestep's vectors computed beforehand. The whole step is one
-    /// Level Zero command list: the glue kernels (`xe2/qwen.cl`) between the machine-code
-    /// products and attention, waited for once.
+    /// submission, waited for once.
     pub fn step_at(
         &self,
         prefix: &Prefix,
@@ -781,25 +621,11 @@ impl QwenGpu {
         times: &Times,
         fast: bool,
     ) -> Result<Vec<f32>, &'static str> {
-        Ok(self.step_stamped(prefix, x, times, fast, None)?.0)
-    }
-
-    /// As `step_at`; with `stamps`, the GPU clock is written there before the first launch
-    /// and after each, and the launched kernels are returned (profiling).
-    fn step_stamped(
-        &self,
-        prefix: &Prefix,
-        x: &[f32],
-        times: &Times,
-        int8: bool,
-        stamps: Option<&level_zero::Memory>,
-    ) -> Result<(Vec<f32>, Vec<usize>), &'static str> {
-        use level_zero::Arg::{Memory as M, U32 as U};
         let gpu = &self.gpu;
         let (height, width) = (prefix.height, prefix.width);
         let tokens = height * width;
         let mut works = self.work.lock().map_err(|_| "gpu_failed")?;
-        let w = Self::work_for(&mut works, gpu, &self.kernels, tokens, prefix.length)?;
+        let w = Self::work_for(&mut works, gpu, tokens, prefix.length)?;
         if w.turns_of.get() != prefix.id {
             let mut turns = prefix.turns.clone();
             turns.resize(w.padded * PAIRS * 2, 0.0);
@@ -809,170 +635,42 @@ impl QwenGpu {
         gpu.upload(&w.mods, 0, bytes_of(&times.mods))?;
         gpu.upload(&w.final_scale, 0, bytes_of(&times.scale))?;
         gpu.upload(&w.rows, 0, bytes_of(&qwen_dit::patchify(x, height, width)))?;
-        let fast = &self.kernels.fast;
-        let g = &self.glue;
-        let [stream, turns, rows, mods, final_scale, scales, _, out] = &w.views;
-        let [bytes, sums, query, kv, mixed, weights] = &w.shared;
-        let (n, np) = (tokens as u32, w.padded as u32);
-        let part = |p: usize| (p * DIM) as u32;
-        let mut batch = fast.batch()?;
-        if let Some(memory) = stamps {
-            batch.stamp_into(memory)?;
-        }
-        batch.launch(
-            &g.embed,
-            &[M(rows), M(&self.img_in.memory), M(stream), U(n)],
-            [n, 1, 1],
-        )?;
-        let layers = self.layers.len();
+        let n = tokens as u32;
+        let mut calls = vec![Call::Shader {
+            kernel: &self.kernels.embed,
+            buffers: vec![&w.rows, &self.img_in, &w.stream],
+            constants: vec![n],
+            groups: [n, 1, 1],
+        }];
         for (index, layer) in self.layers.iter().enumerate() {
-            let v = &layer.vectors.memory;
-            let product = |batch: &mut level_zero::Batch, which: usize| {
-                let (kernel, groups) = &w.products[which];
-                batch.launch(
-                    kernel,
-                    &[M(bytes), M(&layer.matrices[which].1), M(sums)],
-                    *groups,
-                )
-            };
-            if index == 0 {
-                batch.launch(
-                    &g.norm,
-                    &[M(stream), M(mods), M(bytes), M(scales), U(n), U(part(0))],
-                    [np, 1, 1],
-                )?;
-            }
-            let (kernel, groups) = &w.products[QKV];
-            batch.launch(
-                kernel,
-                &[M(bytes), M(&layer.matrices[QKV].1), M(sums), M(scales)],
-                *groups,
-            )?;
-            for (side, to, weight) in [(0u32, query, QUERY_NORM), (1, kv, KEY_NORM)] {
-                batch.launch(
-                    if int8 { &g.qk8 } else { &g.qk },
-                    &[
-                        M(sums),
-                        M(v),
-                        M(turns),
-                        M(to),
-                        U(n),
-                        U(if side == 0 { np } else { w.keys as u32 }),
-                        U(side),
-                        U(weight as u32),
-                    ],
-                    [HEADS as u32, np / 16, 1],
-                )?;
-            }
-            batch.launch(
-                &g.value,
-                &[M(sums), M(kv), U(n), U(w.keys as u32)],
-                [HEADS as u32, np / 32, 1],
-            )?;
-            if prefix.length > 0 {
-                batch.launch(
-                    if int8 { &g.prefix8 } else { &g.prefix },
-                    &[
-                        M(&prefix.key_views[index]),
-                        M(&prefix.value_views[index]),
-                        M(kv),
-                        M(kv),
-                        U(prefix.length as u32),
-                        U(n),
-                        U(w.keys as u32),
-                        U(prefix.length as u32),
-                    ],
-                    [(prefix.length * 16).div_ceil(64) as u32, HEADS as u32, 1],
-                )?;
-            }
-            let (attend, groups) = if int8 { &w.attend8 } else { &w.attend };
-            batch.launch(attend, &[M(query), M(kv), M(mixed), M(weights)], *groups)?;
-            batch.launch(
-                &g.merge,
-                &[M(mixed), M(weights), M(bytes), M(scales), U(n), U(np)],
-                [np, 1, 1],
-            )?;
-            product(&mut batch, OUT)?;
-            batch.launch(
-                &g.resnorm,
-                &[
-                    M(stream),
-                    M(mods),
-                    M(bytes),
-                    M(scales),
-                    M(sums),
-                    M(v),
-                    U(n),
-                    U(part(2)),
-                    U(SCALE_OUT as u32),
-                    U(part(1)),
-                ],
-                [np, 1, 1],
-            )?;
-            let (kernel, groups) = &w.products[FC1];
-            batch.launch(
-                kernel,
-                &[M(bytes), M(&layer.matrices[FC1].1), M(sums), M(scales)],
-                *groups,
-            )?;
-            batch.launch(&g.hidden, &[M(sums), M(scales), M(bytes), U(n)], [np, 1, 1])?;
-            product(&mut batch, FC2)?;
-            if index + 1 < layers {
-                batch.launch(
-                    &g.resnorm,
-                    &[
-                        M(stream),
-                        M(mods),
-                        M(bytes),
-                        M(scales),
-                        M(sums),
-                        M(v),
-                        U(n),
-                        U(part(0)),
-                        U(SCALE_FC2 as u32),
-                        U(part(3)),
-                    ],
-                    [np, 1, 1],
-                )?;
-            } else {
-                batch.launch(
-                    &g.resid,
-                    &[
-                        M(stream),
-                        M(sums),
-                        M(scales),
-                        M(v),
-                        M(mods),
-                        U(n),
-                        U(SCALE_FC2 as u32),
-                        U(part(3)),
-                    ],
-                    [(DIM / 4 / 64) as u32, np, 1],
-                )?;
-            }
+            calls.extend(self.block(
+                layer,
+                w,
+                0,
+                Attention::Full,
+                None,
+                prefix,
+                index,
+                false,
+                fast,
+            ));
         }
-        batch.launch(
-            &g.final_,
-            &[
-                M(stream),
-                M(final_scale),
-                M(&self.proj_out.memory),
-                M(out),
-                U(n),
-            ],
-            [n, 1, 1],
-        )?;
-        let launched = batch.launched();
-        batch.run()?;
+        calls.push(Call::Shader {
+            kernel: &self.kernels.final_,
+            buffers: vec![&w.stream, &w.final_scale, &self.proj_out, &w.out],
+            constants: vec![n],
+            groups: [n, 1, 1],
+        });
+        run(gpu, &calls)?;
         let mut result = vec![0f32; tokens * CHANNELS];
         gpu.read_floats(&w.out, 0, &w.readback, &mut result)?;
-        Ok((qwen_dit::unpatchify(&result, height, width), launched))
+        Ok(qwen_dit::unpatchify(&result, height, width))
     }
 
     /// The calls of one block on `work.stream` with modulation row `row` (0 the step's, 1
     /// time zero). With `store`, the pass's keys and values are kept in the prefix cache at
     /// rows `work.earlier..`; with `last`, only they are needed, so the block stops after
-    /// them.
+    /// them. `int8`: attention with int8 queries and keys (not with `store`).
     #[allow(clippy::too_many_arguments)]
     fn block<'a>(
         &'a self,
@@ -984,17 +682,18 @@ impl QwenGpu {
         prefix: &'a Prefix,
         index: usize,
         last: bool,
+        int8: bool,
     ) -> Vec<Call<'a>> {
         let k = &self.kernels;
+        let int8 = int8 && store.is_none();
         let (n, np) = (w.tokens as u32, w.padded as u32);
-        let v = &layer.vectors.buffer;
+        let v = &layer.vectors;
         let mods = |part: usize| ((row * MODS) + part * DIM) as u32;
         let product = |which: usize| {
             let (kernel, groups) = &w.products[which];
             Call::Product {
-                fast: &k.fast,
                 kernel,
-                memory: vec![&w.shared[0], &layer.matrices[which].1, &w.shared[1]],
+                buffers: vec![&w.bytes, &layer.matrices[which], &w.sums],
                 groups: *groups,
             }
         };
@@ -1029,18 +728,26 @@ impl QwenGpu {
         calls.push({
             let (kernel, groups) = &w.products[QKV];
             Call::Product {
-                fast: &k.fast,
                 kernel,
-                memory: vec![
-                    &w.shared[0],
-                    &layer.matrices[QKV].1,
-                    &w.shared[1],
-                    &w.views[5],
-                ],
+                buffers: vec![&w.bytes, &layer.matrices[QKV], &w.sums, &w.scales],
                 groups: *groups,
             }
         });
         for (side, to, weight) in [(0u32, &w.query, QUERY_NORM), (1, &w.kv, KEY_NORM)] {
+            if int8 {
+                calls.push(Call::Shader {
+                    kernel: &k.qk8,
+                    buffers: vec![&w.sums, v, &w.turns, to],
+                    constants: vec![
+                        n,
+                        if side == 0 { np } else { w.keys as u32 },
+                        side,
+                        weight as u32,
+                    ],
+                    groups: [HEADS as u32, np / 16, 1],
+                });
+                continue;
+            }
             calls.push(Call::Shader {
                 kernel: &k.qk,
                 buffers: vec![&w.sums, v, &w.turns, to, cache_keys],
@@ -1064,7 +771,7 @@ impl QwenGpu {
         });
         if w.earlier > 0 {
             calls.push(Call::Shader {
-                kernel: &k.prefix,
+                kernel: if int8 { &k.prefix8 } else { &k.prefix },
                 buffers: vec![&prefix.keys[index], &prefix.values[index], &w.kv, &w.kv],
                 constants: vec![
                     w.earlier as u32,
@@ -1080,11 +787,10 @@ impl QwenGpu {
         }
         match attention {
             Attention::Full => {
-                let (kernel, groups) = &w.attend;
+                let (kernel, groups) = if int8 { &w.attend8 } else { &w.attend };
                 calls.push(Call::Product {
-                    fast: &k.fast,
                     kernel,
-                    memory: vec![&w.shared[2], &w.shared[3], &w.shared[4], &w.shared[5]],
+                    buffers: vec![&w.query, &w.kv, &w.mixed, &w.weights],
                     groups: *groups,
                 });
             }
@@ -1112,14 +818,8 @@ impl QwenGpu {
         calls.push({
             let (kernel, groups) = &w.products[FC1];
             Call::Product {
-                fast: &k.fast,
                 kernel,
-                memory: vec![
-                    &w.shared[0],
-                    &layer.matrices[FC1].1,
-                    &w.shared[1],
-                    &w.views[5],
-                ],
+                buffers: vec![&w.bytes, &layer.matrices[FC1], &w.sums, &w.scales],
                 groups: *groups,
             }
         });
@@ -1279,7 +979,6 @@ mod tests {
         let work = QwenGpu::work_for(
             &mut works,
             &model.gpu,
-            &model.kernels,
             height * width,
             prefix.length,
         )
@@ -1292,6 +991,7 @@ mod tests {
             None,
             &prefix,
             3,
+            false,
             false,
         );
         for _ in 0..2 {
@@ -1319,7 +1019,6 @@ mod tests {
         let work = QwenGpu::work_for(
             &mut works,
             &model.gpu,
-            &model.kernels,
             height * width,
             prefix.length,
         )
@@ -1332,6 +1031,7 @@ mod tests {
             None,
             &prefix,
             3,
+            false,
             false,
         );
         let k = &model.kernels;
@@ -1372,365 +1072,31 @@ mod tests {
         println!("{:8.2} ms  sum", totals.iter().map(|t| t.1).sum::<f64>());
     }
 
-    /// `KUNO_QWEN_DIT=<model> KUNO_QWEN_GOLDEN=<dir>` (`KUNO_QWEN_SIZE=<h>x<w>` latent
-    /// patches, default the generate benchmark's): one real step with the GPU clock stamped
-    /// after every launch; time per kernel kind summed over the step.
-    #[test]
-    #[ignore]
-    fn step_profile() {
-        let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let model =
-            QwenGpu::load(gpu, Path::new(&std::env::var("KUNO_QWEN_DIT").unwrap())).unwrap();
-        let dir = std::path::PathBuf::from(std::env::var("KUNO_QWEN_GOLDEN").unwrap());
-        let golden = Golden::load(&dir, 0);
-        let (height, width) = std::env::var("KUNO_QWEN_SIZE").map_or((111, 74), |v| {
-            let (h, w) = v.split_once('x').unwrap();
-            (h.parse().unwrap(), w.parse().unwrap())
-        });
-        let prefix = model
-            .prefix(&golden.context, &golden.slots, &[], (height, width))
-            .unwrap();
-        let x = vec![0.5f32; CHANNELS * height * width];
-        let times = model.small.times(&[500.0]).remove(0);
-        let int8 = std::env::var("KUNO_QWEN_FAST").is_ok();
-        model.step_with(&prefix, &x, &times, int8).unwrap();
-        let fast = &model.kernels.fast;
-        let stamps = Shared::new(&model.gpu, fast, 8 * 8192).unwrap();
-        let started = std::time::Instant::now();
-        let (_, launched) = model
-            .step_stamped(&prefix, &x, &times, int8, Some(&stamps.memory))
-            .unwrap();
-        let wall = started.elapsed().as_secs_f64();
-        let raw = model
-            .gpu
-            .download(&stamps.buffer, 0, 8 * (launched.len() + 1))
-            .unwrap();
-        let ticks: Vec<u64> = raw
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        let span = (ticks[launched.len()] - ticks[0]) as f64;
-        let g = &model.glue;
-        let works = model.work.lock().unwrap();
-        let w = works.values().find(|w| w.tokens == height * width).unwrap();
-        let mut names: Vec<(usize, &str)> = vec![
-            (g.norm.id(), "norm+quantize"),
-            (g.resnorm.id(), "residual+norm+quantize"),
-            (g.resid.id(), "residual"),
-            (g.qk.id(), "queries/keys"),
-            (g.qk8.id(), "queries/keys int8"),
-            (g.prefix8.id(), "prefix copy int8"),
-            (g.value.id(), "values"),
-            (g.prefix.id(), "prefix copy"),
-            (g.merge.id(), "merge+quantize"),
-            (g.hidden.id(), "hidden quantize"),
-            (g.embed.id(), "embed"),
-            (g.final_.id(), "final"),
-            (w.attend.0.id(), "attention"),
-            (w.attend8.0.id(), "attention int8"),
-        ];
-        for (i, name) in ["product qkv", "product out", "product fc1", "product fc2"]
-            .iter()
-            .enumerate()
-        {
-            names.push((w.products[i].0.id(), name));
-        }
-        let mut totals: Vec<(&str, f64, usize)> = Vec::new();
-        for (i, id) in launched.iter().enumerate() {
-            let name = names.iter().find(|n| n.0 == *id).map_or("?", |n| n.1);
-            let seconds = (ticks[i + 1] - ticks[i]) as f64 / span * wall;
-            match totals.iter_mut().find(|t| t.0 == name) {
-                Some(t) => {
-                    t.1 += seconds;
-                    t.2 += 1;
-                }
-                None => totals.push((name, seconds, 1)),
-            }
-        }
-        totals.sort_by(|a, b| b.1.total_cmp(&a.1));
-        println!(
-            "step {:.1} ms wall ({} launches)",
-            wall * 1e3,
-            launched.len()
-        );
-        for (name, seconds, count) in &totals {
-            println!(
-                "{:8.1} ms {:5.1}%  {count:4} x {:7.3} ms  {name}",
-                seconds * 1e3,
-                seconds / wall * 100.0,
-                seconds * 1e3 / *count as f64
-            );
-        }
-    }
-
-    /// A glue kernel against its kept previous form (`<name>_ref` in `xe2/qwen.cl`) at the
-    /// benchmark size: identical bytes out, and the time of each.
-    fn glue_against_reference(
-        name: &str,
-        inputs: &[(usize, u64)],
-        outputs: &[usize],
-        args: &dyn Fn(&[Shared], u32) -> Vec<level_zero::Arg<'_>>,
-        // (group size, groups) of the reference, then of the new form
-        launches: [(u32, [u32; 3]); 2],
-        bytes_moved: f64,
-    ) {
-        let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let kernels = Kernels::new(&gpu).unwrap();
-        let fast = &kernels.fast;
-        let tokens = 111 * 74u32;
-        let mut seed = 0x9e3779b97f4a7c15u64;
-        let mut buffers = Vec::new();
-        for &(bytes, kind) in inputs {
-            let words: Vec<u32> = (0..bytes / 4)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    match kind {
-                        // two bf16 values in about +-4
-                        1 => {
-                            let half = |x: u64| {
-                                let f = ((x & 0xffff) as f32 / 65536.0 - 0.5) * 8.0;
-                                f.to_bits() >> 16
-                            };
-                            half(seed) | (half(seed >> 16) << 16)
-                        }
-                        _ => 0,
-                    }
-                })
-                .collect();
-            buffers.push(Shared::floats(&gpu, fast, bytemuck_floats(&words)).unwrap());
-        }
-        let mut results = Vec::new();
-        for (kernel_name, (size, groups)) in [format!("{name}_ref"), name.to_string()]
-            .into_iter()
-            .zip(launches)
-        {
-            let kernel = fast
-                .compiled_kernel(GLUE, &kernel_name, [size, 1, 1])
-                .unwrap();
-            let mut best = f64::MAX;
-            for _ in 0..5 {
-                let mut batch = fast.batch().unwrap();
-                batch
-                    .launch(&kernel, &args(&buffers, tokens), groups)
-                    .unwrap();
-                let started = std::time::Instant::now();
-                batch.run().unwrap();
-                best = best.min(started.elapsed().as_secs_f64());
-            }
-            println!(
-                "{kernel_name}: {:.3} ms, {:.0} GB/s",
-                best * 1e3,
-                bytes_moved / best / 1e9
-            );
-            let out: Vec<Vec<u8>> = outputs
-                .iter()
-                .map(|&i| gpu.download(&buffers[i].buffer, 0, inputs[i].0).unwrap())
-                .collect();
-            for &i in outputs {
-                gpu.upload(&buffers[i].buffer, 0, &vec![0u8; inputs[i].0])
-                    .unwrap();
-            }
-            results.push(out);
-        }
-        for (k, (a, b)) in results[0].iter().zip(&results[1]).enumerate() {
-            let differ = a.iter().zip(b).filter(|(x, y)| x != y).count();
-            assert_eq!(differ, 0, "output {k}: {differ} bytes differ");
-        }
-    }
-    fn bytemuck_floats(words: &[u32]) -> &[f32] {
-        // SAFETY: u32 and f32 have the same size and alignment; any bits are a valid f32.
-        unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
-    }
-
-    /// The feed-forward activation quantizer against its previous form.
-    #[test]
-    #[ignore]
-    fn hidden_quantizer_matches_reference() {
-        let tokens = 111 * 74usize;
-        let padded = tokens.next_multiple_of(PAD);
-        glue_against_reference(
-            "q_hidden",
-            &[
-                (padded * HIDDEN * 2, 1),
-                (padded * 4 + 256, 0),
-                (padded * HIDDEN + int8::SLACK, 0),
-            ],
-            &[1, 2],
-            &|b, n| {
-                use level_zero::Arg::{Memory as M, U32 as U};
-                vec![M(&b[0].memory), M(&b[1].memory), M(&b[2].memory), U(n)]
-            },
-            [(256, [padded as u32, 1, 1]); 2],
-            (tokens * HIDDEN * 3) as f64,
-        );
-    }
-
-    /// The query and key streams against their previous form, for both sides (keys with
-    /// a live count that leaves a partial tile).
-    #[test]
-    #[ignore]
-    fn queries_keys_match_reference() {
-        let tokens = 111 * 74usize;
-        let padded = tokens.next_multiple_of(PAD);
-        let keys = (tokens + 25).next_multiple_of(16);
-        for side in [0u32, 1] {
-            let stride = if side == 0 { padded } else { keys };
-            glue_against_reference(
-                "q_qk",
-                &[
-                    (padded * 3 * DIM * 2, 1),
-                    (VECTORS * 4, 1),
-                    (padded * PAIRS * 2 * 4, 1),
-                    (HEADS * stride * HEAD * 2 * 2 + attend::SLACK, 0),
-                ],
-                &[3],
-                &|b, n| {
-                    use level_zero::Arg::{Memory as M, U32 as U};
-                    vec![
-                        M(&b[0].memory),
-                        M(&b[1].memory),
-                        M(&b[2].memory),
-                        M(&b[3].memory),
-                        U(n),
-                        U(stride as u32),
-                        U(side),
-                        U(QUERY_NORM as u32),
-                    ]
-                },
-                [
-                    (64, [(HEADS / 4) as u32, padded as u32, 1]),
-                    (256, [HEADS as u32, (padded / 16) as u32, 1]),
-                ],
-                (tokens * DIM * 4) as f64,
-            );
-        }
-    }
-
-    /// `VK_DRIVER_FILES=<Kuno's Mesa with the large-register patch>`: the machine-code
-    /// products run through Vulkan (`Gpu::native`) give Level Zero's bytes, and their speed.
-    #[test]
-    #[ignore]
-    fn native_products_match_level_zero() {
-        let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        assert!(gpu.has_native(), "the driver has no native kernels");
-        let fast = LevelZero::open().unwrap();
-        let padded = (111 * 74usize).next_multiple_of(PAD);
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let mut random = |bytes: usize| -> Shared {
-            let s = Shared::new(&gpu, &fast, bytes as u64).unwrap();
-            let data: Vec<u8> = (0..bytes)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    seed as u8
-                })
-                .collect();
-            gpu.upload(&s.buffer, 0, &data).unwrap();
-            s
-        };
-        let a = random(padded * HIDDEN + int8::SLACK);
-        for (which, name) in [(QKV, "qkv"), (OUT, "out"), (FC1, "fc1"), (FC2, "fc2")] {
-            let (rows, columns) = PRODUCTS[which];
-            let b = random(rows * columns + int8::SLACK);
-            let out = (padded * rows * 4) as u64;
-            let c = Shared::new(&gpu, &fast, out).unwrap();
-            let shape = balanced(int8::Shape::linear(padded, rows, columns).unwrap());
-            let groups = shape.groups(rows);
-            let code = int8::kernel(&shape);
-            let level = fast_kernel(&fast, &shape).unwrap();
-            let native = gpu.native(&code, 3, 1).unwrap();
-            const N: usize = 20;
-            let mut best = [f64::MAX; 2];
-            for _ in 0..3 {
-                let started = std::time::Instant::now();
-                let mut batch = fast.batch().unwrap();
-                for _ in 0..N {
-                    batch
-                        .launch(
-                            &level,
-                            &[
-                                level_zero::Arg::Memory(&a.memory),
-                                level_zero::Arg::Memory(&b.memory),
-                                level_zero::Arg::Memory(&c.memory),
-                            ],
-                            groups,
-                        )
-                        .unwrap();
-                }
-                batch.run().unwrap();
-                best[0] = best[0].min(started.elapsed().as_secs_f64() / N as f64);
-            }
-            let want = gpu.download(&c.buffer, 0, out as usize).unwrap();
-            gpu.upload(&c.buffer, 0, &vec![0u8; out as usize]).unwrap();
-            // NATIVE_LOCAL: device-local copies (not the host-visible shared memory).
-            let local = std::env::var_os("NATIVE_LOCAL").is_some();
-            let copies = local.then(|| {
-                [&a.buffer, &b.buffer, &c.buffer].map(|x| {
-                    let y = gpu.buffer(x.bytes()).unwrap();
-                    gpu.copy(x, 0, x.bytes(), &y, 0).unwrap();
-                    y
-                })
-            });
-            let buffers = match &copies {
-                Some([x, y, z]) => [x, y, z],
-                None => [&a.buffer, &b.buffer, &c.buffer],
-            };
-            let steps: Vec<super::super::gpu::Step> = (0..N)
-                .map(|_| super::super::gpu::Step {
-                    kernel: &native,
-                    buffers: &buffers,
-                    constants: &[],
-                    groups,
-                })
-                .collect();
-            for _ in 0..3 {
-                let started = std::time::Instant::now();
-                let free = vec![std::env::var_os("NATIVE_INDEPENDENT").is_some(); N];
-                gpu.pass_with(&steps, &free).unwrap();
-                best[1] = best[1].min(started.elapsed().as_secs_f64() / N as f64);
-            }
-            let got = gpu.download(buffers[2], 0, out as usize).unwrap();
-            let same = want.iter().zip(&got).filter(|(x, y)| x == y).count();
-            let tops = |s: f64| 2.0 * (padded * rows * columns) as f64 / s / 1e12;
-            println!(
-                "{name}: level zero {:.3} ms ({:.0} TOPS), vulkan {:.3} ms ({:.0} TOPS); {same} of {} bytes identical",
-                best[0] * 1e3,
-                tops(best[0]),
-                best[1] * 1e3,
-                tops(best[1]),
-                want.len()
-            );
-            assert_eq!(want, got);
-        }
-    }
-
     /// The INT8 products at the benchmark size with different dispatch blockings.
     #[test]
     #[ignore]
     fn product_blocking_sweep() {
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let kernels = Kernels::new(&gpu).unwrap();
-        let fast = &kernels.fast;
         let padded = (111 * 74usize).next_multiple_of(PAD);
-        let a = Shared::new(&gpu, fast, (padded * HIDDEN + int8::SLACK) as u64).unwrap();
-        let c = Shared::new(&gpu, fast, (padded * 2 * HIDDEN * 4) as u64).unwrap();
+        let a = gpu.buffer((padded * HIDDEN + int8::SLACK) as u64).unwrap();
+        let c = gpu.buffer((padded * 2 * HIDDEN * 4) as u64).unwrap();
         for (which, name) in [(QKV, "qkv"), (OUT, "out"), (FC1, "fc1"), (FC2, "fc2")] {
             let (rows, columns) = PRODUCTS[which];
-            let b = Shared::new(&gpu, fast, (rows * columns + int8::SLACK) as u64).unwrap();
+            let b = gpu.buffer((rows * columns + int8::SLACK) as u64).unwrap();
             for xc in [88u32, 100, 132, 150, 176] {
                 let mut shape = int8::Shape::linear(padded, rows, columns).unwrap();
                 shape.xc = xc;
-                let kernel = fast_kernel(fast, &shape).unwrap();
+                let kernel = fast_kernel(&gpu, &shape).unwrap();
                 let mut best = f64::MAX;
                 for _ in 0..5 {
                     let started = std::time::Instant::now();
-                    fast.launch(
-                        &kernel,
-                        &[&a.memory, &b.memory, &c.memory],
-                        shape.groups(rows),
+                    run(
+                        &gpu,
+                        &[Call::Product {
+                            kernel: &kernel,
+                            buffers: vec![&a, &b, &c],
+                            groups: shape.groups(rows),
+                        }],
                     )
                     .unwrap();
                     best = best.min(started.elapsed().as_secs_f64());

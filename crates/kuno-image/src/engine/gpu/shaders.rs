@@ -79,6 +79,10 @@ pub const QRESID8: &[u8] = include_bytes!("shaders/qresid8.spv");
 pub const QQK: &[u8] = include_bytes!("shaders/qqk.spv");
 pub const QVALUE: &[u8] = include_bytes!("shaders/qvalue.spv");
 pub const QPREFIX: &[u8] = include_bytes!("shaders/qprefix.spv");
+/// `qprefix` with the keys as bytes for the int8 attention.
+pub const QPREFIX8: &[u8] = include_bytes!("shaders/qprefix8.spv");
+/// Queries or keys as bytes for the int8 attention (`qqk` before it).
+pub const QQK8: &[u8] = include_bytes!("shaders/qqk8.spv");
 pub const QMASK: &[u8] = include_bytes!("shaders/qmask.spv");
 pub const QEMBED: &[u8] = include_bytes!("shaders/qembed.spv");
 pub const QFINAL: &[u8] = include_bytes!("shaders/qfinal.spv");
@@ -95,6 +99,19 @@ pub const QVAVG: &[u8] = include_bytes!("shaders/qvavg.spv");
 pub const QRESNORM8: &[u8] = include_bytes!("shaders/qresnorm8.spv");
 
 pub const QHIDQ8: &[u8] = include_bytes!("shaders/qhidq8.spv");
+
+/// Qwen Image 2512 glue (`qwen2512_gpu.rs`), ports of the former `xe2/qwen2512.cl`.
+pub const X25NORM: &[u8] = include_bytes!("shaders/x25norm.spv");
+pub const X25RESID: &[u8] = include_bytes!("shaders/x25resid.spv");
+pub const X25QK: &[u8] = include_bytes!("shaders/x25qk.spv");
+pub const X25VALUE: &[u8] = include_bytes!("shaders/x25value.spv");
+pub const X25MERGE: &[u8] = include_bytes!("shaders/x25merge.spv");
+pub const X25HIDDEN: &[u8] = include_bytes!("shaders/x25hidden.spv");
+pub const X25EMBED: &[u8] = include_bytes!("shaders/x25embed.spv");
+pub const X25COPY: &[u8] = include_bytes!("shaders/x25copy.spv");
+pub const X25FINAL: &[u8] = include_bytes!("shaders/x25final.spv");
+pub const X25MOD: &[u8] = include_bytes!("shaders/x25mod.spv");
+pub const X25MOD8: &[u8] = include_bytes!("shaders/x25mod8.spv");
 
 #[cfg(test)]
 mod tests {

@@ -12,8 +12,8 @@ command -v readelf >/dev/null
 # package a stale executable.
 target=x86_64-unknown-linux-gnu
 build_dir="$repo_root/target/kuno-release"
-# The default features carry the image engine (Rust; Vulkan and Level Zero are loaded from
-# the system at run time).
+# The default features carry the image engine (Rust, on Vulkan; set KUNO_INTEL_DRIVER to embed
+# Kuno's own Intel driver, which its machine-code kernels need).
 cargo build --locked --release -p kuno --target "$target" --target-dir "$build_dir"
 binary="$build_dir/$target/release/kuno"
 dynamic="$(readelf -d "$binary")"

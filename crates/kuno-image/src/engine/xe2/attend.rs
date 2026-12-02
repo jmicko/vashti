@@ -849,8 +849,6 @@ mod tests {
                 gpu::{Buffer, Gpu, Select, bytes_of, floats},
                 safetensors::{narrow, widen},
             },
-            level_zero::LevelZero,
-            zebin,
         },
         *,
     };
@@ -881,10 +879,9 @@ mod tests {
     /// int8 queries and keys (per-token scales, as the Qwen glue makes them) against the
     /// half-float kernel and an exact softmax, both timed, on Qwen-like shapes.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU with Kuno's Mesa"]
     fn int8_attention_against_half() {
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
         let scale = 1.0 / (CHANNELS as f32).sqrt();
         for (heads, padded, tokens, spread, checks) in [
             (3usize, 256usize, 100usize, 1.0f32, 768usize),
@@ -953,10 +950,10 @@ mod tests {
             let (out_size, sum_size) = (heads * tiles * OUT_BYTES, heads * tiles * SUM_BYTES);
             for (int8, (q_stream, kv_stream)) in [false, true].into_iter().zip(&streams) {
                 let buffers = [
-                    gpu.shared(q_stream.len() as u64).unwrap(),
-                    gpu.shared(kv_stream.len() as u64).unwrap(),
-                    gpu.shared(out_size as u64).unwrap(),
-                    gpu.shared(sum_size as u64).unwrap(),
+                    gpu.buffer(q_stream.len() as u64).unwrap(),
+                    gpu.buffer(kv_stream.len() as u64).unwrap(),
+                    gpu.buffer(out_size as u64).unwrap(),
+                    gpu.buffer(sum_size as u64).unwrap(),
                 ];
                 gpu.upload(&buffers[0], 0, q_stream).unwrap();
                 gpu.upload(&buffers[1], 0, kv_stream).unwrap();
@@ -964,7 +961,7 @@ mod tests {
                 let memory: Vec<_> = buffers
                     .iter()
                     .zip(sizes)
-                    .map(|(b, size)| fast.import(&gpu.export(b).unwrap(), size as u64).unwrap())
+                    .map(|(b, _)| b)
                     .collect();
                 let group = if heads > 8 { 8 } else { 1 };
                 let shape = Shape {
@@ -973,19 +970,12 @@ mod tests {
                     ..Shape::new(padded, tokens, heads, scale).unwrap()
                 };
                 let code = kernel(&shape);
-                let native = zebin::write(&zebin::Kernel {
-                    name: "attend",
-                    code: &code,
-                    grf: 256,
-                    pointers: 4,
-                });
-                let attend = fast.kernel(&native, "attend", 4).unwrap();
-                attend.set_group([16 * group, 1, 1]).unwrap();
-                let arguments: Vec<_> = memory.iter().collect();
+                let attend = gpu.native(&code, 4, group).unwrap();
+                let arguments: Vec<&Buffer> = memory.clone();
                 let mut best = f64::MAX;
                 for _ in 0..6 {
                     let started = std::time::Instant::now();
-                    fast.launch(&attend, &arguments, shape.groups(heads))
+                    launch(&gpu, &attend, &arguments, shape.groups(heads))
                         .unwrap();
                     best = best.min(started.elapsed().as_secs_f64() * 1e3);
                 }
@@ -1042,10 +1032,9 @@ mod tests {
     /// scores, sharp scores (which force the reference to be raised), and a clip-sized run
     /// that is timed and spot-checked.
     #[test]
-    #[ignore = "needs the Intel GPU with Level Zero"]
+    #[ignore = "needs the Intel GPU with Kuno's Mesa"]
     fn attention_matches_cpu() {
         let gpu = Gpu::open(Select::Vendor(0x8086)).unwrap();
-        let fast = LevelZero::open().unwrap();
         let scale = 1.0 / (CHANNELS as f32).sqrt();
         for (heads, padded, tokens, spread, checks) in [
             (3usize, 256usize, 100usize, 1.0f32, 768usize),
@@ -1079,32 +1068,25 @@ mod tests {
             }
             let (out_size, sum_size) = (heads * tiles * OUT_BYTES, heads * tiles * SUM_BYTES);
             let buffers = [
-                gpu.shared((q_stream.len() * 2) as u64).unwrap(),
-                gpu.shared((kv_stream.len() * 2) as u64).unwrap(),
-                gpu.shared(out_size as u64).unwrap(),
-                gpu.shared(sum_size as u64).unwrap(),
+                gpu.buffer((q_stream.len() * 2) as u64).unwrap(),
+                gpu.buffer((kv_stream.len() * 2) as u64).unwrap(),
+                gpu.buffer(out_size as u64).unwrap(),
+                gpu.buffer(sum_size as u64).unwrap(),
             ];
             gpu.upload(&buffers[0], 0, bytes_of(&q_stream)).unwrap();
             gpu.upload(&buffers[1], 0, bytes_of(&kv_stream)).unwrap();
-            let import = |buffer: &Buffer| {
-                fast.import(&gpu.export(buffer).unwrap(), buffer.bytes())
-                    .unwrap()
-            };
+            fn import(buffer: &Buffer) -> &Buffer {
+            buffer
+        }
             let memory: Vec<_> = buffers.iter().map(import).collect();
             let shape = Shape::new(padded, tokens, heads, scale).unwrap();
             let code = kernel(&shape);
-            let native = zebin::write(&zebin::Kernel {
-                name: "attend",
-                code: &code,
-                grf: 256,
-                pointers: 4,
-            });
-            let attend = fast.kernel(&native, "attend", 4).unwrap();
-            let arguments: Vec<_> = memory.iter().collect();
+            let attend = gpu.native(&code, 4, 1).unwrap();
+            let arguments: Vec<&Buffer> = memory.clone();
             let mut best = f64::MAX;
             for _ in 0..4 {
                 let started = std::time::Instant::now();
-                fast.launch(&attend, &arguments, shape.groups(heads))
+                launch(&gpu, &attend, &arguments, shape.groups(heads))
                     .unwrap();
                 best = best.min(started.elapsed().as_secs_f64() * 1e3);
             }
@@ -1155,18 +1137,11 @@ mod tests {
                 for group in [2u32, 4, 8, 16] {
                     let shape = Shape { group, ..shape };
                     let code = kernel(&shape);
-                    let native = zebin::write(&zebin::Kernel {
-                        name: "attend",
-                        code: &code,
-                        grf: 256,
-                        pointers: 4,
-                    });
-                    let bare = fast.kernel(&native, "attend", 4).unwrap();
-                    bare.set_group([16 * group, 1, 1]).unwrap();
+                    let bare = gpu.native(&code, 4, group).unwrap();
                     let mut best = f64::MAX;
                     for _ in 0..4 {
                         let started = std::time::Instant::now();
-                        fast.launch(&bare, &arguments, shape.groups(heads)).unwrap();
+                        launch(&gpu, &bare, &arguments, shape.groups(heads)).unwrap();
                         best = best.min(started.elapsed().as_secs_f64() * 1e3);
                     }
                     let mixed = floats(&gpu.download(&buffers[2], 0, out_size).unwrap());
@@ -1179,17 +1154,11 @@ mod tests {
                     SKIP.store(mask, std::sync::atomic::Ordering::Relaxed);
                     let code = kernel(&shape);
                     SKIP.store(0, std::sync::atomic::Ordering::Relaxed);
-                    let native = zebin::write(&zebin::Kernel {
-                        name: "attend",
-                        code: &code,
-                        grf: 256,
-                        pointers: 4,
-                    });
-                    let bare = fast.kernel(&native, "attend", 4).unwrap();
+                    let bare = gpu.native(&code, 4, 1).unwrap();
                     let mut best = f64::MAX;
                     for _ in 0..4 {
                         let started = std::time::Instant::now();
-                        fast.launch(&bare, &arguments, shape.groups(heads)).unwrap();
+                        launch(&gpu, &bare, &arguments, shape.groups(heads)).unwrap();
                         best = best.min(started.elapsed().as_secs_f64() * 1e3);
                     }
                     println!("  skipping {mask:04b}: {best:.2} ms");
