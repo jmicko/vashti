@@ -1,5 +1,14 @@
 # Kuno and Vashti Coordination
 
+**Kuno v17: no Level Zero (2026-12-02). Installed; no Vashti change required.**
+Same models, names, fields and behaviour. Image and video machine-code kernels now run through
+Kuno's own Intel driver (Mesa 26.3.1 plus Kuno's large-register-file patch) instead of Intel's
+system compute runtime (Level Zero), which Kuno no longer loads. Accepted on the service: all
+four text models, tools, pictures (Llama/Crimson ~64 tokens/s, Qwen 27, GLM 9.6-10.5); video clip
+byte-identical to v16; Qwen 2.1, edit and 2512 show the same pictures as v16 with small
+rounding differences (glue kernels moved from OpenCL to Vulkan shaders); speed unchanged.
+Backups and rollback: `/var/backups/kuno/v16/` (see `kuno-video-dev/install-v17.sh`).
+
 **Kuno v16: own GPU driver shipped inside Kuno (2026-12-01). Installed; no Vashti change required.**
 Same models, names, fields and behaviour. Kuno's Intel Vulkan driver (Mesa 26.3.1, built by
 `apps/kuno/driver/build-mesa.sh`, release pinned in `driver/mesa.txt`) is embedded in the
