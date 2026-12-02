@@ -1,5 +1,15 @@
 # Kuno and Vashti Coordination
 
+**Kuno v16: own GPU driver shipped inside Kuno (2026-12-01). Installed; no Vashti change required.**
+Same models, names, fields and behaviour. Kuno's Intel Vulkan driver (Mesa 26.3.1, built by
+`apps/kuno/driver/build-mesa.sh`, release pinned in `driver/mesa.txt`) is embedded in the
+executable and written by `kuno install`/`upgrade`; system updates no longer change the
+driver Kuno's Intel workers use. Text workers refuse to start on a driver that computes wrongly
+(`gpu_driver_check_failed`), as image and video already did (v15). Llama 3.1 and Crimson decode
+~64 tokens/s (was ~62). Accepted on the service: all four text models, tools, pictures, Qwen
+2.1 picture and edit, 2512, video (all three pictures and the clip bit-identical to v15).
+Backups and rollback: `/var/backups/kuno/v15/` (see `kuno-video-dev/install-v16.sh`).
+
 **Kuno v14: pictures, take-over, 128K context (2026-11-29). Installed; Vashti may opt in.**
 - Pictures: `kuno-qwen3.8-flash-next:iq3_s` and `kuno-glm-5.3-flash:iq3_xxs` read Ollama-style
   `images` on /api/chat and /api/generate (`show` lists the `vision` capability). OpenAI
