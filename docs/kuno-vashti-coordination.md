@@ -1,7 +1,7 @@
 # Kuno and Vashti Coordination
 
-**Kuno picture to SVG: Unlimited-SVG (2026-12-02). Built and tested; not installed yet;
-Vashti handoff.** Contract: [Kuno picture to SVG](kuno-vectorize.md).
+**Kuno v19: picture to SVG with Unlimited-SVG (2026-12-02). Installed on the host; Vashti
+handoff.** Contract: [Kuno picture to SVG](kuno-vectorize.md).
 
 Kuno side:
 - Additive `vectorize` discovery section; `POST /kuno/v1/images/vectorize` with workflow
@@ -19,8 +19,10 @@ Kuno side:
   - The model matches an f32 run of Baidu's code at every greedy step.
   - Picture preparation is byte-identical to Pillow's.
   - The worker produced valid SVGs end to end.
-  - The HTTP route was tested for validation and discovery only, not yet on the installed
-    service.
+  - On the installed service: discovery `ready`; diagram, icon and photo (11,527 tokens,
+    55 s) streamed, and each SVG parses; greedy runs repeat byte for byte; sampling works;
+    errors as documented; closing the response stops the worker; a Qwen chat then evicts
+    it and the next vectorize starts a fresh worker.
 
 Vashti work (owned by Codex; the UI below is the user's decision):
 - **Entry point:** a **Vectorize** icon button in Images, beside New, Edit and Library, and
