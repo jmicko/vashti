@@ -20,6 +20,12 @@ use crate::{Error, GgufFile, MetadataValue, Result};
 const PATTERN_LFM2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// `tekken` (Mistral Nemo): llama.cpp's TEKKEN expression (with ignore_merges).
 const PATTERN_TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// `deepseek-v3` (DeepSeek V3, DeepSeek-OCR, Unlimited-SVG): tokenizer.json's three isolated
+/// splits (digit runs of up to three, CJK runs, then the main expression) as one alternation in
+/// that order. It differs from the sequential splits only where the main expression's optional
+/// leading character would take the character before a CJK run (llama.cpp's DEEPSEEK3_LLM
+/// lists the three expressions as well).
+const PATTERN_DEEPSEEK: &str = r"\p{N}{1,3}|[一-龥\x{3040}-ゟ゠-ヿ]+|[!\x{22}#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Clone, Debug)]
@@ -45,7 +51,7 @@ impl Default for TokenizerLimits {
             max_merges: 2_000_000,
             max_token_bytes: 16 * 1024,
             max_allocation_bytes: 192 * 1024 * 1024,
-            max_special_tokens: 256,
+            max_special_tokens: 8192,
             max_input_bytes: 1024 * 1024,
             max_piece_bytes: 256 * 1024,
             max_output_tokens: 262_144,
@@ -98,8 +104,9 @@ impl Qwen35Tokenizer {
         // glm4 (GLM 5) and llama-bpe (Llama 3) are llama.cpp's LLAMA3 expression with
         // ignore_merges, as lfm2.
         let tekken = pre == "tekken";
+        let deepseek = pre == "deepseek-v3";
         let lfm2 = pre == "lfm2" || pre == "glm4" || pre == "llama-bpe" || tekken;
-        if text(metadata, "tokenizer.ggml.model")? != "gpt2" || (pre != "qwen35" && !lfm2) {
+        if text(metadata, "tokenizer.ggml.model")? != "gpt2" || (pre != "qwen35" && !lfm2 && !deepseek) {
             return Err(Error::InvalidFormat(
                 "unsupported tokenizer model or pretokenizer",
             ));
@@ -110,12 +117,12 @@ impl Qwen35Tokenizer {
         // (Absent, llama.cpp adds it for Llama 3's tokenizer.)
         let add_bos = match metadata.get("tokenizer.ggml.add_bos_token") {
             Some(MetadataValue::Bool(b)) => *b,
-            None => pre == "llama-bpe" || tekken,
+            None => pre == "llama-bpe" || tekken || deepseek,
             _ => false,
         };
         // Only for Llama 3's tokenizer, whose callers prepend it; the others' (Qwen, GLM, LFM)
         // never do.
-        if add_bos && pre != "llama-bpe" && !tekken {
+        if add_bos && pre != "llama-bpe" && !tekken && !deepseek {
             return Err(Error::InvalidFormat("implicit BOS/EOS is unsupported"));
         }
         if !matches!(
@@ -291,7 +298,7 @@ impl Qwen35Tokenizer {
                 .map(|(id, piece)| (piece.clone(), id as u32))
                 .collect()
         });
-        let pretokenizer = RegexBuilder::new(if tekken { PATTERN_TEKKEN } else if lfm2 { PATTERN_LFM2 } else { PATTERN })
+        let pretokenizer = RegexBuilder::new(if tekken { PATTERN_TEKKEN } else if deepseek { PATTERN_DEEPSEEK } else if lfm2 { PATTERN_LFM2 } else { PATTERN })
             .backtrack_limit(limits.regex_backtrack_limit)
             .delegate_size_limit(8 * 1024 * 1024)
             .delegate_dfa_size_limit(2 * 1024 * 1024)

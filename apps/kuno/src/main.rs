@@ -29,6 +29,12 @@ fn main() {
         kuno::llm::run_worker()
     } else if std::env::args().nth(1).as_deref() == Some("llm-cache-fill") {
         kuno::llm::fill_cache()
+    } else if std::env::args().nth(1).as_deref() == Some("svg-import") {
+        let args: Vec<String> = std::env::args().collect();
+        match (args.get(2), args.get(3)) {
+            (Some(dir), Some(out)) => kuno::svg_import::run(std::path::Path::new(dir), std::path::Path::new(out)),
+            _ => Err("usage: kuno svg-import <Unlimited-SVG dir> <out.gguf>"),
+        }
     } else if std::env::args().nth(1).as_deref() == Some("image-worker") {
         run_image_worker()
     } else if std::env::args().nth(1).as_deref() == Some("image-worker-resident") {
