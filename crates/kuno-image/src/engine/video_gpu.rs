@@ -893,6 +893,22 @@ mod tests {
                 ms = ms.min(started.elapsed().as_secs_f64() * 1e3);
             }
             let got = floats(&gpu.download(&sums, 0, sums_size as usize).unwrap());
+            // The product shader flushes subnormal halves to zero, so subnormal weights are
+            // checked against the exact sums (in f64) on a sample of tokens and rows instead.
+            let (want, got) = if tiny {
+                let half = |b: &[u8], i: usize| f64::from(super::super::safetensors::widen(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])));
+                let (mut exact, mut sampled) = (Vec::new(), Vec::new());
+                for token in (0..tokens).step_by(37) {
+                    for row in (0..rows).step_by(61) {
+                        let sum: f64 = (0..columns).map(|c| half(&input, token * columns + c) * half(&weight, row * columns + c)).sum();
+                        exact.push(sum as f32);
+                        sampled.push(got[token * rows + row]);
+                    }
+                }
+                (exact, sampled)
+            } else {
+                (want, got)
+            };
             let db = decibels(&want, &got);
             let largest = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             let flops = 2.0 * (tokens * rows * columns) as f64 / 1e9;
