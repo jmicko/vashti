@@ -1,5 +1,48 @@
 # Kuno and Vashti Coordination
 
+**Kuno picture to SVG: Unlimited-SVG (2026-12-02). Built and tested; not installed yet;
+Vashti handoff.** Contract: [Kuno picture to SVG](kuno-vectorize.md).
+
+Kuno side:
+- Additive `vectorize` discovery section; `POST /kuno/v1/images/vectorize` with workflow
+  `unlimited-svg/v1`, the picture as base64 and optional sampling values.
+- The response is streamed NDJSON:
+  - `started`, with the canvas and the picture's `content` box;
+  - `text` pieces of the SVG as it is written;
+  - one terminal event: `result` (the whole SVG; `complete` is false if `max_tokens` ran
+    out) or `error`.
+- Kuno accepts any sampling values the model can run and sets no product limits.
+- Speed on the B70: the first text arrives after about 3 s; a diagram takes about 5 s and a
+  detailed photo about 1 minute (10K+ tokens). Starting the worker adds about 15 s.
+- It holds the B70 alone: it evicts the other native models and images, and they evict it.
+- Tested:
+  - The model matches an f32 run of Baidu's code at every greedy step.
+  - Picture preparation is byte-identical to Pillow's.
+  - The worker produced valid SVGs end to end.
+  - The HTTP route was tested for validation and discovery only, not yet on the installed
+    service.
+
+Vashti work (owned by Codex; the UI below is the user's decision):
+- **Entry point:** a **Vectorize** icon button in Images, beside New, Edit and Library, and
+  the same way. Show it only when `vectorize.state == "ready"`.
+- **Settings:** Vashti owns them. The user's chosen defaults are temperature **~0.2 for
+  diagrams, logos and icons** and **~0.6 for photos and illustrations**. Leave `top_p` 1,
+  `top_k` 0, `min_p` 0 and `max_tokens` at the default (30000) unless the user changes them.
+  Temperature 0 is Baidu's recipe and fully repeatable.
+- **Streaming:** append `text` events to show progress (the SVG grows). Use `result.svg` as
+  the final text. Treat `complete: false` as cut off: offer to retry with a larger
+  `max_tokens`. Closing the request cancels the job.
+- **Crop:** the model draws the gray padding too. Crop with the `content` box, mapping it
+  into the SVG's viewBox (formula in the contract, "Canvas, padding and cropping"). Square
+  pictures need no crop.
+- **Sanitize before rendering:** strip scripts, `on*` attributes, `foreignObject` and
+  external `href`/`url()`/`@import`, or render via `<img>` from a blob URL. The output is
+  model-written markup.
+- **Text to SVG (the user's plan):** generate a picture with Qwen Image, then send it to
+  vectorize. Two Kuno jobs, chained by Vashti; no Kuno change is needed.
+- **Privacy:** like other images, keep the picture and SVG in Vashti's own storage rules.
+  Kuno keeps nothing.
+
 **Kuno v18: models advertise reply continuation (2026-12-02). Installed; Vashti handoff.**
 `/api/show` `capabilities` now include `continuation` for every model Kuno serves itself:
 `kuno-qwen3.8-flash-next:iq3_s`, `kuno-glm-5.3-flash:iq3_xxs` and the Ollama models Kuno has

@@ -14,6 +14,9 @@ pub struct Capabilities {
     /// Absent on Kuno versions without speech. Clients treat absence as unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<crate::AudioCapabilities>,
+    /// Absent on Kuno versions without picture to SVG. Clients treat absence as unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectorize: Option<crate::VectorizeCapabilities>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

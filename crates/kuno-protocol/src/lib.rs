@@ -39,3 +39,6 @@ pub use video::*;
 
 mod audio;
 pub use audio::*;
+
+mod vectorize;
+pub use vectorize::*;

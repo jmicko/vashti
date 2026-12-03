@@ -36,6 +36,9 @@ pub struct Config {
     /// the managed pool).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ollama_takeover: Option<crate::ollama_models::Config>,
+    /// Picture to SVG (Unlimited-SVG on Kuno's own engine; needs the managed pool).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg: Option<crate::svg::Config>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,6 +80,7 @@ impl Default for Config {
             audio: None,
             glm: None,
             ollama_takeover: None,
+            svg: None,
         }
     }
 }
@@ -143,6 +147,12 @@ impl Config {
         }
         if let Some(t) = &self.ollama_takeover {
             t.validate()?;
+        }
+        if let Some(svg) = &self.svg {
+            svg.validate()?;
+            if self.managed.is_none() {
+                return Err("vectorize_requires_managed_pool");
+            }
         }
         if let Some(image) = &self.image {
             image.validate()?;

@@ -586,6 +586,17 @@ impl Runtime {
         request: wire::Generate,
         events: mpsc::Sender<Event>,
     ) -> bool {
+        self.run_with(launch, request, events, false).await
+    }
+    /// `run`; with `cancel`, a consumer that went away stops the worker instead (a long
+    /// reply nobody reads frees the GPU; the next request starts a fresh worker).
+    pub async fn run_with(
+        &self,
+        launch: &Launch,
+        request: wire::Generate,
+        events: mpsc::Sender<Event>,
+        cancel: bool,
+    ) -> bool {
         let started = Instant::now();
         self.uses.fetch_add(1, Ordering::SeqCst);
         let mut state = self.worker.lock().await;
@@ -613,7 +624,9 @@ impl Runtime {
                 match kind {
                     wire::TEXT => {
                         self.resident.store(true, Ordering::Release);
-                        let _ = events.send(Event::Text(bytes)).await;
+                        if events.send(Event::Text(bytes)).await.is_err() && cancel {
+                            return Err("native_request_cancelled");
+                        }
                     }
                     wire::DONE if bytes.len() == 33 && bytes[32] <= 1 => {
                         let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
@@ -634,7 +647,7 @@ impl Runtime {
                     }
                     wire::REJECTED => {
                         let code = worker_error(&bytes);
-                        if !matches!(code, "native_request_invalid" | "native_context_exceeded") {
+                        if !matches!(code, "native_request_invalid" | "native_context_exceeded" | "native_images_invalid") {
                             return Err("native_worker_protocol_failed");
                         }
                         let _ = events.send(Event::Failed(code)).await;
@@ -723,6 +736,7 @@ fn worker_error(bytes: &[u8]) -> &'static str {
     match bytes {
         b"native_request_invalid" => "native_request_invalid",
         b"native_context_exceeded" => "native_context_exceeded",
+        b"native_images_invalid" => "native_images_invalid",
         b"native_load_failed" => "native_load_failed",
         b"native_gpu_memory_busy" => "native_gpu_memory_busy",
         b"native_memory_busy" => "native_memory_busy",
@@ -732,7 +746,7 @@ fn worker_error(bytes: &[u8]) -> &'static str {
     }
 }
 pub fn error_status(code: &str) -> axum::http::StatusCode {
-    if matches!(code, "native_request_invalid" | "native_context_exceeded") {
+    if matches!(code, "native_request_invalid" | "native_context_exceeded" | "native_images_invalid") {
         axum::http::StatusCode::BAD_REQUEST
     } else {
         axum::http::StatusCode::SERVICE_UNAVAILABLE

@@ -787,6 +787,7 @@ fn validate_installed_config(original: &Config, current: &Config) -> Result<()> 
     expected.audio = None;
     expected.glm = None;
     expected.ollama_takeover = None;
+    expected.svg = None;
     expected.response_header_timeout_seconds = current.response_header_timeout_seconds;
     expected.stream_idle_timeout_seconds = current.stream_idle_timeout_seconds;
     let mut actual = current.clone();
@@ -796,6 +797,7 @@ fn validate_installed_config(original: &Config, current: &Config) -> Result<()> 
     actual.audio = None;
     actual.glm = None;
     actual.ollama_takeover = None;
+    actual.svg = None;
     if serde_json::to_value(expected).map_err(|_| "config_encoding_failed")?
         != serde_json::to_value(actual).map_err(|_| "config_encoding_failed")?
     {
@@ -896,6 +898,27 @@ pub fn configure_glm(glm: Option<crate::glm::Config>) -> Result<()> {
         }
     }
     installation.config.glm = glm;
+    installation.config.validate()?;
+    let executable = fs::read(std::env::current_exe().map_err(|_| "executable_unavailable")?)
+        .map_err(|_| "executable_unavailable")?;
+    transaction.replace(
+        &artifacts(&installation, executable)?,
+        &mut SystemdHost { installation },
+    )
+}
+
+/// Picture to SVG (the model file `kuno svg-import` wrote; its directory bound read-only
+/// into the service).
+pub fn configure_svg(svg: Option<crate::svg::Config>) -> Result<()> {
+    require_root()?;
+    let transaction = Transaction::open(Path::new("/"), Path::new(SETUP))?;
+    transaction.verify_installed()?;
+    let mut installation = current_installation()?;
+    if let Some(svg) = &svg {
+        svg.validate()?;
+        svg.ready()?;
+    }
+    installation.config.svg = svg;
     installation.config.validate()?;
     let executable = fs::read(std::env::current_exe().map_err(|_| "executable_unavailable")?)
         .map_err(|_| "executable_unavailable")?;
@@ -1660,6 +1683,7 @@ mod tests {
             native_text: None,
             glm: None,
             ollama_takeover: None,
+            svg: None,
             audio: None,
             max_waiting: 17,
             queue_timeout_seconds: 57,

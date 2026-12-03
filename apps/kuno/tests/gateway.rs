@@ -98,6 +98,7 @@ impl Fixture {
             native_text: None,
             glm: None,
             ollama_takeover: None,
+            svg: None,
             audio: None,
         };
         let base = format!("http://{}", config.listen);
@@ -1438,6 +1439,40 @@ async fn learning_diagnostics_require_auth_and_do_not_start_workers() {
             assert_eq!(body["workers"][0]["evidence"]["failure_count"], 0);
             assert!(body["workers"][0]["evidence"]["provisional_unloaded_baseline"].is_null());
         }
+    }
+}
+
+#[tokio::test]
+async fn vectorize_validates_before_configuration_and_reports_it() {
+    let f = Fixture::new(Router::new(), 2).await;
+    let caps: serde_json::Value = f
+        .client
+        .get(format!("{}/kuno/v1/capabilities", f.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(caps["vectorize"]["state"], "disabled");
+    assert_eq!(caps["vectorize"]["path"], "/kuno/v1/images/vectorize");
+    assert_eq!(caps["vectorize"]["workflows"][0], "unlimited-svg/v1");
+    assert_eq!(caps["vectorize"]["canvas"], 2048);
+    // A 1x1 PNG.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    for (body, status, code) in [
+        (serde_json::json!({"workflow": "unlimited-svg/v2", "image": png}), 400, "unsupported_vectorize_workflow"),
+        (serde_json::json!({"workflow": "unlimited-svg/v1", "image": png, "steps": 4}), 400, "vectorize_request_invalid"),
+        (serde_json::json!({"workflow": "unlimited-svg/v1", "image": png, "temperature": -1}), 400, "vectorize_sampling_invalid"),
+        (serde_json::json!({"workflow": "unlimited-svg/v1", "image": png, "max_tokens": 40000}), 400, "vectorize_max_tokens_invalid"),
+        (serde_json::json!({"workflow": "unlimited-svg/v1", "image": "not base64"}), 400, "vectorize_image_invalid"),
+        (serde_json::json!({"workflow": "unlimited-svg/v1", "image": "AAAA"}), 400, "vectorize_image_invalid"),
+        (serde_json::json!({"workflow": "unlimited-svg/v1", "image": png, "temperature": 0.6, "seed": "7"}), 503, "vectorize_not_configured"),
+    ] {
+        let response = f.client.post(format!("{}/kuno/v1/images/vectorize", f.base)).json(&body).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{body}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["error"], code);
     }
 }
 

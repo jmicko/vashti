@@ -198,6 +198,13 @@ pub(crate) fn configured_gateway_unit(
             ));
         }
     }
+    if let Some(svg) = &config.svg {
+        let dir = svg.model.parent().ok_or("vectorize_model_path_invalid")?;
+        let source = bind_source(dir, "vectorize_model_path_invalid")?;
+        unit.push_str(&format!(
+            "\n[Unit]\nRequiresMountsFor=\"{source}\"\n\n[Service]\nBindReadOnlyPaths=\"{source}\":/var/lib/kuno/svg-model\n"
+        ));
+    }
     if let Some(t) = &config.ollama_takeover {
         let source = bind_source(&t.models_dir, "ollama_takeover_path_invalid")?;
         unit.push_str(&format!(
