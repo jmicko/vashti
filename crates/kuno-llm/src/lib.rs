@@ -6,6 +6,7 @@ use std::path::Path;
 use kuno_text::{GgufFile, GgufLimits, MetadataValue, TensorType};
 
 pub mod arch {
+    pub mod deepseek_ocr;
     pub mod glm5next;
     pub mod llama;
     pub mod qwen4exp;
