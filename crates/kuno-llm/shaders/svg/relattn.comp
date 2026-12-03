@@ -1,0 +1,59 @@
+// Attention without a mask over `batch` sequences of L tokens (heads of 64): q|k|v rows
+// [3][heads][64], `stride` apart; out rows `ostride` apart at h*64. With rel, SAM's decomposed
+// relative positions are added: rel[row][k / gw] + rel[row][gh + k % gw] (relpos.comp's rows).
+// A workgroup: 64 queries of one head of one sequence; keys and values in tiles of 64 in
+// shared memory, an online softmax per tile.
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Q { vec4 qkv[]; };
+layout(set = 0, binding = 1) readonly buffer R { float rel[]; };
+layout(set = 0, binding = 2) buffer O { vec4 o[]; };
+layout(push_constant) uniform Constants { uint L; uint gh; uint gw; uint heads; uint stride; uint ostride; uint use_rel; float scale; } p;
+shared vec4 ks[64][16];
+shared vec4 vs[64][16];
+void main() {
+    uint t = gl_LocalInvocationIndex, qi = gl_WorkGroupID.x * 64u + t, h = gl_WorkGroupID.y, b = gl_WorkGroupID.z;
+    uint qc = min(qi, p.L - 1u);
+    uint s4 = p.stride / 4u, hb = h * 16u, kb = p.heads * 16u;
+    vec4 q[16], acc[16];
+    for (uint d = 0u; d < 16u; d++) { q[d] = qkv[(b * p.L + qc) * s4 + hb + d] * p.scale; acc[d] = vec4(0.0); }
+    uint rb = ((b * p.heads + h) * p.L + qc) * (p.gh + p.gw);
+    float m = -1e30, l = 0.0;
+    for (uint k0 = 0u; k0 < p.L; k0 += 64u) {
+        uint kr = k0 + t;
+        barrier();
+        for (uint d = 0u; d < 16u; d++) {
+            bool in_ = kr < p.L;
+            uint base = (b * p.L + min(kr, p.L - 1u)) * s4 + hb + d;
+            ks[t][d] = in_ ? qkv[base + kb] : vec4(0.0);
+            vs[t][d] = in_ ? qkv[base + 2u * kb] : vec4(0.0);
+        }
+        barrier();
+        float s[64];
+        float tm = m;
+        for (uint j = 0u; j < 64u; j++) {
+            uint k = k0 + j;
+            float x = -1e30;
+            if (k < p.L) {
+                x = 0.0;
+                for (uint d = 0u; d < 16u; d++) x += dot(q[d], ks[j][d]);
+                if (p.use_rel != 0u) x += rel[rb + k / p.gw] + rel[rb + p.gh + k % p.gw];
+            }
+            s[j] = x;
+            tm = max(tm, x);
+        }
+        float c = exp(m - tm);
+        l *= c;
+        for (uint d = 0u; d < 16u; d++) acc[d] *= c;
+        for (uint j = 0u; j < 64u; j++) {
+            float e = exp(s[j] - tm);
+            l += e;
+            for (uint d = 0u; d < 16u; d++) acc[d] += e * vs[j][d];
+        }
+        m = tm;
+    }
+    if (qi < p.L) {
+        uint ob = (b * p.L + qi) * (p.ostride / 4u) + hb;
+        for (uint d = 0u; d < 16u; d++) o[ob + d] = acc[d] / l;
+    }
+}

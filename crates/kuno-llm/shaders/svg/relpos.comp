@@ -1,0 +1,23 @@
+// SAM's decomposed relative positions: for sequence b (gh x gw tokens, row-major), head h, query
+// q at (qh, qw): rel[((b*heads + h)*L + q)*(gh + gw) + j] = q . Rh[qh - j + gh - 1] for j < gh,
+// and q . Rw[qw - (j - gh) + gw - 1] after. q rows `stride` apart at h*64 (heads of 64).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer H { float rh[]; };
+layout(set = 0, binding = 2) readonly buffer W { float rw[]; };
+layout(set = 0, binding = 3) buffer R { float rel[]; };
+layout(push_constant) uniform Constants { uint gh; uint gw; uint heads; uint stride; uint n; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+    if (i >= p.n) return;
+    uint per = p.gh + p.gw, L = p.gh * p.gw;
+    uint j = i % per, row = i / per;
+    uint q = row % L, bh = row / L, h = bh % p.heads, b = bh / p.heads;
+    uint qb = (b * L + q) * p.stride + h * 64u;
+    uint tb = j < p.gh ? ((q / p.gw) - j + p.gh - 1u) * 64u : ((q % p.gw) - (j - p.gh) + p.gw - 1u) * 64u;
+    float s = 0.0;
+    if (j < p.gh) { for (uint d = 0u; d < 64u; d++) s += qkv[qb + d] * rh[tb + d]; }
+    else { for (uint d = 0u; d < 64u; d++) s += qkv[qb + d] * rw[tb + d]; }
+    rel[i] = s;
+}

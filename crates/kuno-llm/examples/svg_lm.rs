@@ -2,7 +2,8 @@
 //! from the reference's projector output (`projector.f32`, 32x32 rows) laid out as the model
 //! takes them (a row of 32 then image_newline, 32 times, then view_seperator), the reference
 //! prompt, then greedy steps compared with the reference's tokens.
-//! Usage: svg_lm <model.gguf> <reference out dir> [steps]
+//! Usage: svg_lm <model.gguf> <reference out dir> [steps] [projector file] [f32 reference file]
+//! (defaults projector.f32 and f32_top.json in the directory).
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let g = kuno_llm::Gguf::open(&[args[1].clone()]).unwrap();
@@ -10,7 +11,7 @@ fn main() {
     let steps: usize = args.get(3).map_or(200, |s| s.parse().unwrap());
     let ids = |f: &str| -> Vec<u32> { std::fs::read_to_string(format!("{dir}/{f}")).unwrap().split_whitespace().map(|s| s.parse().unwrap()).collect() };
     let (prompt, want) = (ids("prompt.txt"), ids("generated.txt"));
-    let raw = std::fs::read(format!("{dir}/projector.f32")).unwrap();
+    let raw = std::fs::read(args.get(4).cloned().unwrap_or(format!("{dir}/projector.f32"))).unwrap();
     let proj: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
     let (newline, sep) = (g.vector("image_newline").unwrap(), g.vector("view_seperator").unwrap());
     let n = newline.len();
@@ -29,7 +30,7 @@ fn main() {
     m.prompt(&prompt).unwrap();
     println!("prompt {} tokens {:.3}s", prompt.len(), t0.elapsed().as_secs_f64());
     // f32 CPU reference (ref_logits.py): per step the top two ids and logits.
-    let f32_top: Vec<(u32, f32, u32, f32)> = std::fs::read_to_string(format!("{dir}/f32_top.json"))
+    let f32_top: Vec<(u32, f32, u32, f32)> = std::fs::read_to_string(args.get(5).cloned().unwrap_or(format!("{dir}/f32_top.json")))
         .map(|s| {
             let v: Vec<f64> = s.split(|c: char| c == '[' || c == ']' || c == ',').filter_map(|x| x.trim().parse().ok()).collect();
             v.chunks_exact(4).map(|r| (r[0] as u32, r[1] as f32, r[2] as u32, r[3] as f32)).collect()

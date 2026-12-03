@@ -17,6 +17,7 @@ pub mod model;
 pub mod ops;
 pub mod quant;
 pub mod sample;
+pub mod svg_vision;
 pub mod self_check;
 pub mod vision;
 

@@ -9,6 +9,7 @@
 //        each of four streams)
 // op 11: y = max(a, 0)              op 12: y += max(a, 0)
 // op 13: y += b[b_off + i % w] (a row bias, w = bits of s)   op 14: y = gelu(a) (tanh form)
+// op 15: y = gelu(a) (erf form)    op 16: y = a * sigmoid(1.702 a) (CLIP's quick GELU)
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer A { float a[]; };
@@ -46,5 +47,6 @@ void main() {
             y[yi] = 0.5 * va * (1.0 + sign(va) * e);
             break;
         }
+        case 16u: y[yi] = va * sigm(1.702 * va); break;
     }
 }

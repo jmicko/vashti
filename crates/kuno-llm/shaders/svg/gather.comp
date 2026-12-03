@@ -1,0 +1,14 @@
+// Rows gathered: y[r][c] = x[idx[r]][c] for c < width, 0 where idx[r] is 0xffffffff (window
+// partitions with their padding, and the 3x3 convolutions' im2col rows).
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer I { uint idx[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform Constants { uint width; uint n; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+    if (i >= p.n) return;
+    uint s = idx[i / p.width];
+    y[i] = s == 0xffffffffu ? 0.0 : x[s * p.width + i % p.width];
+}
