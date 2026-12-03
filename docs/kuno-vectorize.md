@@ -27,7 +27,7 @@ model's canvas.
   - A diagram (486 tokens) takes 4.7 s in total.
   - A detailed photo (11,527 tokens) takes 55 s. Baidu's recipe took 462 s for it on an
     RTX 3060.
-  - Starting the worker adds about 15 s on first use, or after it was stopped.
+  - Starting the worker adds about 11 s on first use, or after it was stopped.
 - Memory: about 10 GB of B70 memory. Like the other native models, it holds the B70 alone:
   - Before it runs, Kuno stops the other native text models and the image worker.
   - It is stopped when another model runs, or after five idle minutes.
@@ -65,7 +65,7 @@ absence as unsupported.
 
 ## Request
 
-`POST /kuno/v1/images/vectorize`, keyless like images:
+`POST /kuno/v1/images/vectorize` with `Content-Type: application/json`, keyless like images:
 
 ```json
 {
@@ -115,6 +115,7 @@ Errors before streaming use the usual non-2xx `{"error": code}` responses:
 | `vectorize_max_tokens_invalid` | 400 | `max_tokens` out of range |
 | `vectorize_seed_invalid` | 400 | `seed` out of range |
 | `vectorize_request_too_large` | 413 | request body over `max_request_bytes` |
+| `image_content_type_required` | 415 | the request is not `application/json` |
 | `vectorize_not_configured` | 503 | no `svg` configuration |
 | admission codes | 503 | the queue is full or paused |
 
@@ -126,7 +127,7 @@ HTTP 200, `application/x-ndjson`, `Cache-Control: no-store`, `X-Accel-Buffering:
 {"type":"started","canvas":{"width":2048,"height":2048},"content":{"x":0,"y":342,"width":2048,"height":1365}}
 {"type":"text","text":"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"0 0 1024 1024\">\n"}
 {"type":"text","text":"  <g id=\"background\">"}
-{"type":"result","mime_type":"image/svg+xml","svg":"<svg ...>...</svg>","complete":true,"tokens":486,"canvas":{"width":2048,"height":2048},"content":{"x":0,"y":342,"width":2048,"height":1365},"prompt_ms":2900,"generate_ms":1780,"total_ms":4700}
+{"type":"result","mime_type":"image/svg+xml","svg":"<svg ...>...</svg>","complete":true,"tokens":486,"canvas":{"width":2048,"height":2048},"content":{"x":0,"y":342,"width":2048,"height":1365},"prompt_ms":690,"generate_ms":1786,"total_ms":4680}
 ```
 
 - `started` comes at once. `content` is where the picture sits on the canvas, in canvas
@@ -137,10 +138,12 @@ HTTP 200, `application/x-ndjson`, `Cache-Control: no-store`, `X-Accel-Buffering:
   EOF. EOF without one means delivery was interrupted, not that the job succeeded.
 - `result.svg` is the whole text, the same as the `text` events joined. `complete` is false
   when `max_tokens` ran out first; the SVG is then cut off and usually not valid XML.
-- `prompt_ms` runs to the first text (encoding the picture and reading the prompt).
-  `generate_ms` is the writing that follows.
+- `prompt_ms` is the model reading its prompt (the 1057 picture tokens and the instruction;
+  about 0.7 s). `generate_ms` is the writing that follows. `total_ms` is the whole job and
+  also covers encoding the picture (about 2.2 s) and starting the worker when it was not
+  running (about 11 s).
 - Closing the response stops generation and the worker. The next request starts a fresh
-  worker, adding about 15 s.
+  worker, adding about 11 s.
 - Errors in the stream:
   - `vectorize_image_invalid`: the picture could not be decoded after all.
   - `native_gpu_memory_busy`: the B70 had no room.

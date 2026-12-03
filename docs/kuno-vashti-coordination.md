@@ -13,7 +13,7 @@ Kuno side:
     out) or `error`.
 - Kuno accepts any sampling values the model can run and sets no product limits.
 - Speed on the B70: the first text arrives after about 3 s; a diagram takes about 5 s and a
-  detailed photo about 1 minute (10K+ tokens). Starting the worker adds about 15 s.
+  detailed photo about 1 minute (10K+ tokens). Starting the worker adds about 11 s.
 - It holds the B70 alone: it evicts the other native models and images, and they evict it.
 - Tested:
   - The model matches an f32 run of Baidu's code at every greedy step.
