@@ -18,6 +18,22 @@ use kuno_llm::sample::{First, Sampler};
 /// An architecture's engine (the serving calls they share).
 type Engine<'g> = Box<dyn Model + 'g>;
 
+/// A model's picture encoder: Qwen's (a sidecar file, any size), or DeepSeek-OCR's in the
+/// model's own file (Unlimited-SVG: one 2048x2048 canvas, a fixed number of tokens).
+enum Vision {
+    Qwen(kuno_llm::vision::Encoder),
+    Svg(kuno_llm::svg_vision::SvgVision),
+}
+
+impl Vision {
+    fn image_token_text(&self) -> &'static str {
+        match self {
+            Vision::Qwen(e) => e.image_token_text(),
+            Vision::Svg(_) => "<image>",
+        }
+    }
+}
+
 /// The model's files: a settings file (the native text model's: shards, MTP sidecar), or a
 /// directory of shards.
 fn sources(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str> {
@@ -45,6 +61,7 @@ fn open_engine<'g>(model: &'g kuno_llm::Gguf, gpu: kuno_image::engine::gpu::Gpu,
         "qwen4exp" => Qwen4Exp::with_mtp(model, gpu, positions, mtp, None).map(|e| Box::new(e) as Engine),
         "glm5-next" => Glm::new(model, gpu, positions).map(|e| Box::new(e) as Engine),
         "llama" => kuno_llm::arch::llama::Llama::new(model, gpu, positions).map(|e| Box::new(e) as Engine),
+        "deepseek-ocr" => kuno_llm::arch::deepseek_ocr::DeepseekOcr::new(model, gpu, positions).map(|e| Box::new(e) as Engine),
         _ => Err("model_architecture_unsupported"),
     }
 }
@@ -161,8 +178,8 @@ pub fn run_worker() -> Result<(), &'static str> {
             Some(p) => Some(kuno_llm::Gguf::open(&[p]).map_err(|_| "native_load_failed")?),
             None => None,
         };
-        // (Mistral Nemo's tekken has ~1000 control tokens.)
-        let limits = kuno_text::TokenizerLimits { max_special_tokens: 4096, ..Default::default() };
+        // (Mistral Nemo's tekken has ~1000 control tokens, Unlimited-SVG ~4300 added tokens.)
+        let limits = kuno_text::TokenizerLimits { max_special_tokens: 8192, ..Default::default() };
         let tokenizer = kuno_text::Qwen35Tokenizer::from_gguf(&model.file, limits)
             .map_err(|_| "native_load_failed")?;
         Ok::<_, &'static str>((model, mtp, tokenizer))
@@ -197,8 +214,15 @@ pub fn run_worker() -> Result<(), &'static str> {
     // The vision encoder first (its memory before the language model's placement), on the
     // same device handle (its kernels from the same cache).
     let vision = match (&gpu, std::path::Path::new(&settings_path).is_file().then(|| vision_source(&settings_path)).flatten().or(mmproj)) {
+        (Ok(gpu), _) if model.arch == "deepseek-ocr" => match kuno_llm::svg_vision::SvgVision::new(&model, gpu.clone()) {
+            Ok(v) => Some(Vision::Svg(v)),
+            Err(code) => {
+                respond(&mut output, wire::ERROR, code.as_bytes())?;
+                return Err(code);
+            }
+        },
         (Ok(gpu), Some(path)) => match kuno_llm::Gguf::open(&[path]).map_err(|_| "native_load_failed").and_then(|g| kuno_llm::vision::Encoder::new(&g, gpu.clone())) {
-            Ok(e) => Some(e),
+            Ok(e) => Some(Vision::Qwen(e)),
             Err(code) => {
                 respond(&mut output, wire::ERROR, code.as_bytes())?;
                 return Err(code);
@@ -246,7 +270,7 @@ fn serve(
     context: usize,
     request: wire::Generate,
     saved: &mut Saved,
-    vision: Option<&kuno_llm::vision::Encoder>,
+    vision: Option<&Vision>,
     output: &mut impl Write,
 ) -> Result<(), &'static str> {
     let started = Instant::now();
@@ -299,13 +323,23 @@ fn serve(
         }
         // Decoded and sized now (encoded later, only past what the caches already hold).
         for bytes in &request.images {
-            match kuno_llm::vision::decode_image(bytes, 16384) {
-                Ok((rgb, w, h)) => {
-                    let cells = encoder.cells(w, h, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS);
-                    let hash = picture_hash(bytes);
-                    images.push(Picture { rgb: Zeroizing::new(rgb), width: w, height: h, cells, hash });
-                }
-                Err(_) => return respond(output, wire::REJECTED, b"native_images_invalid"),
+            let hash = picture_hash(bytes);
+            match encoder {
+                // (Unlimited-SVG's pictures prepared as its recipe does: on the canvas.)
+                Vision::Svg(_) => match kuno_llm::svg_vision::prepare(bytes) {
+                    Ok((canvas, _)) => {
+                        let side = kuno_llm::svg_vision::SIDE;
+                        images.push(Picture { rgb: Zeroizing::new(canvas), width: side, height: side, cells: kuno_llm::svg_vision::IMAGE_TOKENS, hash });
+                    }
+                    Err(_) => return respond(output, wire::REJECTED, b"native_images_invalid"),
+                },
+                Vision::Qwen(e) => match kuno_llm::vision::decode_image(bytes, 16384) {
+                    Ok((rgb, w, h)) => {
+                        let cells = e.cells(w, h, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS);
+                        images.push(Picture { rgb: Zeroizing::new(rgb), width: w, height: h, cells, hash });
+                    }
+                    Err(_) => return respond(output, wire::REJECTED, b"native_images_invalid"),
+                },
             }
         }
         let mut wide = Zeroizing::new(Vec::with_capacity(tokens.len() + images.iter().map(|i| i.cells).sum::<usize>()));
@@ -392,7 +426,11 @@ fn serve(
             start = i;
             i += img.cells;
             if start >= from {
-                match encoder.encode_picture(&img.rgb, img.width, img.height, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS) {
+                let result = match encoder {
+                    Vision::Qwen(e) => e.encode_picture(&img.rgb, img.width, img.height, IMAGE_MIN_TOKENS, IMAGE_MAX_TOKENS),
+                    Vision::Svg(v) => v.encode_canvas(&img.rgb),
+                };
+                match result {
                     Ok(e) if e.nx * e.ny == img.cells => encoded.push(e),
                     Ok(_) | Err("vision_image_invalid") => return respond(output, wire::REJECTED, b"native_images_invalid"),
                     Err(_) => return failed(output, "native_worker_failed"),

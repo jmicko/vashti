@@ -119,6 +119,101 @@ fn conv_rows(w: &[f32], out: usize, inp: usize, k: usize) -> Vec<f32> {
     r
 }
 
+/// Python's round (halves to even), as Pillow's ImageOps uses it.
+fn round_even(x: f64) -> usize {
+    let r = x.round();
+    (if (x - x.trunc()).abs() == 0.5 && r % 2.0 != 0.0 { r - x.signum() } else { r }) as usize
+}
+
+/// Where a width x height picture lands on the square canvas (Pillow's ImageOps.pad, centered):
+/// its resized size and offset, [x, y, width, height].
+pub fn content_box(width: usize, height: usize) -> [usize; 4] {
+    let (w, h) = if width > height {
+        (SIDE, round_even(height as f64 / width as f64 * SIDE as f64).max(1))
+    } else if height > width {
+        (round_even(width as f64 / height as f64 * SIDE as f64).max(1), SIDE)
+    } else {
+        (SIDE, SIDE)
+    };
+    [round_even((SIDE - w) as f64 * 0.5), round_even((SIDE - h) as f64 * 0.5), w, h]
+}
+
+/// The gray the canvas is padded with (the normalization's mean, as the reference pads).
+const PAD_GRAY: u8 = 127;
+
+/// Image tokens a picture becomes (32 rows of 32 cells and a newline, then the separator).
+pub const IMAGE_TOKENS: usize = CELLS * (CELLS + 1) + 1;
+
+fn reader(bytes: &[u8]) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|_| "vision_image_invalid")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(512 << 20);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+/// Where a picture lands on the canvas ([x, y, width, height], canvas pixels), from its
+/// header (its size, turned by its EXIF orientation); nothing decoded.
+pub fn picture_box(bytes: &[u8]) -> Result<[usize; 4]> {
+    use image::ImageDecoder;
+    use image::metadata::Orientation::*;
+    let mut decoder = reader(bytes)?.into_decoder().map_err(|_| "vision_image_invalid")?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(decoder.orientation().unwrap_or(NoTransforms), Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH);
+    let (w, h) = if turned { (h, w) } else { (w, h) };
+    if w == 0 || h == 0 {
+        return Err("vision_image_invalid");
+    }
+    Ok(content_box(w as usize, h as usize))
+}
+
+/// A picture (PNG, JPEG, WebP, GIF, BMP) on the canvas, as Baidu's recipe prepares it: turned
+/// upright by its EXIF orientation, transparency flattened onto white (Pillow's paste
+/// arithmetic), fitted into the canvas with Pillow's bicubic resampling and centered on gray.
+/// Returns the canvas (RGB bytes, SIDE x SIDE) and where the picture is on it.
+pub fn prepare(bytes: &[u8]) -> Result<(Vec<u8>, [usize; 4])> {
+    use image::ImageDecoder;
+    let mut decoder = reader(bytes)?.into_decoder().map_err(|_| "vision_image_invalid")?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|_| "vision_image_invalid")?;
+    img.apply_orientation(orientation);
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let rgb: Vec<u8> = if img.color().has_alpha() {
+        // Pillow: out = DIV255(white * (255 - a) + c * a).
+        let div255 = |v: u32| {
+            let t = v + 128;
+            (((t >> 8) + t) >> 8) as u8
+        };
+        img.to_rgba8().pixels().flat_map(|p| {
+            let a = u32::from(p[3]);
+            [0, 1, 2].map(|c| div255(255 * (255 - a) + u32::from(p[c]) * a))
+        }).collect()
+    } else {
+        img.to_rgb8().into_raw()
+    };
+    drop(img);
+    let b = content_box(w, h);
+    let fitted = if (w, h) == (b[2], b[3]) { rgb } else { crate::vision::resize_bicubic(&rgb, w, h, b[2], b[3]) };
+    let mut canvas = vec![PAD_GRAY; SIDE * SIDE * 3];
+    for y in 0..b[3] {
+        canvas[((b[1] + y) * SIDE + b[0]) * 3..][..b[2] * 3].copy_from_slice(&fitted[y * b[2] * 3..][..b[2] * 3]);
+    }
+    Ok((canvas, b))
+}
+
+/// A canvas's pixels as the encoder takes them: [3][SIDE][SIDE], normalized to [-1, 1].
+pub fn normalize(canvas: &[u8]) -> Vec<f32> {
+    let mut pixels = vec![0f32; 3 * SIDE * SIDE];
+    for (i, px) in canvas.chunks_exact(3).enumerate().take(SIDE * SIDE) {
+        for c in 0..3 {
+            pixels[c * SIDE * SIDE + i] = (f32::from(px[c]) / 255.0 - 0.5) / 0.5;
+        }
+    }
+    pixels
+}
+
 /// The im2col source rows of a 3x3 convolution (padding 1) of a side x side grid at `stride`:
 /// per output cell its nine taps (row-major), NONE outside.
 fn im2col(side: usize, stride: usize) -> Vec<u32> {
@@ -461,6 +556,15 @@ impl SvgVision {
             Ok(v)
         };
         Ok(Stages { sam: read(&sam, CELLS * CELLS * FEAT)?, clip: read(&c1, ct * CLIP_W)?, proj: read(&out, CELLS * CELLS * self.width)? })
+    }
+
+    /// A prepared canvas (`prepare`) as the language model's image rows.
+    pub fn encode_canvas(&self, canvas: &[u8]) -> Result<crate::vision::Encoded> {
+        if canvas.len() != SIDE * SIDE * 3 {
+            return Err("vision_image_invalid");
+        }
+        let s = self.stages(&normalize(canvas))?;
+        Ok(crate::vision::Encoded { rows: self.rows(&s.proj), nx: IMAGE_TOKENS, ny: 1 })
     }
 
     /// The language model's image rows from the projected cells: each row of cells, then

@@ -16,6 +16,8 @@ use crate::{Gguf, Result};
 pub const MAX_BATCH: usize = 512;
 /// Token rows the products may write past a batch.
 const PAD: usize = 64;
+/// Saved points kept.
+pub const POINTS: usize = 2;
 
 fn zeros(gpu: &Gpu, n: usize) -> Result<Buffer> {
     upload(gpu, bytes_of(&vec![0f32; n.max(4)]))
@@ -118,6 +120,9 @@ pub struct DeepseekOcr<'g> {
     max_positions: usize,
     pos: usize,
     history: Vec<u32>,
+    /// The token each cache position holds (u32::MAX: none).
+    written: Vec<u32>,
+    points: [Option<usize>; POINTS],
     /// The image rows (n each) the prompt's image tokens take, in order, and how many are used.
     image: Vec<f32>,
     image_used: usize,
@@ -205,6 +210,8 @@ impl<'g> DeepseekOcr<'g> {
             max_positions,
             pos: 0,
             history: Vec::new(),
+            written: vec![u32::MAX; max_positions],
+            points: [None; POINTS],
             image: Vec::new(),
             image_used: 0,
             dims: dm,
@@ -254,6 +261,11 @@ impl<'g> DeepseekOcr<'g> {
                 *row = self.image[self.image_used * n..][..n].to_vec();
                 self.image_used += 1;
             }
+        }
+        // (A picture's rows are kept only until its tokens are read.)
+        if self.image_used * n == self.image.len() {
+            self.image = Vec::new();
+            self.image_used = 0;
         }
         self.gpu.write_mapped(&self.emb, 0, &rows.concat())
     }
@@ -327,6 +339,9 @@ impl<'g> DeepseekOcr<'g> {
         p.mvt(&self.output, &s.xn, 0, n, &s.logits, 0, dm.vocab, 1);
         p.topk(&s.logits, 0, dm.vocab, TOP_CANDIDATES, &s.top_a, &s.top_b, self.cand.buffer(), 0);
         p.run(&self.gpu)?;
+        for (i, &x) in tokens.iter().enumerate() {
+            self.written[pos + i] = x;
+        }
         self.history.extend_from_slice(tokens);
         self.pos += t;
         Ok(())
@@ -353,15 +368,67 @@ impl<'g> DeepseekOcr<'g> {
         Ok(out)
     }
 
-    /// A new sequence (the image too).
-    pub fn reset(&mut self) {
+}
+
+impl crate::model::Model for DeepseekOcr<'_> {
+    fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        DeepseekOcr::prompt(self, tokens)
+    }
+    fn candidates(&self) -> Result<Vec<(u32, f32)>> {
+        DeepseekOcr::candidates(self)
+    }
+    fn full_logits(&self) -> Result<Vec<f32>> {
+        DeepseekOcr::full_logits(self)
+    }
+    fn speculate(&mut self, x: u32, _drafts: usize, sample: &mut crate::model::Choose) -> Result<Vec<u32>> {
+        self.forward(&[x])?;
+        Ok(vec![sample(&self.candidates()?)])
+    }
+    fn draft_limit(&self) -> usize {
+        0
+    }
+    /// The pictures' rows (`svg_vision::SvgVision::encoded`), in order.
+    fn set_images(&mut self, images: Vec<crate::vision::Encoded>) -> Result<()> {
+        let rows: Vec<f32> = images.into_iter().flat_map(|e| e.rows).collect();
+        self.set_image(rows)
+    }
+    fn sequence(&self) -> &[u32] {
+        &self.history
+    }
+    fn position(&self) -> usize {
+        self.pos
+    }
+    fn max_positions(&self) -> usize {
+        self.max_positions
+    }
+    fn holds(&self, tokens: &[u32]) -> bool {
+        tokens.len() <= self.written.len() && self.written[..tokens.len()] == *tokens
+    }
+    fn point(&self, k: usize) -> Option<usize> {
+        self.points.get(k).copied().flatten()
+    }
+    /// A point is only a length: the caches are position-indexed.
+    fn save_point(&mut self, k: usize) -> Result<()> {
+        *self.points.get_mut(k).ok_or("native_point_invalid")? = Some(self.pos);
+        Ok(())
+    }
+    fn rewind(&mut self, k: usize) -> Result<bool> {
+        let Some(len) = self.point(k) else { return Ok(false) };
+        if len == 0 || len > self.history.len() || self.written[..len] != self.history[..len] {
+            return Ok(false);
+        }
+        self.pos = len;
+        self.history.truncate(len);
+        Ok(true)
+    }
+    fn reset(&mut self) -> Result<()> {
         self.pos = 0;
         self.history.clear();
-        self.image.clear();
+        self.image = Vec::new();
         self.image_used = 0;
+        Ok(())
     }
-
-    pub fn position(&self) -> usize {
-        self.pos
+    fn forget_points(&mut self) {
+        self.points = [None; POINTS];
     }
 }
