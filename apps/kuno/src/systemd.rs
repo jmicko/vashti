@@ -787,7 +787,7 @@ fn validate_installed_config(original: &Config, current: &Config) -> Result<()> 
     expected.audio = None;
     expected.glm = None;
     expected.ollama_takeover = None;
-    expected.svg = None;
+    expected.vectorize = None;
     expected.response_header_timeout_seconds = current.response_header_timeout_seconds;
     expected.stream_idle_timeout_seconds = current.stream_idle_timeout_seconds;
     let mut actual = current.clone();
@@ -797,7 +797,7 @@ fn validate_installed_config(original: &Config, current: &Config) -> Result<()> 
     actual.audio = None;
     actual.glm = None;
     actual.ollama_takeover = None;
-    actual.svg = None;
+    actual.vectorize = None;
     if serde_json::to_value(expected).map_err(|_| "config_encoding_failed")?
         != serde_json::to_value(actual).map_err(|_| "config_encoding_failed")?
     {
@@ -907,18 +907,28 @@ pub fn configure_glm(glm: Option<crate::glm::Config>) -> Result<()> {
     )
 }
 
-/// Picture to SVG (the model file `kuno svg-import` wrote; its directory bound read-only
-/// into the service).
-pub fn configure_svg(svg: Option<crate::svg::Config>) -> Result<()> {
+/// A vectorize workflow's model (a model file such as `kuno svg-import` writes; its directory
+/// bound read-only into the service): set (`Some`) or removed (`None`) for one workflow, or
+/// every workflow removed (`workflow` `None`).
+pub fn configure_vectorize(workflow: Option<String>, model: Option<crate::vectorize::Model>) -> Result<()> {
     require_root()?;
     let transaction = Transaction::open(Path::new("/"), Path::new(SETUP))?;
     transaction.verify_installed()?;
     let mut installation = current_installation()?;
-    if let Some(svg) = &svg {
-        svg.validate()?;
-        svg.ready()?;
+    let mut config = installation.config.vectorize.take().unwrap_or_default();
+    match (workflow, model) {
+        (Some(id), Some(model)) => {
+            crate::vectorize::workflow(&id).ok_or("unsupported_vectorize_workflow")?;
+            model.validate()?;
+            model.ready()?;
+            config.workflows.insert(id, model);
+        }
+        (Some(id), None) => {
+            config.workflows.remove(&id);
+        }
+        (None, _) => config.workflows.clear(),
     }
-    installation.config.svg = svg;
+    installation.config.vectorize = (!config.workflows.is_empty()).then_some(config);
     installation.config.validate()?;
     let executable = fs::read(std::env::current_exe().map_err(|_| "executable_unavailable")?)
         .map_err(|_| "executable_unavailable")?;
@@ -1683,7 +1693,7 @@ mod tests {
             native_text: None,
             glm: None,
             ollama_takeover: None,
-            svg: None,
+            vectorize: None,
             audio: None,
             max_waiting: 17,
             queue_timeout_seconds: 57,

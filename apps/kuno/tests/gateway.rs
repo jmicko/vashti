@@ -98,7 +98,7 @@ impl Fixture {
             native_text: None,
             glm: None,
             ollama_takeover: None,
-            svg: None,
+            vectorize: None,
             audio: None,
         };
         let base = format!("http://{}", config.listen);
@@ -1456,8 +1456,12 @@ async fn vectorize_validates_before_configuration_and_reports_it() {
         .unwrap();
     assert_eq!(caps["vectorize"]["state"], "disabled");
     assert_eq!(caps["vectorize"]["path"], "/kuno/v1/images/vectorize");
-    assert_eq!(caps["vectorize"]["workflows"][0], "unlimited-svg/v1");
-    assert_eq!(caps["vectorize"]["canvas"], 2048);
+    let workflow = &caps["vectorize"]["workflows"][0];
+    assert_eq!(workflow["id"], "unlimited-svg/v1");
+    assert_eq!(workflow["state"], "disabled");
+    assert_eq!(workflow["canvas"], 2048);
+    assert_eq!(workflow["max_outputs"], 31600);
+    assert_eq!(workflow["default_outputs"], 30000);
     // A 1x1 PNG.
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     for (body, status, code) in [

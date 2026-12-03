@@ -1,11 +1,16 @@
 # Kuno and Vashti Coordination
 
-**Kuno v19: picture to SVG with Unlimited-SVG (2026-12-02). Installed on the host; Vashti
-handoff.** Contract: [Kuno picture to SVG](kuno-vectorize.md).
+**Kuno v20: picture to SVG with Unlimited-SVG (2026-12-02). Vashti handoff.** Contract:
+[Kuno picture to SVG](kuno-vectorize.md). v19 shipped it first with Unlimited-SVG's canvas and
+limits at the top of `vectorize`; v20 lists them per workflow, so later SVG models fit. Build
+against v20's shape.
 
 Kuno side:
-- Additive `vectorize` discovery section; `POST /kuno/v1/images/vectorize` with workflow
-  `unlimited-svg/v1`, the picture as base64 and optional sampling values.
+- Additive `vectorize` discovery section; `POST /kuno/v1/images/vectorize` with a
+  `workflow`, the picture as base64 and optional sampling values.
+- Each model is a workflow (today only `unlimited-svg/v1`). `vectorize.workflows` lists each
+  with its own `state`, `canvas`, `max_outputs` and `default_outputs`. Offer the workflows
+  whose `state` is `ready`; with more than one, let the user pick the model.
 - The response is streamed NDJSON:
   - `started`, with the canvas and the picture's `content` box;
   - `text` pieces of the SVG as it is written;
@@ -29,8 +34,8 @@ Vashti work (owned by Codex; the UI below is the user's decision):
   the same way. Show it only when `vectorize.state == "ready"`.
 - **Settings:** Vashti owns them. The user's chosen defaults are temperature **~0.2 for
   diagrams, logos and icons** and **~0.6 for photos and illustrations**. Leave `top_p` 1,
-  `top_k` 0, `min_p` 0 and `max_tokens` at the default (30000) unless the user changes them.
-  Temperature 0 is Baidu's recipe and fully repeatable.
+  `top_k` 0, `min_p` 0 and `max_tokens` at the workflow's `default_outputs` (30000) unless
+  the user changes them. Temperature 0 is Baidu's recipe and fully repeatable.
 - **Streaming:** append `text` events to show progress (the SVG grows). Use `result.svg` as
   the final text. Treat `complete: false` as cut off: offer to retry with a larger
   `max_tokens`. Closing the request cancels the job.

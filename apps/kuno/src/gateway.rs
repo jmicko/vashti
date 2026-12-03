@@ -98,7 +98,10 @@ pub struct Gateway {
     /// Models served in Ollama's place, each with its worker.
     takeover: Vec<(crate::ollama_models::Model, crate::native_text::Runtime)>,
     image_runtime: crate::image_residency::ImageRuntime,
-    svg_runtime: crate::native_text::Runtime,
+    vectorize_runtime: crate::native_text::Runtime,
+    /// The workflow whose model the vectorize worker holds (changed only under the
+    /// admission lease).
+    vectorize_loaded: std::sync::Mutex<Option<String>>,
 }
 
 /// The native text models: the configured `native_text` one and GLM.
@@ -109,7 +112,7 @@ enum Native {
     /// A model taken over from Ollama (its index in `takeover`).
     Ollama(usize),
     /// Picture to SVG (`svg`): not a chat model, only `/kuno/v1/images/vectorize` runs it.
-    Svg,
+    Vectorize,
 }
 
 impl Gateway {
@@ -201,7 +204,8 @@ impl Gateway {
             glm_runtime: Default::default(),
             takeover,
             image_runtime: Default::default(),
-            svg_runtime: Default::default(),
+            vectorize_runtime: Default::default(),
+            vectorize_loaded: Default::default(),
         }))
     }
 
@@ -225,12 +229,12 @@ impl Gateway {
         for (_, r) in &self.takeover {
             r.evict().await?;
         }
-        self.svg_runtime.evict().await?;
+        self.vectorize_runtime.evict().await?;
         Ok(())
     }
     /// Every native model's worker but `keep`'s off the GPU.
     async fn evict_natives_except(&self, keep: Native) -> Result<(), &'static str> {
-        for n in [Native::Qwen, Native::Glm, Native::Svg].into_iter().chain((0..self.takeover.len()).map(Native::Ollama)) {
+        for n in [Native::Qwen, Native::Glm, Native::Vectorize].into_iter().chain((0..self.takeover.len()).map(Native::Ollama)) {
             if n != keep {
                 self.native(n).evict().await?;
             }
@@ -242,7 +246,7 @@ impl Gateway {
             Native::Qwen => &self.native_runtime,
             Native::Glm => &self.glm_runtime,
             Native::Ollama(i) => &self.takeover[i].1,
-            Native::Svg => &self.svg_runtime,
+            Native::Vectorize => &self.vectorize_runtime,
         }
     }
     /// The native model a request names, if any.
@@ -1203,7 +1207,7 @@ async fn forward(
                             Native::Qwen => gateway.config.native_text.as_ref().map(|c| c.show()),
                             Native::Glm => gateway.config.glm.as_ref().map(|c| c.show()),
                             Native::Ollama(i) => Some(gateway.takeover[i].0.show()),
-                            Native::Svg => None,
+                            Native::Vectorize => None,
                         };
                         return Json(show.unwrap_or_default()).into_response();
                     }
@@ -1679,12 +1683,31 @@ async fn native_catalog(gateway: Arc<Gateway>, request: Request) -> Response {
 }
 
 fn vectorize_capabilities(gateway: &Gateway) -> kuno_protocol::VectorizeCapabilities {
-    let (state, reason) = match &gateway.config.svg {
-        None => ("disabled", None),
-        Some(c) => match c.ready() {
-            Ok(()) => ("ready", None),
-            Err(code) => ("unavailable", Some(code.to_owned())),
-        },
+    let workflows: Vec<_> = crate::vectorize::WORKFLOWS
+        .iter()
+        .map(|w| {
+            let model = gateway.config.vectorize.as_ref().and_then(|c| c.workflows.get(w.id));
+            let (state, reason) = match model.map(|m| m.ready()) {
+                None => ("disabled", None),
+                Some(Ok(())) => ("ready", None),
+                Some(Err(code)) => ("unavailable", Some(code.to_owned())),
+            };
+            kuno_protocol::VectorizeWorkflowCapability {
+                id: w.id.into(),
+                state: state.into(),
+                reason,
+                canvas: w.canvas,
+                max_outputs: w.max_outputs,
+                default_outputs: w.default_outputs,
+            }
+        })
+        .collect();
+    let (state, reason) = if workflows.iter().any(|w| w.state == "ready") {
+        ("ready", None)
+    } else if let Some(w) = workflows.iter().find(|w| w.state == "unavailable") {
+        ("unavailable", w.reason.clone())
+    } else {
+        ("disabled", None)
     };
     kuno_protocol::VectorizeCapabilities {
         api_version: 1,
@@ -1692,10 +1715,7 @@ fn vectorize_capabilities(gateway: &Gateway) -> kuno_protocol::VectorizeCapabili
         state: state.into(),
         reason,
         path: kuno_protocol::VECTORIZE_PATH.into(),
-        workflows: vec![kuno_protocol::UNLIMITED_SVG_WORKFLOW.into()],
-        canvas: kuno_protocol::VECTORIZE_CANVAS,
-        max_outputs: kuno_protocol::MAX_VECTORIZE_TOKENS,
-        default_outputs: kuno_protocol::DEFAULT_VECTORIZE_TOKENS,
+        workflows,
         max_request_bytes: kuno_protocol::MAX_VECTORIZE_REQUEST_BYTES,
         max_image_bytes: kuno_protocol::MAX_VECTORIZE_IMAGE_BYTES,
         max_image_side: kuno_protocol::MAX_VECTORIZE_IMAGE_SIDE,
@@ -1723,25 +1743,35 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
         Err(_) => return error(StatusCode::BAD_REQUEST, "vectorize_request_invalid"),
     };
     drop(bytes);
-    if let Err(code) = body.validate() {
-        zeroize::Zeroize::zeroize(&mut body.image);
-        return error(StatusCode::BAD_REQUEST, code);
-    }
+    let workflow = body.validate().and_then(|()| {
+        let w = crate::vectorize::workflow(&body.workflow).ok_or("unsupported_vectorize_workflow")?;
+        match body.max_tokens {
+            Some(n) if n > w.max_outputs => Err("vectorize_max_tokens_invalid"),
+            _ => Ok(w),
+        }
+    });
+    let workflow = match workflow {
+        Ok(w) => w,
+        Err(code) => {
+            zeroize::Zeroize::zeroize(&mut body.image);
+            return error(StatusCode::BAD_REQUEST, code);
+        }
+    };
     let picture = base64::engine::general_purpose::STANDARD.decode(body.image.trim()).map(zeroize::Zeroizing::new);
     zeroize::Zeroize::zeroize(&mut body.image);
     let picture = match picture {
         Ok(p) if !p.is_empty() && p.len() <= kuno_protocol::MAX_VECTORIZE_IMAGE_BYTES => p,
         _ => return error(StatusCode::BAD_REQUEST, "vectorize_image_invalid"),
     };
-    let Ok([x, y, w, h]) = kuno_llm::svg_vision::picture_box(&picture) else {
+    let Ok([x, y, w, h]) = (workflow.content)(&picture) else {
         return error(StatusCode::BAD_REQUEST, "vectorize_image_invalid");
     };
     let content = kuno_protocol::ContentBox { x: x as u32, y: y as u32, width: w as u32, height: h as u32 };
     // (Requests are checked whole before the configuration, as the other media routes.)
-    let Some(config) = gateway.config.svg.clone() else {
+    let Some(model) = gateway.config.vectorize.as_ref().and_then(|c| c.workflows.get(workflow.id)) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "vectorize_not_configured");
     };
-    let launch = match config.launch() {
+    let launch = match model.launch(workflow) {
         Ok(l) => l,
         Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
     };
@@ -1749,9 +1779,9 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
     });
     let request = crate::native_protocol::Generate {
-        prompt: zeroize::Zeroizing::new(crate::svg::PROMPT.as_bytes().to_vec()),
-        outputs: body.max_tokens.unwrap_or(kuno_protocol::DEFAULT_VECTORIZE_TOKENS),
-        context: crate::svg::CONTEXT,
+        prompt: zeroize::Zeroizing::new(workflow.prompt.as_bytes().to_vec()),
+        outputs: body.max_tokens.unwrap_or(workflow.default_outputs),
+        context: workflow.context,
         seed,
         temperature: body.temperature.unwrap_or(0.0),
         top_p: body.top_p.unwrap_or(1.0),
@@ -1764,7 +1794,7 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
         Ok(lease) => lease,
         Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
     };
-    if let Err(code) = gateway.evict_natives_except(Native::Svg).await {
+    if let Err(code) = gateway.evict_natives_except(Native::Vectorize).await {
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     }
     if let Err(code) = gateway.evict_images().await {
@@ -1775,25 +1805,35 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     }
+    // A worker holding another workflow's model is replaced.
+    let loaded = gateway.vectorize_loaded.lock().map(|l| l.clone()).unwrap_or_default();
+    if loaded.as_deref() != Some(workflow.id) {
+        if let Err(code) = gateway.vectorize_runtime.evict().await {
+            return error(StatusCode::SERVICE_UNAVAILABLE, code);
+        }
+        if let Ok(mut l) = gateway.vectorize_loaded.lock() {
+            *l = Some(workflow.id.to_owned());
+        }
+    }
     if let Err(code) = lease.dispatched() {
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     }
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
     let task_gateway = gateway.clone();
     tokio::spawn(async move {
-        let settled = task_gateway.svg_runtime.run_with(&launch, request, sender, true).await;
+        let settled = task_gateway.vectorize_runtime.run_with(&launch, request, sender, true).await;
         // Stopped after a few idle minutes (its memory back to language models).
-        let seen = task_gateway.svg_runtime.uses();
+        let seen = task_gateway.vectorize_runtime.uses();
         let idle = task_gateway.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(crate::svg::IDLE).await;
-            let _ = idle.svg_runtime.evict_if_idle(seen).await;
+            tokio::time::sleep(crate::vectorize::IDLE).await;
+            let _ = idle.vectorize_runtime.evict_if_idle(seen).await;
         });
         if settled {
             lease.complete();
         }
     });
-    let canvas = kuno_protocol::VECTORIZE_CANVAS;
+    let canvas = workflow.canvas;
     let started = serde_json::json!({"type":"started","canvas":{"width":canvas,"height":canvas},"content":content});
     let events = futures_util::stream::unfold(
         (receiver, Some(started), zeroize::Zeroizing::new(String::new()), false),
@@ -1860,7 +1900,7 @@ async fn native_inference(
     let format = match native {
         Native::Qwen | Native::Ollama(_) => crate::native_chat::Format::Qwen,
         Native::Glm => crate::native_chat::Format::Glm,
-        Native::Svg => return error(StatusCode::NOT_FOUND, "model_not_found"),
+        Native::Vectorize => return error(StatusCode::NOT_FOUND, "model_not_found"),
     };
     let template = match native {
         Native::Ollama(i) => Some(gateway.takeover[i].0.template_for(crate::native_text::has_tools(&value))),
@@ -1907,7 +1947,7 @@ async fn native_inference(
             Ok(l) => (gateway.takeover[i].0.name.clone(), l),
             Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
         },
-        Native::Svg => return error(StatusCode::NOT_FOUND, "model_not_found"),
+        Native::Vectorize => return error(StatusCode::NOT_FOUND, "model_not_found"),
     };
     let chat = prepared.chat;
     let stream = prepared.stream;

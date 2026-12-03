@@ -1,14 +1,18 @@
-# Kuno picture to SVG (Unlimited-SVG)
+# Kuno picture to SVG (vectorize)
 
-Kuno turns a picture into an SVG with Baidu's [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)
-(MIT; revision `b6398465`), on Kuno's own engine on the B70. The model reads one picture and
-writes SVG source token by token; Kuno streams it as it is written.
+Kuno turns a picture into an SVG on its own engine on the B70. The model reads one picture
+and writes SVG source token by token; Kuno streams it as it is written.
+
+Each model is a **workflow**, chosen by the request's `workflow` field, the same way images
+work. Discovery lists every workflow with its own state, canvas and output limits. Today there
+is one: `unlimited-svg/v1`, Baidu's [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)
+(MIT; revision `b6398465`). A later model is a new workflow on the same route.
 
 Kuno takes any sampling values the model can run and sets no product limits. Clients choose
 their own settings, size limits, and crops. Kuno reports where the picture sits on the
 model's canvas.
 
-## Model and engine
+## Model and engine: `unlimited-svg/v1`
 
 - Vision: DeepSeek-OCR's DeepEncoder (SAM ViT-B with windowed and global attention, its
   neck, CLIP-L and a projector) on one 2048x2048 canvas, giving 1057 image tokens.
@@ -45,23 +49,30 @@ absence as unsupported.
   "access": "trusted_lan",
   "state": "ready",
   "path": "/kuno/v1/images/vectorize",
-  "workflows": ["unlimited-svg/v1"],
-  "canvas": 2048,
-  "max_outputs": 31600,
-  "default_outputs": 30000,
+  "workflows": [
+    {
+      "id": "unlimited-svg/v1",
+      "state": "ready",
+      "canvas": 2048,
+      "max_outputs": 31600,
+      "default_outputs": 30000
+    }
+  ],
   "max_request_bytes": 50331648,
   "max_image_bytes": 33554432,
   "max_image_side": 16384
 }
 ```
 
-`max_outputs` and `default_outputs` are the range and default of the request's
-`max_tokens`.
+The request and picture limits apply to every workflow. Each workflow has:
+- `state`: `ready`; `unavailable`, with `reason` `vectorize_model_unavailable` when its model
+  file is missing; or `disabled`, when this host has no model configured for it.
+- `canvas`: the side of the model's square canvas, in pixels.
+- `max_outputs` and `default_outputs`: the range and default of the request's `max_tokens`.
 
-`state` is one of:
-- `ready`;
-- `unavailable`, with `reason` `vectorize_model_unavailable` when the model file is missing;
-- `disabled`, when no `svg` configuration is present.
+The section's `state` is `ready` when any workflow is ready. It is `unavailable` (with the
+first unavailable workflow's `reason`) when workflows are configured but none is ready, and
+`disabled` when none is configured. Offer only workflows whose own `state` is `ready`.
 
 ## Request
 
@@ -89,7 +100,7 @@ Only `workflow` and `image` are required.
 | `top_k` | `0`, no limit | any value ≥ 0 |
 | `min_p` | `0` | [0, 1] |
 | `seed` | a fresh seed | decimal, 0 to 9223372036854775807 |
-| `max_tokens` | `30000` | 1 to 31600 |
+| `max_tokens` | the workflow's `default_outputs` (30000) | 1 to its `max_outputs` (31600) |
 
 - With `temperature` 0, the same picture always gives the same SVG on the same Kuno.
 - Even with `top_k` 0, Kuno samples only among the 64 most probable tokens.
@@ -108,7 +119,7 @@ Errors before streaming use the usual non-2xx `{"error": code}` responses:
 
 | Code | Status | Cause |
 | --- | --- | --- |
-| `unsupported_vectorize_workflow` | 400 | unknown `workflow` |
+| `unsupported_vectorize_workflow` | 400 | a `workflow` this Kuno does not know |
 | `vectorize_request_invalid` | 400 | malformed JSON or unknown fields |
 | `vectorize_image_invalid` | 400 | missing, not base64, too large or not a picture |
 | `vectorize_sampling_invalid` | 400 | a sampling value out of range |
@@ -116,7 +127,7 @@ Errors before streaming use the usual non-2xx `{"error": code}` responses:
 | `vectorize_seed_invalid` | 400 | `seed` out of range |
 | `vectorize_request_too_large` | 413 | request body over `max_request_bytes` |
 | `image_content_type_required` | 415 | the request is not `application/json` |
-| `vectorize_not_configured` | 503 | no `svg` configuration |
+| `vectorize_not_configured` | 503 | no model configured for the workflow on this host |
 | admission codes | 503 | the queue is full or paused |
 
 ## Streamed response
@@ -144,6 +155,7 @@ HTTP 200, `application/x-ndjson`, `Cache-Control: no-store`, `X-Accel-Buffering:
   running (about 11 s).
 - Closing the response stops generation and the worker. The next request starts a fresh
   worker, adding about 11 s.
+- A request for another workflow than the worker holds also starts a fresh worker.
 - Errors in the stream:
   - `vectorize_image_invalid`: the picture could not be decoded after all.
   - `native_gpu_memory_busy`: the B70 had no room.
@@ -176,16 +188,30 @@ The output is model-written SVG. Treat it as untrusted markup:
 
 ## Configuration and installation
 
+Each workflow the host offers gets a model:
+
+```
+kuno configure-vectorize --workflow unlimited-svg/v1 --model /path/unlimited-svg-bf16.gguf [--gpu 0000:2d:00.0] [--yes]
+kuno configure-vectorize --workflow unlimited-svg/v1 --disable [--yes]   # remove that workflow
+kuno configure-vectorize --disable [--yes]                               # remove all
+```
+
+This writes, in `/etc/kuno/config.json`:
+
 ```json
-"svg": {
-  "model": "/media/jmicko/faststore/kuno-models/unlimited-svg/unlimited-svg-bf16.gguf",
-  "pci_address": "0000:2d:00.0"
+"vectorize": {
+  "workflows": {
+    "unlimited-svg/v1": {
+      "model": "/media/jmicko/faststore/kuno-models/unlimited-svg/unlimited-svg-bf16.gguf",
+      "pci_address": "0000:2d:00.0"
+    }
+  }
 }
 ```
 
-The `svg` configuration needs the managed pool, like the other native models. The model file
-is made once from the published repository with
-`kuno svg-import <Unlimited-SVG dir> <out.gguf>`.
+Each model's directory is bound read-only into the service. The `vectorize` configuration
+needs the managed pool, like the other native models. The Unlimited-SVG model file is made
+once from the published repository with `kuno svg-import <Unlimited-SVG dir> <out.gguf>`.
 
 ## Compatibility
 

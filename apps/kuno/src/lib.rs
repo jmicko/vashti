@@ -38,7 +38,7 @@ pub mod worker;
 pub mod native_protocol;
 
 pub mod glm;
-pub mod svg;
+pub mod vectorize;
 pub mod svg_import;
 pub mod llm;
 mod native_artifact;

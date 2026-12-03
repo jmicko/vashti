@@ -198,11 +198,12 @@ pub(crate) fn configured_gateway_unit(
             ));
         }
     }
-    if let Some(svg) = &config.svg {
-        let dir = svg.model.parent().ok_or("vectorize_model_path_invalid")?;
+    for (index, model) in config.vectorize.iter().flat_map(|c| c.workflows.values()).enumerate() {
+        let dir = model.model.parent().ok_or("vectorize_model_path_invalid")?;
         let source = bind_source(dir, "vectorize_model_path_invalid")?;
+        let mount = crate::vectorize::Config::mount(index);
         unit.push_str(&format!(
-            "\n[Unit]\nRequiresMountsFor=\"{source}\"\n\n[Service]\nBindReadOnlyPaths=\"{source}\":/var/lib/kuno/svg-model\n"
+            "\n[Unit]\nRequiresMountsFor=\"{source}\"\n\n[Service]\nBindReadOnlyPaths=\"{source}\":/var/lib/kuno/{mount}\n"
         ));
     }
     if let Some(t) = &config.ollama_takeover {
