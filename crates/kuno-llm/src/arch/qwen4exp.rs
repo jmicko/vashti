@@ -3,6 +3,7 @@
 //! attention (QSA: blocks of keys chosen by an indexer, all of them up to its budget); every
 //! block a mixture of 512 experts (10 chosen) plus a gated shared expert; block 1 adds a
 //! hashed n-gram embedding (PLE). The reference is kuno-text's `model::Qwen4Exp`.
+#![allow(non_snake_case)] // (sizes bound per model keep their constant names)
 use kuno_image::engine::gpu::{Buffer, Gpu, Mapped, Timeline, bytes_of};
 use kuno_text::ops::{PleHashConfig, PleTokenHistory};
 
@@ -12,21 +13,12 @@ use crate::experts::{Bank, Names, record_bytes};
 use crate::{Gguf, Matrix, Result};
 
 const HC: usize = 4;
-const D: usize = 2560;
-const LR: usize = 320;
-const EXPERTS: usize = 512;
-const TOP_K: usize = 10;
-/// Experts each token chooses.
-pub const USED: usize = TOP_K;
-const FF: usize = 640;
 const EPS: f32 = 1e-6;
 // GDN
 const GK: usize = 16;
-const GV: usize = 48;
 const GD: usize = 128;
 const CONV: usize = 4;
 // QSA
-const QH: usize = 24;
 const KVH: usize = 2;
 const HD: usize = 256;
 const ROT: usize = 64;
@@ -38,7 +30,6 @@ const BS: usize = 4;
 /// Positions a token's QSA choice holds at most (the budget and an incomplete block).
 const SEL: usize = BUDGET + BS;
 // PLE
-const PLE_DIM: usize = 160;
 const PLE_DILATION: usize = 3;
 /// Device memory kept free after the expert banks.
 const RESERVE: u64 = 1536 << 20;
@@ -54,18 +45,91 @@ pub const MAX_BATCH: usize = 2048;
 pub const CPU_BATCH: usize = 512;
 /// Logits rows a pass produces at most (a verification's).
 pub const MAX_LOGITS: usize = 16;
-/// Floats per token of the hyper-connections' low-rank values (and the injection's).
-/// A hyper-connection's down rows (LR) and injection weights (HC), padded to 16 rows: one
-/// product on cooperative matrices takes them all.
-const LOW: usize = (LR + HC).next_multiple_of(16);
-/// Words per token of the router's output (ids, weights).
-const RS: usize = 2 * TOP_K;
-/// Words of the batch expert lists: groups (3 words each), entries, weights.
-const GROUPS: usize = CPU_BATCH * TOP_K;
-const ENT_OFF: usize = 1 + 3 * GROUPS;
-const WEIGHT_OFF: usize = ENT_OFF + GROUPS;
-/// Positions of a batch's grouped choices at most (group.comp pads each expert's run to 8).
-const LP: usize = MAX_BATCH * TOP_K + 8 * EXPERTS;
+
+/// The sizes that differ between this architecture's models (Qwen3.8 Flash Next, Qwen4
+/// 35B-A3B), from the file's metadata; the others are fixed (checked in `Dims::read`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dims {
+    pub d: usize,
+    /// The hyper-connections' rank.
+    pub lr: usize,
+    pub experts: usize,
+    /// Experts each token chooses.
+    pub top_k: usize,
+    /// A routed (and the shared) expert's width.
+    pub ff: usize,
+    /// GDN value heads.
+    pub gv: usize,
+    /// QSA query heads.
+    pub qh: usize,
+    /// The PLE's row width (one n-gram head's).
+    pub ple_dim: usize,
+}
+
+/// Experts a token chooses at most (the router kernel's limit).
+pub const MAX_TOP_K: usize = 16;
+
+impl Dims {
+    pub fn read(g: &Gguf) -> Result<Self> {
+        let u = |k: &str| g.uint(k);
+        let dm = Self {
+            d: u(".embedding_length")?,
+            lr: u(".hyper_connection.low_rank")?,
+            experts: u(".expert_count")?,
+            top_k: u(".expert_used_count")?,
+            ff: u(".expert_feed_forward_length")?,
+            gv: u(".ssm.time_step_rank")?,
+            qh: u(".attention.head_count")?,
+            ple_dim: u(".embedding_length_per_layer_input")?,
+        };
+        let fixed = [
+            (".hyper_connection.count", HC),
+            (".ssm.group_count", GK),
+            (".ssm.state_size", GD),
+            (".ssm.conv_kernel", CONV),
+            (".attention.head_count_kv", KVH),
+            (".attention.key_length", HD),
+            (".attention.value_length", HD),
+            (".rope.dimension_count", ROT),
+            (".attention.indexer.head_count", IH),
+            (".attention.indexer.key_length", ID),
+            (".attention.indexer.top_k", BUDGET),
+            (".expert_shared_feed_forward_length", dm.ff),
+            (".ssm.inner_size", dm.gv * GD),
+            (".ple.ngram_size", PLE_DILATION),
+            (".ple.conv_kernel", CONV),
+        ];
+        let words = dm.d % 128 == 0 && dm.ff % 128 == 0 && dm.lr % 32 == 0;
+        if fixed.iter().any(|&(k, v)| u(k).ok() != Some(v)) || !words || dm.top_k == 0 || dm.top_k > MAX_TOP_K || dm.top_k > dm.experts {
+            return Err("model_architecture_unsupported");
+        }
+        Ok(dm)
+    }
+    /// A hyper-connection's down rows (LR) and injection weights (HC), padded to 16 rows: one
+    /// product on cooperative matrices takes them all. (Floats per token of the
+    /// hyper-connections' low-rank values, and the injection's.)
+    pub fn low(&self) -> usize {
+        (self.lr + HC).next_multiple_of(16)
+    }
+    /// Words per token of the router's output (ids, weights).
+    pub fn rs(&self) -> usize {
+        2 * self.top_k
+    }
+    /// Words of the batch expert lists: groups (3 words each), entries, weights.
+    pub fn groups(&self) -> usize {
+        CPU_BATCH * self.top_k
+    }
+    pub fn ent_off(&self) -> usize {
+        1 + 3 * self.groups()
+    }
+    pub fn weight_off(&self) -> usize {
+        self.ent_off() + self.groups()
+    }
+    /// Positions of a batch's grouped choices at most (group.comp pads each expert's run to 8).
+    pub fn lp(&self) -> usize {
+        MAX_BATCH * self.top_k + 8 * self.experts
+    }
+}
 
 struct Hc {
     norm: Buffer,
@@ -187,6 +251,8 @@ struct Host {
 
 pub struct Qwen4Exp<'g> {
     g: &'g Gguf,
+    /// The model's sizes.
+    dm: Dims,
     /// Positional reads (no shared file lock) for the rows a batch reads from the file.
     rows: kuno_text::gguf::PositionalReader<'g>,
     gpu: Gpu,
@@ -359,8 +425,8 @@ fn floats(gpu: &Gpu, v: &[f32]) -> Result<Buffer> {
 
 /// A hyper-connection's down rows with zero rows up to LOW (zero bytes decode to zeros in
 /// every format).
-fn padded(mut m: crate::Matrix) -> crate::Matrix {
-    let pad = LOW.saturating_sub(m.rows);
+fn padded(mut m: crate::Matrix, low: usize) -> crate::Matrix {
+    let pad = low.saturating_sub(m.rows);
     m.bytes.extend(std::iter::repeat_n(0u8, pad * m.row_bytes));
     m.rows += pad;
     m
@@ -381,6 +447,11 @@ impl<'g> Qwen4Exp<'g> {
         if g.arch != "qwen4exp" {
             return Err("model_architecture_unsupported");
         }
+        let dm = Dims::read(g)?;
+        let (D, EXPERTS, TOP_K, FF, GV, QH, LOW, RS, GROUPS, WEIGHT_OFF, LP) = (dm.d, dm.experts, dm.top_k, dm.ff, dm.gv, dm.qh, dm.low(), dm.rs(), dm.groups(), dm.weight_off(), dm.lp());
+        if g.arch != "qwen4exp" {
+            return Err("model_architecture_unsupported");
+        }
         let lt = std::time::Instant::now();
         let mark = |what: &str| {
             if std::env::var_os("KUNO_LLM_LOADTIME").is_some() {
@@ -397,7 +468,7 @@ impl<'g> Qwen4Exp<'g> {
             let names: Vec<&str> = if inject { vec![&down, &inj] } else { vec![&down] };
             Ok(Hc {
                 norm: vecb(&format!("{base}_norm.weight"))?,
-                down: QMat::upload(&gpu, &padded(g.concat(&names)?), 1)?,
+                down: QMat::upload(&gpu, &padded(g.concat(&names)?, LOW), 1)?,
                 up: mat(&format!("{base}_up.weight"))?,
             })
         };
@@ -585,13 +656,20 @@ impl<'g> Qwen4Exp<'g> {
         mark("output and few-token kernels");
         let mtp = match mtp_file {
             Some(m) => {
+                // Strata's subset is of Qwen3.8's vocabulary (pretokenizer qwen35); others' drafts
+                // score every token.
+                let qwen38 = g.meta("tokenizer.ggml.pre").and_then(kuno_text::MetadataValue::as_str) == Some("qwen35");
                 let dv = draft_vocab.unwrap_or_else(|| {
-                    DRAFT_VOCAB.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+                    if qwen38 {
+                        DRAFT_VOCAB.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+                    } else {
+                        (0..vocab as u32).collect()
+                    }
                 });
                 if dv.iter().any(|&v| v as usize >= vocab) {
                     return Err("mtp_vocab_invalid");
                 }
-                Some(Mtp::load(&gpu, m, g, dv, max_positions)?)
+                Some(Mtp::load(&gpu, m, g, dv, max_positions, dm)?)
             }
             None => None,
         };
@@ -618,7 +696,10 @@ impl<'g> Qwen4Exp<'g> {
         // The most used (block, expert) pairs first (Strata's public profile), until the
         // device's memory is spent: busier blocks get more slots. With prefetching, the two
         // slots (the most host experts of any block) come out of the same memory.
-        let ranked = crate::experts::read_profile(PROFILE, blocks, EXPERTS)?;
+        // (Without a profile of the model, every block starts with its lowest-numbered experts
+        // in equal numbers; trades bring in the ones replies use.)
+        let ranked = crate::experts::read_profile(PROFILE, blocks, EXPERTS)
+            .unwrap_or_else(|_| (0..EXPERTS).flat_map(|e| (0..blocks).map(move |l| (l, e))).collect());
         let fill = |budget: usize| {
             let mut resident: Vec<Vec<usize>> = vec![Vec::new(); blocks];
             let mut used = 0;
@@ -729,6 +810,7 @@ impl<'g> Qwen4Exp<'g> {
             _ => None,
         };
         Ok(Self {
+            dm,
             rows: g.file.positional_reader().map_err(|_| "model_read_failed")?,
             out_hc,
             output,
@@ -799,12 +881,14 @@ impl<'g> Qwen4Exp<'g> {
     }
 
     /// The routes of a pass's `tokens` (as the router wrote them): per token its choices.
-    fn routes(&self, tokens: usize) -> Result<Vec<[(usize, f32); TOP_K]>> {
+    fn routes(&self, tokens: usize) -> Result<Vec<Vec<(usize, f32)>>> {
+        let dm = self.dm;
+        let (EXPERTS, TOP_K, RS) = (dm.experts, dm.top_k, dm.rs());
         let mut raw = vec![0f32; tokens * RS];
         self.gpu.read_mapped(&self.h.route, 0, &mut raw)?;
         raw.chunks_exact(RS)
             .map(|r| {
-                let mut c = [(0, 0.0); TOP_K];
+                let mut c = vec![(0, 0.0); TOP_K];
                 for (k, o) in c.iter_mut().enumerate() {
                     *o = (r[k].to_bits() as usize, r[TOP_K + k]);
                     if o.0 >= EXPERTS {
@@ -819,13 +903,15 @@ impl<'g> Qwen4Exp<'g> {
     /// One token's host experts of block `l` (those not on the device) for the FFN input in
     /// `xh`, into `eh`. Returns the choice.
     fn host_experts(&self, l: usize) -> Result<Vec<usize>> {
+        let dm = self.dm;
+        let D = dm.d;
         let route = self.routes(1)?.remove(0);
         let bank = &self.banks[l];
         let chosen: Vec<(usize, f32)> = route.iter().copied().filter(|(e, _)| bank.slot[*e] == u32::MAX).collect();
         self.host_count.fetch_add(chosen.len(), std::sync::atomic::Ordering::Relaxed);
         let all = route.iter().map(|c| c.0).collect();
         if chosen.is_empty() {
-            self.gpu.write_mapped(&self.h.eh, 0, &[0f32; D])?;
+            self.gpu.write_mapped(&self.h.eh, 0, &vec![0f32; D])?;
             return Ok(all);
         }
         let mut x = vec![0f32; D];
@@ -836,7 +922,9 @@ impl<'g> Qwen4Exp<'g> {
 
     /// A batch's expert lists for block `l`'s device experts (into `ent`): the choices
     /// grouped by slot, at most 8 per group. Returns every choice, and the host's picks.
-    fn batch_lists(&self, l: usize, routes: &[[(usize, f32); TOP_K]]) -> Result<(Vec<usize>, Vec<(usize, usize, f32)>)> {
+    fn batch_lists(&self, l: usize, routes: &[Vec<(usize, f32)>]) -> Result<(Vec<usize>, Vec<(usize, usize, f32)>)> {
+        let dm = self.dm;
+        let (TOP_K, GROUPS, ENT_OFF, WEIGHT_OFF) = (dm.top_k, dm.groups(), dm.ent_off(), dm.weight_off());
         let bank = &self.banks[l];
         let mut device: Vec<(u32, usize, f32)> = Vec::new();
         let mut host = Vec::new();
@@ -887,7 +975,9 @@ impl<'g> Qwen4Exp<'g> {
     /// to the block's half of the region and listed in the hybrid groups, the rest returned
     /// for the CPU. The copy signals `value` (the host does without one).
     #[allow(clippy::type_complexity)]
-    fn hybrid_lists(&self, l: usize, routes: &[[(usize, f32); TOP_K]], clob: &[bool], value: u64) -> Result<(Vec<usize>, Vec<(usize, usize, f32)>, Option<kuno_image::engine::gpu::Copying>)> {
+    fn hybrid_lists(&self, l: usize, routes: &[Vec<(usize, f32)>], clob: &[bool], value: u64) -> Result<(Vec<usize>, Vec<(usize, usize, f32)>, Option<kuno_image::engine::gpu::Copying>)> {
+        let dm = self.dm;
+        let EXPERTS = dm.experts;
         let (Some(hy), Some(pf)) = (self.hy.as_ref(), self.pre.as_ref()) else { return Err("gpu_failed") };
         let bank = &self.banks[l];
         let on_host = |e: usize| bank.slot[e] == u32::MAX || clob[e];
@@ -1029,6 +1119,8 @@ impl<'g> Qwen4Exp<'g> {
     /// Records hyper-connection `hc`'s read of `t` tokens' streams into `s.x`; its
     /// injection weights (if any) are left in `low` (rows `LOW` apart) at `LR`.
     fn hc_read<'a>(&'a self, p: &mut Pass<'a>, hc: &'a Hc, t: usize, sub: usize) {
+        let dm = self.dm;
+        let (D, LR, LOW) = (dm.d, dm.lr, dm.low());
         let s = &self.s;
         let c = self.carried(sub);
         let lw = hc.down.rows;
@@ -1066,6 +1158,8 @@ impl<'g> Qwen4Exp<'g> {
     /// word `seq` published after it) and the shared expert. With one token the device's
     /// experts follow (reading the route themselves).
     fn record(&self, l: usize, pos: usize, t: usize, seq: u32, logits_rows: &[usize], snap: bool, sub: usize) -> Result<Pass<'_>> {
+        let dm = self.dm;
+        let (D, LR, EXPERTS, TOP_K, FF, GV, QH, LOW, RS, LP) = (dm.d, dm.lr, dm.experts, dm.top_k, dm.ff, dm.gv, dm.qh, dm.low(), dm.rs(), dm.lp());
         let s = &self.s;
         let c = self.carried(sub);
         let snaps = if snap { Some(&self.snaps) } else { None };
@@ -1355,6 +1449,8 @@ impl<'g> Qwen4Exp<'g> {
     /// A hybrid batch's experts of block `l`: the device's (`streamed` false) or the streamed
     /// ones and the sum (after the copy).
     fn record_hybrid(&self, l: usize, t: usize, streamed: bool) -> Pass<'_> {
+        let dm = self.dm;
+        let (D, EXPERTS, TOP_K, RS, LP) = (dm.d, dm.experts, dm.top_k, dm.rs(), dm.lp());
         let s = &self.s;
         let mut p = Pass::new(&self.o);
         let (Some(hy), Some(pf)) = (self.hy.as_ref(), self.pre.as_ref()) else { return p };
@@ -1389,6 +1485,10 @@ impl<'g> Qwen4Exp<'g> {
     }
 
     fn record_experts(&self, l: usize, t: usize, hybrid: bool) -> Pass<'_> {
+
+        let dm = self.dm;
+
+        let (D, TOP_K, RS, ENT_OFF, WEIGHT_OFF) = (dm.d, dm.top_k, dm.rs(), dm.ent_off(), dm.weight_off());
         let _ = hybrid;
         let s = &self.s;
         let mut p = Pass::new(&self.o);
@@ -1444,6 +1544,8 @@ impl<'g> Qwen4Exp<'g> {
     /// states return to those after token `keep - 1`; the attention caches need nothing (later
     /// positions are overwritten).
     pub fn rollback(&mut self, t: usize, keep: usize) -> Result<()> {
+        let dm = self.dm;
+        let (D, GV) = (dm.d, dm.gv);
         if keep == 0 || keep > t || t > MAX_VERIFY || t > self.pos {
             return Err("native_rollback_invalid");
         }
@@ -1477,6 +1579,8 @@ impl<'g> Qwen4Exp<'g> {
 
     /// The streams after the last forward's last block (checks).
     pub fn residual(&self, tokens: usize) -> Result<Vec<f32>> {
+        let dm = self.dm;
+        let D = dm.d;
         let rb = self.gpu.readback((tokens * HC * D * 4) as u64)?;
         let mut out = vec![0f32; tokens * HC * D];
         self.gpu.read_floats(&self.s.res, 0, &rb, &mut out)?;
@@ -1524,6 +1628,8 @@ impl<'g> Qwen4Exp<'g> {
     /// Runs `tokens` (at most MAX_BATCH) at the next positions; then `candidates()` holds the
     /// last token's (`all`: every token's, `candidates_at`).
     pub fn forward_snap(&mut self, tokens: &[u32], all: bool, snap: bool) -> Result<()> {
+        let dm = self.dm;
+        let (D, EXPERTS, TOP_K, PLE_DIM, RS) = (dm.d, dm.experts, dm.top_k, dm.ple_dim, dm.rs());
         let t0 = std::time::Instant::now();
         if snap && tokens.len() > MAX_VERIFY {
             return Err("native_batch_too_large");
@@ -1914,6 +2020,8 @@ impl<'g> Qwen4Exp<'g> {
 
     /// A batch entirely on the device: every pass queued at once, no host step between.
     fn forward_device(&mut self, pos: usize, t: usize, subs: &[(usize, usize)], seqs: &[u32], logits_rows: &[usize], snap: bool, t0: std::time::Instant) -> Result<()> {
+        let dm = self.dm;
+        let EXPERTS = dm.experts;
         let blocks = self.layers.len();
         // Every block's host experts now (after the trades planned so far).
         if let Some(pf) = self.pre.as_mut() {
@@ -2093,6 +2201,8 @@ impl<'g> Qwen4Exp<'g> {
 
     /// The host's experts of block `l` for a batch's picks (inputs in `xh`), into `eh`.
     fn host_batch(&self, l: usize, picks: &[(usize, usize, f32)], t: usize) -> Result<()> {
+        let dm = self.dm;
+        let D = dm.d;
         let t0 = std::time::Instant::now();
         let mut xs = vec![0f32; t * D];
         if !picks.is_empty() {
@@ -2176,7 +2286,8 @@ fn plus_one(mut v: Vec<f32>) -> Vec<f32> {
 }
 
 impl Mtp {
-    fn load(gpu: &Gpu, m: &Gguf, main: &Gguf, vocab: Vec<u32>, max_positions: usize) -> Result<Self> {
+    fn load(gpu: &Gpu, m: &Gguf, main: &Gguf, vocab: Vec<u32>, max_positions: usize, dm: Dims) -> Result<Self> {
+        let (D, RS) = (dm.d, dm.rs());
         if m.arch != "qwen4exp-mtp" {
             return Err("mtp_file_invalid");
         }
@@ -2188,7 +2299,7 @@ impl Mtp {
             let names: Vec<&str> = if inject { vec![&down, &inj] } else { vec![&down] };
             Ok(Hc {
                 norm: norm(&format!("{base}.hc_norm.weight"))?,
-                down: QMat::upload(gpu, &padded(m.concat(&names)?), 1)?,
+                down: QMat::upload(gpu, &padded(m.concat(&names)?, dm.low()), 1)?,
                 up: mat(&format!("{base}.input_mix_weight_up.weight"))?,
             })
         };
@@ -2251,6 +2362,8 @@ impl<'g> Qwen4Exp<'g> {
     /// `kv_only` only its attention cache is written; else the last cell's candidates go to
     /// `mtp.top` and its output streams to `mtp.hid` row 0.
     fn record_mtp(&self, t: usize, pos: usize, from_main: Option<usize>, kv_only: bool) -> Result<Pass<'_>> {
+        let dm = self.dm;
+        let (D, LR, EXPERTS, TOP_K, FF, QH, LOW, RS) = (dm.d, dm.lr, dm.experts, dm.top_k, dm.ff, dm.qh, dm.low(), dm.rs());
         let m = self.mtp.as_ref().ok_or("mtp_missing")?;
         let s = &self.s;
         let mut p = Pass::new(&self.o);
@@ -2313,6 +2426,8 @@ impl<'g> Qwen4Exp<'g> {
 
     /// The hyper-connection read of the draft block's own streams (`m.res`) into `s.x`.
     fn mtp_hc_read<'a>(&'a self, p: &mut Pass<'a>, m: &'a Mtp, hc: &'a Hc, t: usize) {
+        let dm = self.dm;
+        let (D, LR, LOW) = (dm.d, dm.lr, dm.low());
         let s = &self.s;
         p.rmsnorm(&m.res, 0, D, &s.norm, 0, D, &hc.norm, D, HC * t, 1, EPS, HC);
         if t == 1 {
@@ -2329,6 +2444,10 @@ impl<'g> Qwen4Exp<'g> {
     }
 
     fn mtp_embed(&self, tokens: &[u32]) -> Result<()> {
+
+        let dm = self.dm;
+
+        let D = dm.d;
         let m = self.mtp.as_ref().ok_or("mtp_missing")?;
         let mut emb = vec![0f32; tokens.len() * D];
         for (i, &tok) in tokens.iter().enumerate() {
@@ -2360,6 +2479,8 @@ impl<'g> Qwen4Exp<'g> {
 
     /// The pending images matched to `tokens`' runs of image tokens (from cell `base`).
     fn bind_images(&mut self, base: usize, tokens: &[u32]) -> Result<()> {
+        let dm = self.dm;
+        let D = dm.d;
         self.images.clear();
         let pending = std::mem::take(&mut self.pending_images);
         let Some(pad) = self.image_token else {
@@ -2436,6 +2557,10 @@ impl<'g> Qwen4Exp<'g> {
     }
 
     pub fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+
+        let dm = self.dm;
+
+        let D = dm.d;
         if tokens.is_empty() {
             return Err("native_prompt_empty");
         }
@@ -2613,6 +2738,10 @@ impl<'g> Qwen4Exp<'g> {
     }
 
     fn copy_point(&mut self, k: usize, save: bool) -> Result<()> {
+
+        let dm = self.dm;
+
+        let D = dm.d;
         let pt = self.points.get(k).ok_or("native_point_invalid")?;
         let mut p = Pass::new(&self.o);
         let mut i = 0;
