@@ -1,6 +1,6 @@
 //! Qwen3.8 Flash Next with a picture: the mmproj encodes a binary PPM (size a multiple of 32),
 //! its rows fill the prompt's <|image_pad|> run, then N greedy tokens describe it.
-//! Args: shard 1, shard 2, mmproj, image.ppm. PROMPT: the question.
+//! Args: the model's shards, mmproj, image.ppm. PROMPT: the question.
 use kuno_image::engine::gpu::{Gpu, Select};
 use kuno_llm::arch::qwen4exp::Qwen4Exp;
 use kuno_llm::model::Model;
@@ -25,10 +25,11 @@ fn ppm(path: &str) -> (Vec<u8>, usize, usize) {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let g = kuno_llm::Gguf::open(&[&a[0], &a[1]]).expect("model");
+    let n_args = a.len();
+    let g = kuno_llm::Gguf::open(&a[..n_args - 2]).expect("model");
     let tok = kuno_text::Qwen35Tokenizer::from_gguf(&g.file, kuno_text::TokenizerLimits::default()).expect("tokenizer");
-    let vg = kuno_llm::Gguf::open(&[&a[2]]).expect("mmproj");
-    let (rgb, w, h) = ppm(&a[3]);
+    let vg = kuno_llm::Gguf::open(&[&a[n_args - 2]]).expect("mmproj");
+    let (rgb, w, h) = ppm(&a[n_args - 1]);
     let t0 = std::time::Instant::now();
     let enc = kuno_llm::vision::Encoder::new(&vg, Gpu::open_copy(Select::Vendor(0x8086)).unwrap()).expect("encoder");
     let image = enc.encode(&rgb, w, h).expect("encode");
@@ -41,7 +42,13 @@ fn main() {
     assert_eq!(pad.len(), 1, "image pad token");
     let mut ids = enc_ids("<|im_start|>user\n<|vision_start|>");
     ids.extend(std::iter::repeat(pad[0]).take(image.nx * image.ny));
-    ids.extend(enc_ids(&format!("<|vision_end|>{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")));
+    // (Qwen4's prompt with thinking off; Qwen3.8's otherwise.)
+    let qwen4 = g.meta("tokenizer.ggml.pre").and_then(kuno_text::MetadataValue::as_str) == Some("qwen4");
+    let reply = if qwen4 { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" };
+    if qwen4 {
+        ids = [enc_ids("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"), ids].concat();
+    }
+    ids.extend(enc_ids(&format!("<|vision_end|>{question}<|im_end|>\n{reply}")));
     let gpu = Gpu::open_copy(Select::Vendor(0x8086)).expect("gpu");
     let mut m = Qwen4Exp::with_mtp(&g, gpu, 8192, None, None).expect("engine");
     m.set_images(vec![image]).expect("images");
