@@ -100,6 +100,11 @@ impl Dims {
             (".ple.conv_kernel", CONV),
         ];
         let words = dm.d % 128 == 0 && dm.ff % 128 == 0 && dm.lr % 32 == 0;
+        // A token's n-gram rows (two orders of heads_per_ngram heads) fill one model-wide row.
+        let ple_heads = (PLE_DILATION - 1) * u(".ple.heads_per_ngram")?;
+        if ple_heads * dm.ple_dim != dm.d {
+            return Err("model_architecture_unsupported");
+        }
         if fixed.iter().any(|&(k, v)| u(k).ok() != Some(v)) || !words || dm.top_k == 0 || dm.top_k > MAX_TOP_K || dm.top_k > dm.experts {
             return Err("model_architecture_unsupported");
         }

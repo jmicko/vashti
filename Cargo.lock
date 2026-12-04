@@ -2847,6 +2847,7 @@ dependencies = [
  "kuno-image",
  "kuno-text",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]
