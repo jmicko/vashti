@@ -27,7 +27,17 @@ fn main() {
     let mut m = Qwen4Exp::new(&g, gpu, ctx).expect("engine");
     eprintln!("loaded in {:.1}s; prompt {} tokens", t0.elapsed().as_secs_f64(), ids.len());
     println!("{}", serde_json::json!({"prompt": ids}));
-    m.prompt(&ids).expect("prompt");
+    // CHUNK: the prompt in pieces of this many tokens (1: the single-token path only).
+    let chunk: usize = std::env::var("CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(ids.len());
+    let tp = std::time::Instant::now();
+    for piece in ids.chunks(chunk.max(1)) {
+        if piece.len() == 1 {
+            m.step(piece[0]).expect("step");
+        } else {
+            m.prompt(piece).expect("prompt");
+        }
+    }
+    eprintln!("prompt in {:.2}s ({:.0} tok/s)", tp.elapsed().as_secs_f64(), ids.len() as f64 / tp.elapsed().as_secs_f64());
     let t1 = std::time::Instant::now();
     for step in 0..n {
         let logits = m.full_logits().expect("logits");

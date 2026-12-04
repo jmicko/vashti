@@ -1898,7 +1898,9 @@ async fn native_inference(
 ) -> Response {
     let mut value = value;
     let format = match native {
-        Native::Qwen | Native::Ollama(_) => crate::native_chat::Format::Qwen,
+        // (The enrolled model's format: Qwen3.8 Flash Next's or Qwen4's.)
+        Native::Qwen => gateway.config.native_text.as_ref().map_or(crate::native_chat::Format::Qwen, |c| c.format()),
+        Native::Ollama(_) => crate::native_chat::Format::Qwen,
         Native::Glm => crate::native_chat::Format::Glm,
         Native::Vectorize => return error(StatusCode::NOT_FOUND, "model_not_found"),
     };

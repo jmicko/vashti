@@ -40,10 +40,30 @@ impl Config {
         }
         Ok(())
     }
+    /// What the enrolled model is (recorded at enrollment; None: enrolled before Kuno
+    /// recorded it, Qwen3.8 Flash Next IQ3_S).
+    fn details(&self) -> Option<(crate::native_artifact::Details, String)> {
+        let text = std::fs::read_to_string(&self.settings).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        let details = serde_json::from_value(v.get("details")?.clone()).ok()?;
+        let enrolled = std::fs::metadata(&self.settings).and_then(|m| m.modified()).ok()?;
+        Some((details, utc_at(enrolled)))
+    }
+    /// The model's chat format.
+    pub fn format(&self) -> crate::native_chat::Format {
+        match self.details() {
+            Some((d, _)) if d.chat == "qwen4" => crate::native_chat::Format::Qwen4,
+            _ => crate::native_chat::Format::Qwen,
+        }
+    }
     pub fn metadata(&self) -> Value {
-        json!({"name":self.model,"model":self.model,"size":83617662656u64,
-            "digest":"4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3","modified_at":"2026-10-19T00:00:00Z",
-            "details":{"format":"gguf","family":"qwen4exp","families":["qwen4exp"],"quantization_level":"IQ3_S"},"kuno_backend":"rust-intel"})
+        let Some((d, modified)) = self.details() else {
+            return json!({"name":self.model,"model":self.model,"size":83617662656u64,
+                "digest":"4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3","modified_at":"2026-10-19T00:00:00Z",
+                "details":{"format":"gguf","family":"qwen4exp","families":["qwen4exp"],"quantization_level":"IQ3_S"},"kuno_backend":"rust-intel"});
+        };
+        json!({"name":self.model,"model":self.model,"size":d.size,"digest":d.digest,"modified_at":modified,
+            "details":{"format":"gguf","family":d.family,"families":[d.family],"quantization_level":d.quantization_level},"kuno_backend":"rust-intel"})
     }
     /// The worker: this executable's language engine (`kuno llm-worker <settings> <pci>
     /// <context>`, `llm`). `executable` is no longer used (the lab worker it named is
@@ -71,9 +91,13 @@ impl Config {
         if self.vision() {
             capabilities.push("vision");
         }
-        json!({"license":"See model artifact license","parameters":"temperature 0.7\ntop_p 0.8\ntop_k 20\nnum_ctx 32768\nnum_predict 1024",
+        let parameters = match self.format() {
+            crate::native_chat::Format::Qwen4 => "temperature 1\ntop_p 0.95\ntop_k 20\nnum_ctx 32768\nnum_predict 1024",
+            _ => "temperature 0.7\ntop_p 0.8\ntop_k 20\nnum_ctx 32768\nnum_predict 1024",
+        };
+        json!({"license":"See model artifact license","parameters":parameters,
             "template":"{{ .Prompt }}", "capabilities":capabilities,
-            "details":self.metadata()["details"],"model_info":{"general.architecture":"qwen4exp","qwen4exp.context_length":32768},"kuno_backend":"rust-intel"})
+            "details":self.metadata()["details"],"model_info":{"general.architecture":"qwen4exp","qwen4exp.context_length":crate::llm::CONTEXT},"kuno_backend":"rust-intel"})
     }
 }
 /// How a worker starts: its executable and arguments (never content).
@@ -250,6 +274,7 @@ pub fn prepare_for(
     let render = |messages: &[Value], tools: &[Value], thinking, open| match (template, format) {
         (Some(t), _) => render_template(t, messages, tools),
         (None, Format::Qwen) => crate::native_chat::render_open(messages, tools, thinking, open),
+        (None, Format::Qwen4) => crate::native_chat::render_qwen4_open(messages, tools, thinking, open),
         (None, Format::Glm) => crate::native_chat::render_glm_open(messages, tools, thinking, open),
     };
     let object = value.as_object().ok_or("native_request_invalid")?;
@@ -406,6 +431,8 @@ pub fn prepare_for(
         Format::Glm => (1.0, 0.95, 40),
         Format::Qwen if thinking.enabled() => (0.6, 0.95, 20),
         Format::Qwen => (0.7, 0.8, 20),
+        // (Qwen4's generation config, thinking or not.)
+        Format::Qwen4 => (1.0, 0.95, 20),
     };
     let top_k = match get("top_k") {
         None => default_top_k,
@@ -770,7 +797,10 @@ async fn read_response(output: &mut ChildStdout) -> Result<(u8, Zeroizing<Vec<u8
     Ok((header[4], bytes))
 }
 fn utc_now() -> String {
-    let timestamp = std::time::SystemTime::now()
+    utc_at(std::time::SystemTime::now())
+}
+fn utc_at(time: std::time::SystemTime) -> String {
+    let timestamp = time
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as libc::time_t;

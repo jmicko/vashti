@@ -997,12 +997,14 @@ fn attest_native_models(
         .ok_or("native_settings_invalid")?;
     let mut model: crate::native_artifact::Settings =
         serde_json::from_slice(&settings.bytes).map_err(|_| "native_settings_invalid")?;
-    if model.shards.len() != 2 || model.device_id != 0xe223 {
+    if !(1..=8).contains(&model.shards.len()) || model.device_id != 0xe223 {
         return Err("native_settings_unsupported");
     }
     let source = fs::File::open(&native.settings).map_err(|_| "native_settings_unavailable")?;
     let trusted = native.settings == Path::new(NATIVE_TEXT_SETTINGS)
         && crate::native_artifact::trusted_settings(&source);
+    // The first shard where this host reads it (its metadata describes the model).
+    let mut first = None;
     for item in model
         .shards
         .iter_mut()
@@ -1025,9 +1027,14 @@ fn attest_native_models(
             item.path = Path::new(&store.models).join(tail);
         }
         let identity = crate::native_artifact::verify(item, trusted)?.0;
+        if first.is_none() {
+            first = Some(item.path.clone());
+        }
         item.path = namespace_path;
         item.identity = Some(identity);
     }
+    let first = first.ok_or("native_settings_unsupported")?;
+    model.details = Some(crate::native_artifact::Details::read(&first, &model.shards)?);
     settings.bytes = serde_json::to_vec_pretty(&model).map_err(|_| "native_settings_invalid")?;
     Ok(())
 }

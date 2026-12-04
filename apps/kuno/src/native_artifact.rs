@@ -49,6 +49,59 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmproj: Option<Artifact>,
     pub device_id: u32,
+    /// What the model is, read from its file at enrollment (absent: enrolled before
+    /// Kuno recorded it, Qwen3.8 Flash Next IQ3_S).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Details>,
+}
+/// An enrolled model's description: how Kuno prompts it and lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Details {
+    /// Its chat format: "qwen35" (Qwen3.8 Flash Next's template) or "qwen4" (Qwen4's encoder).
+    pub chat: String,
+    pub family: String,
+    pub quantization_level: String,
+    /// Bytes of its shards.
+    pub size: u64,
+    /// The first shard's SHA-256.
+    pub digest: String,
+}
+impl Details {
+    /// From the model's GGUF metadata (its first shard) and its shards' artifacts.
+    pub fn read(first: &std::path::Path, shards: &[Artifact]) -> Result<Self> {
+        let file = kuno_text::GgufFile::open_shards(&[first], kuno_text::GgufLimits::default()).map_err(|_| "native_settings_unsupported")?;
+        let meta = file.metadata();
+        let text = |k: &str| match meta.get(k) {
+            Some(kuno_text::MetadataValue::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let family = text("general.architecture").ok_or("native_settings_unsupported")?;
+        let chat = match text("tokenizer.ggml.pre").as_deref() {
+            Some("qwen35") => "qwen35",
+            Some("qwen4") => "qwen4",
+            _ => return Err("native_settings_unsupported"),
+        };
+        // llama.cpp's file types (general.file_type) of the formats Kuno serves.
+        let quantization_level = match meta.get("general.file_type").and_then(kuno_text::MetadataValue::as_u64) {
+            Some(0) => "F32",
+            Some(1) => "F16",
+            Some(7) => "Q8_0",
+            Some(15) => "Q4_K_M",
+            Some(18) => "Q6_K",
+            Some(26) => "IQ3_S",
+            Some(32) => "BF16",
+            _ => "unknown",
+        };
+        let size = shards.iter().map(|s| s.identity.as_ref().map_or(0, |i| i.bytes)).sum();
+        Ok(Self {
+            chat: chat.into(),
+            family,
+            quantization_level: quantization_level.into(),
+            size,
+            digest: shards.first().ok_or("native_settings_unsupported")?.sha256.clone(),
+        })
+    }
 }
 /// Returns whether a full hash was necessary. Verify unchanged metadata after
 /// hashing as well: no raced read can enroll a fresh identity for mixed bytes.

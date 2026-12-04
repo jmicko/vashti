@@ -280,8 +280,12 @@ impl ChatTemplate {
                 Ok(minijinja::Value::from_safe_string(out))
             },
         );
-        env.add_template_owned("chat", src.to_string())
-            .map_err(|_| "chat_template_invalid")?;
+        env.add_template_owned("chat", src.to_string()).map_err(|e| {
+            if std::env::var_os("KUNO_TEMPLATE_DEBUG").is_some() {
+                eprintln!("template: {e:#}");
+            }
+            "chat_template_invalid"
+        })?;
         let tools = src.contains("tools");
         Ok(Self {
             env,
@@ -302,6 +306,24 @@ impl ChatTemplate {
     /// `date_string` is today's (llama.cpp's; templates otherwise fall back to fixed dates).
     pub fn render(&self, messages: &[Value], generation: bool) -> Result<String> {
         self.render_tools(messages, &[], generation)
+    }
+
+    /// A test's rendering with the template's own extra variables (`reasoning_effort`, ...).
+    #[cfg(test)]
+    pub fn render_vars(&self, messages: &[Value], tools: &[Value], generation: bool, vars: Value) -> Result<String> {
+        let t = self.env.get_template("chat").map_err(|_| "chat_template_invalid")?;
+        let tools = if tools.is_empty() { minijinja::Value::from(()) } else { minijinja::Value::from_serialize(tools) };
+        let base = minijinja::context! {
+            messages => minijinja::Value::from_serialize(messages),
+            tools => tools,
+            add_generation_prompt => generation,
+            bos_token => self.bos.as_str(),
+            eos_token => self.eos.as_str(),
+        };
+        t.render(minijinja::context! { ..base, ..minijinja::Value::from_serialize(vars) }).map_err(|e| {
+            eprintln!("template: {e:#}");
+            "chat_template_render_failed"
+        })
     }
 
     /// `render` with tool definitions (`tools`, as transformers passes them: none when empty).

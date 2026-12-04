@@ -12,7 +12,10 @@ const TOOL_SUFFIX: &str = "\n</tools>\n\nIf you choose to call a function ONLY r
 /// The model's chat format: its template and its tool-call markup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
+    /// Qwen3.8 Flash Next (the DASLab template).
     Qwen,
+    /// Qwen4 (its own encoder, `encoding_qwen4.py`: effort turns, tight think blocks, tool turns).
+    Qwen4,
     Glm,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +24,8 @@ pub enum Thinking {
     Low,
     Medium,
     High,
+    /// "xhigh" (Qwen4 tells it from "high"; the others read it as High).
+    XHigh,
 }
 impl Thinking {
     pub fn parse(v: Option<&Value>) -> Result<Self> {
@@ -30,7 +35,8 @@ impl Thinking {
             Some(Value::String(v)) => match v.as_str() {
                 "low" => Ok(Self::Low),
                 "medium" => Ok(Self::Medium),
-                "high" | "xhigh" => Ok(Self::High),
+                "high" => Ok(Self::High),
+                "xhigh" => Ok(Self::XHigh),
                 _ => Err("native_thinking_invalid"),
             },
             _ => Err("native_thinking_invalid"),
@@ -41,7 +47,7 @@ impl Thinking {
     }
     fn instruction(self) -> &'static str {
         match self {
-            Self::High => {
+            Self::High | Self::XHigh => {
                 "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
             }
             Self::Low => {
@@ -162,13 +168,9 @@ fn open_parts(m: &Value) -> Result<(&str, &str)> {
     Ok((reasoning, s("content")?))
 }
 
-/// As `render`; with `open`, the last message (an assistant's) is left open to continue.
-pub fn render_open(
-    messages: &[Value],
-    tools: &[Value],
-    thinking: Thinking,
-    open: Option<Continue>,
-) -> Result<Zeroizing<Vec<u8>>> {
+/// The checks every Qwen rendering makes: known fields; pictures on user messages only;
+/// reasoning and calls on assistant messages only; text content.
+fn check_messages(messages: &[Value]) -> Result<()> {
     for m in messages {
         let object = m.as_object().ok_or("native_messages_invalid")?;
         if object.keys().any(|k| {
@@ -206,6 +208,17 @@ pub fn render_open(
         }
         text(m)?;
     }
+    Ok(())
+}
+
+/// As `render`; with `open`, the last message (an assistant's) is left open to continue.
+pub fn render_open(
+    messages: &[Value],
+    tools: &[Value],
+    thinking: Thinking,
+    open: Option<Continue>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    check_messages(messages)?;
     let (messages, tail) = match open {
         Some(_) => messages
             .split_last()
@@ -371,6 +384,196 @@ pub fn render_open(
     }
     Ok(Zeroizing::new(out.as_bytes().to_vec()))
 }
+/// A message's content as given (Qwen4's encoder does not trim user, system or tool text).
+fn raw_text(v: &Value) -> Result<&str> {
+    match v.get("content") {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        _ => Err("native_messages_invalid"),
+    }
+}
+
+/// Each run of tool results in the order of the calls before it, matched by
+/// `tool_call_id` to the calls' `id`s (a run with any unmatched result stays as it is),
+/// as Qwen4's encoder orders them.
+fn qwen4_tool_order(messages: &[Value]) -> Vec<&Value> {
+    let mut out: Vec<&Value> = Vec::with_capacity(messages.len());
+    let mut ids: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        let m = &messages[i];
+        match m["role"].as_str() {
+            Some("assistant") => {
+                ids = m["tool_calls"]
+                    .as_array()
+                    .map(|calls| calls.iter().map(|c| c.get("id").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default()).collect())
+                    .unwrap_or_default();
+                out.push(m);
+                i += 1;
+            }
+            Some("tool") => {
+                let mut run = Vec::new();
+                while i < messages.len() && messages[i]["role"] == "tool" {
+                    let id = messages[i].get("tool_call_id").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string));
+                    // (The first call with the id: duplicates keep their first position.)
+                    let at = id.and_then(|id| ids.iter().position(|x| !x.is_empty() && *x == id));
+                    run.push((at, run.len(), &messages[i]));
+                    i += 1;
+                }
+                if run.iter().all(|r| r.0.is_some()) {
+                    run.sort_by_key(|r| (r.0, r.1));
+                }
+                out.extend(run.into_iter().map(|r| r.2));
+            }
+            _ => {
+                out.push(m);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Qwen4's prompt (`encoding_qwen4.py`, the model's own encoder): a leading system turn
+/// setting the reasoning effort (with the tools), every message in its own turn, tight
+/// think blocks, tool results as `tool` turns; the reply opens with `<think>` (adaptive:
+/// the model may close it at once), pre-closed with thinking off. With `open`, the last
+/// message (an assistant's) is left open to continue.
+pub fn render_qwen4_open(
+    messages: &[Value],
+    tools: &[Value],
+    thinking: Thinking,
+    open: Option<Continue>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    check_messages(messages)?;
+    let (messages, tail) = match open {
+        Some(_) => messages
+            .split_last()
+            .map(|(last, rest)| (rest, Some(last)))
+            .ok_or("native_messages_invalid")?,
+        None => (messages, None),
+    };
+    let mut out = Zeroizing::new(String::with_capacity(LIMIT));
+    push(&mut out, "<|im_start|>system\nReasoning effort is set to ")?;
+    push(
+        &mut out,
+        match thinking {
+            Thinking::Off => "off",
+            Thinking::Low => "low",
+            // (Qwen4 has no medium.)
+            Thinking::Medium | Thinking::High => "high",
+            Thinking::XHigh => "xhigh",
+        },
+    )?;
+    push(&mut out, ".")?;
+    if !tools.is_empty() {
+        push(&mut out, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")?;
+        for t in tools {
+            let f = tool_function(t)?;
+            if t.get("type").is_some() && t.get("function").is_some() {
+                py_json(&mut out, t, None)?;
+            } else {
+                py_json(&mut out, &json!({"type": "function", "function": f}), None)?;
+            }
+            push(&mut out, "\n")?;
+        }
+        push(&mut out, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>")?;
+    }
+    push(&mut out, "<|im_end|>\n")?;
+    for m in qwen4_tool_order(messages) {
+        let role = m["role"].as_str().ok_or("native_messages_invalid")?;
+        let pictures = m.get("images").and_then(Value::as_array).map_or(0, Vec::len);
+        match role {
+            "system" | "developer" => {
+                push(&mut out, "<|im_start|>system\n")?;
+                push(&mut out, raw_text(m)?)?;
+                push(&mut out, "<|im_end|>\n")?;
+            }
+            "user" => {
+                push(&mut out, "<|im_start|>user\n")?;
+                // (One image token each: the worker widens it to the picture's rows.)
+                for _ in 0..pictures {
+                    push(&mut out, "<|vision_start|><|image_pad|><|vision_end|>")?;
+                }
+                push(&mut out, raw_text(m)?)?;
+                push(&mut out, "<|im_end|>\n")?;
+            }
+            "assistant" => {
+                push(&mut out, "<|im_start|>assistant\n<think>")?;
+                let reasoning = m.get("thinking").filter(|r| !r.is_null() && *r != "").or_else(|| m.get("reasoning_content"));
+                if let Some(r) = reasoning.filter(|r| !r.is_null()) {
+                    push(&mut out, r.as_str().ok_or("native_messages_invalid")?.trim())?;
+                }
+                push(&mut out, "</think>")?;
+                push(&mut out, raw_text(m)?.trim())?;
+                if let Some(calls) = m.get("tool_calls").filter(|v| !v.is_null()) {
+                    let calls = calls.as_array().ok_or("native_tool_invalid")?;
+                    if calls.len() > 128 {
+                        return Err("native_tool_invalid");
+                    }
+                    for c in calls {
+                        let f = tool_function(c)?;
+                        push(&mut out, "<tool_call>\n<function=")?;
+                        push(&mut out, f["name"].as_str().unwrap())?;
+                        push(&mut out, ">\n")?;
+                        // (OpenAI's form: the arguments as a JSON string.)
+                        let mut parsed = Value::Null;
+                        let args = match f.get("arguments").filter(|v| !v.is_null()) {
+                            Some(Value::String(s)) if s.trim().is_empty() => None,
+                            Some(Value::String(s)) => {
+                                parsed = serde_json::from_str(s).map_err(|_| "native_tool_arguments_invalid")?;
+                                Some(&parsed)
+                            }
+                            other => other,
+                        };
+                        if let Some(args) = args {
+                            let args = args.as_object().ok_or("native_tool_arguments_invalid")?;
+                            for (key, v) in args {
+                                if !name(key) {
+                                    return Err("native_tool_arguments_invalid");
+                                }
+                                push(&mut out, "<parameter=")?;
+                                push(&mut out, key)?;
+                                push(&mut out, ">\n")?;
+                                match v.as_str() {
+                                    Some(s) => push(&mut out, s)?,
+                                    None => py_json(&mut out, v, None)?,
+                                }
+                                push(&mut out, "\n</parameter>\n")?;
+                            }
+                        }
+                        super::native_text::scrub_json(&mut parsed);
+                        push(&mut out, "</function>\n</tool_call>")?;
+                    }
+                }
+                push(&mut out, "<|im_end|>\n")?;
+            }
+            "tool" => {
+                push(&mut out, "<|im_start|>tool\n")?;
+                push(&mut out, raw_text(m)?)?;
+                push(&mut out, "\n<|im_end|>\n")?;
+            }
+            _ => return Err("native_message_role_unsupported"),
+        }
+    }
+    push(&mut out, "<|im_start|>assistant\n<think>")?;
+    match (tail, open) {
+        (Some(m), Some(c)) => {
+            let (reasoning, content) = open_parts(m)?;
+            push(&mut out, reasoning)?;
+            if !c.in_thinking {
+                push(&mut out, "</think>")?;
+                push(&mut out, content)?;
+            }
+        }
+        _ => {
+            if !thinking.enabled() {
+                push(&mut out, "</think>")?;
+            }
+        }
+    }
+    Ok(Zeroizing::new(out.as_bytes().to_vec()))
+}
 pub struct Delta {
     pub thinking: Zeroizing<String>,
     pub content: Zeroizing<String>,
@@ -497,7 +700,7 @@ impl Output {
                     return Err("native_tool_call_invalid");
                 }
                 let mut call = match self.format {
-                    Format::Qwen => parse_call(&self.pending[..at], &self.tools)?,
+                    Format::Qwen | Format::Qwen4 => parse_call(&self.pending[..at], &self.tools)?,
                     Format::Glm => parse_glm_call(&self.pending[..at], &self.tools)?,
                 };
                 call["function"]["index"] = self.call_index.into();
@@ -821,7 +1024,7 @@ pub fn render_glm_open(
         match thinking {
             Thinking::Low => "Low",
             Thinking::Medium => "High",
-            Thinking::High | Thinking::Off => "Max",
+            Thinking::High | Thinking::XHigh | Thinking::Off => "Max",
         },
     )?;
     if !tools.is_empty() {
@@ -1245,5 +1448,70 @@ mod tests {
             .feed("{\"name\": \"rm\", \"parameters\": {}}", true)
             .unwrap();
         assert!(d.calls.is_empty() && d.content.contains("rm"));
+    }
+}
+
+#[cfg(test)]
+mod qwen4_tests {
+    use super::*;
+    /// Qwen4's own template (QWEN4_TEMPLATE: a file holding the GGUF's tokenizer.chat_template)
+    /// and Kuno's renderer write the same prompts.
+    #[test]
+    #[ignore]
+    fn qwen4_prompts_match_its_template() {
+        let src = std::fs::read_to_string(std::env::var("QWEN4_TEMPLATE").expect("QWEN4_TEMPLATE")).unwrap();
+        // (transformers' training-mask tags render nothing.)
+        let src = src.replace("{%- generation -%}", "").replace("{%- endgeneration -%}", "");
+        let t = crate::chat_template::ChatTemplate::new(&src, "", "<|im_end|>").unwrap();
+        let weather = json!({"type": "function", "function": {"name": "weather", "description": "Get the weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}});
+        let bare = json!({"name": "clock", "parameters": {"type": "object", "properties": {}}});
+        // (Ours: Ollama's messages; the template's: transformers' form of the same.)
+        let cases: Vec<(&str, Vec<Value>, Vec<Value>, Vec<Value>, Thinking, &str)> = vec![
+            ("user", vec![json!({"role": "user", "content": "Hi there.\n"})], vec![], vec![json!({"role": "user", "content": "Hi there.\n"})], Thinking::High, "high"),
+            ("off", vec![json!({"role": "system", "content": "Be brief."}), json!({"role": "user", "content": "Hi"})], vec![],
+             vec![json!({"role": "system", "content": "Be brief."}), json!({"role": "user", "content": "Hi"})], Thinking::Off, "off"),
+            ("history", vec![
+                json!({"role": "user", "content": "A"}),
+                json!({"role": "assistant", "content": "  B \n", "thinking": " think B "}),
+                json!({"role": "system", "content": "mid system"}),
+                json!({"role": "user", "content": "C"}),
+            ], vec![], vec![
+                json!({"role": "user", "content": "A"}),
+                json!({"role": "assistant", "content": "  B \n", "reasoning_content": " think B "}),
+                json!({"role": "system", "content": "mid system"}),
+                json!({"role": "user", "content": "C"}),
+            ], Thinking::Low, "low"),
+            ("tools", vec![
+                json!({"role": "user", "content": "Weather in Boston and the time?"}),
+                json!({"role": "assistant", "content": "Checking.", "thinking": "Need tools.", "tool_calls": [
+                    {"id": "a", "function": {"name": "weather", "arguments": {"city": "Boston", "days": 3}}},
+                    {"id": "b", "function": {"name": "clock", "arguments": {}}}]}),
+                json!({"role": "tool", "tool_call_id": "b", "content": "noon"}),
+                json!({"role": "tool", "tool_call_id": "a", "content": "{\"sky\": \"clear\"}"}),
+            ], vec![weather.clone(), bare.clone()], vec![
+                json!({"role": "user", "content": "Weather in Boston and the time?"}),
+                json!({"role": "assistant", "content": "Checking.", "reasoning_content": "Need tools.", "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "weather", "arguments": {"city": "Boston", "days": 3}}},
+                    {"id": "b", "type": "function", "function": {"name": "clock", "arguments": {}}}]}),
+                json!({"role": "tool", "tool_call_id": "b", "content": "noon"}),
+                json!({"role": "tool", "tool_call_id": "a", "content": "{\"sky\": \"clear\"}"}),
+            ], Thinking::XHigh, "xhigh"),
+            ("picture", vec![json!({"role": "user", "content": "What is this?", "images": ["AAAA"]})], vec![],
+             vec![json!({"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "What is this?"}]})], Thinking::Off, "off"),
+        ];
+        for (name, ours, tools, theirs, thinking, effort) in cases {
+            let a = String::from_utf8(render_qwen4_open(&ours, &tools, thinking, None).unwrap().to_vec()).unwrap();
+            let b = t.render_vars(&theirs, &tools, true, json!({"reasoning_effort": effort})).unwrap();
+            assert_eq!(a, b, "{name}");
+        }
+        // A continued reply: the prompt stops where it does (inside the reasoning, or after it).
+        let theirs = vec![json!({"role": "user", "content": "Hi"})];
+        let base = t.render_vars(&theirs, &[], true, json!({"reasoning_effort": "high"})).unwrap();
+        let ours = vec![json!({"role": "user", "content": "Hi"}), json!({"role": "assistant", "content": "", "thinking": "Let me"})];
+        let a = String::from_utf8(render_qwen4_open(&ours, &[], Thinking::High, Some(Continue { in_thinking: true })).unwrap().to_vec()).unwrap();
+        assert_eq!(a, format!("{base}Let me"));
+        let ours = vec![json!({"role": "user", "content": "Hi"}), json!({"role": "assistant", "content": "Hel", "thinking": "Greet."})];
+        let a = String::from_utf8(render_qwen4_open(&ours, &[], Thinking::High, Some(Continue { in_thinking: false })).unwrap().to_vec()).unwrap();
+        assert_eq!(a, format!("{base}Greet.</think>Hel"));
     }
 }
