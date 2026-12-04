@@ -1,5 +1,24 @@
 # Kuno and Vashti Coordination
 
+**Versioning decision (user, 2026-12-04): Kuno and Vashti keep separate version numbers
+from now on.** They release on their own schedules, so a Vashti-only release must not bump
+Kuno, and the reverse. All releases so far were betas; this applies going forward.
+- **Kuno:** its own semver in `apps/kuno/Cargo.toml` (reported as `version` in
+  `/kuno/v1/capabilities`). Until 1.0, new features bump the minor version and fixes the
+  patch version. It is `0.1.0` now and becomes Kuno's version at its next release.
+  Kuno-only changes never touch the Vashti crates.
+- **Vashti:** keeps its current numbers (`0.13.0-beta.5` and on); the release process's
+  step 1 covers only the Vashti crates and Android, as it does now.
+- **Compatibility:** Vashti checks discovery features (`vectorize`, `continuation`, the
+  image and video workflows), never Kuno's version number. Each Vashti release note names
+  the Kuno version it was tested with.
+- **Hub and publishing (Vashti task):** the Hub already resolves updates per target. A Kuno
+  artifact is uploaded and resolved under Kuno's own version. Where the Hub, the
+  publishing script or the Kuno installer assume one shared version, Codex adapts them; Kuno
+  needs no change for that.
+- Host install labels (`v19`, `v20`) only name installs on this host; they are not
+  releases.
+
 **Kuno v20: picture to SVG with Unlimited-SVG (2026-12-03). Installed on the host; Vashti
 handoff.** Contract:
 [Kuno picture to SVG](kuno-vectorize.md). v19 shipped it first with Unlimited-SVG's canvas and
