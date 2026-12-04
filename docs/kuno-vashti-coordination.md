@@ -19,6 +19,49 @@ Kuno, and the reverse. All releases so far were betas; this applies going forwar
 - Host install labels (`v19`, `v20`) only name installs on this host; they are not
   releases.
 
+**Kuno v21: Qwen4-35B-A3B replaces Qwen3.8 Flash Next as the native text model (2026-12-04).
+Built and tested on branch `claude/qwen4`; not installed yet (that needs the user's approval).
+Vashti handoff.** The user chose Qwen4 as the default for now; Kuno will later load models by
+use, so Vashti should not depend on one model's name.
+
+Kuno side:
+- **Name:** `/api/tags` lists `kuno-qwen4-35b-a3b:bf16` in place of
+  `kuno-qwen3.8-flash-next:iq3_s` (which disappears). Requests for the old name get
+  `model_not_found`.
+- **Capabilities** (`/api/show`): the same as before (`completion`, `thinking`, `tools`,
+  `continuation`, `vision`). Details: family `qwen4exp`, quantization `BF16`, 111 GB.
+- **Thinking:** `think` takes `false`, `true`, `"low"`, `"medium"`, `"high"` or `"xhigh"`.
+  Qwen4's efforts are off, low, high (`true`, `"medium"` and `"high"`) and xhigh, which is
+  now distinct from high. With thinking on, Qwen4 decides how much to reason and may
+  return an empty `thinking`.
+- **Sampling defaults** (options unset): temperature 1.0, top_p 0.95, top_k 20, Qwen4's
+  own. Explicit values are used as given.
+- **Prompt format:** Qwen4's own encoder (effort turn, tool turns, tight think blocks).
+  Tool calls and results use the same Ollama fields as before.
+- **Speed on the B70 with RAM (full BF16 precision):** prompts at 266 tok/s (426 tokens) to
+  674 tok/s (2.7K tokens); replies at 26-28 tok/s; a cold start loads in about 50 s.
+  llama.cpp's best split on the same hardware: 107 and 14 tok/s.
+- **Memory:** about 64 GB of host RAM while loaded (its experts); it evicts the other
+  native models as Qwen3.8 did.
+
+Vashti work (owned by Codex):
+- `PREFERRED_MODEL` in `apps/vashti/src/assistant/models.rs` names the old model, and saved
+  assistant tasks store `model_name`. Choose the preferred model from `/api/tags` (the
+  Kuno native text model there, or the user's choice) rather than a fixed name, and move
+  saved tasks whose model is gone to it.
+- Offer `"xhigh"` where Vashti offers thinking levels, if it wants that level.
+
+Tested (Kuno side):
+- Greedy replies match llama.cpp (BF16, CPU) step for step to the end of the reply; on a
+  2.7K-token prompt Kuno sits within the spread between llama.cpp's own CPU and Vulkan
+  backends.
+- The tokenizer matches llama.cpp's on mixed text, code, CJK and emoji.
+- Prompts match Qwen4's template byte for byte (efforts, history, tools, calls, reordered
+  tool results, pictures, continued replies).
+- Pictures: a synthetic test picture was described correctly.
+- The MTP draft block agrees with greedy decoding except at near-ties, as the batched
+  verification computes in a different order.
+
 **Kuno v20: picture to SVG with Unlimited-SVG (2026-12-03). Installed on the host; Vashti
 handoff.** Contract:
 [Kuno picture to SVG](kuno-vectorize.md). v19 shipped it first with Unlimited-SVG's canvas and
