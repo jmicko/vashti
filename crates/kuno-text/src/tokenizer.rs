@@ -106,7 +106,9 @@ impl Qwen35Tokenizer {
         let tekken = pre == "tekken";
         let deepseek = pre == "deepseek-v3";
         let lfm2 = pre == "lfm2" || pre == "glm4" || pre == "llama-bpe" || tekken;
-        if text(metadata, "tokenizer.ggml.model")? != "gpt2" || (pre != "qwen35" && !lfm2 && !deepseek) {
+        // `qwen4` (Qwen4): Qwen3.5's expression with ignore_merges (llama.cpp's QWEN35 type).
+        let qwen4 = pre == "qwen4";
+        if text(metadata, "tokenizer.ggml.model")? != "gpt2" || (pre != "qwen35" && !qwen4 && !lfm2 && !deepseek) {
             return Err(Error::InvalidFormat(
                 "unsupported tokenizer model or pretokenizer",
             ));
@@ -291,7 +293,7 @@ impl Qwen35Tokenizer {
         }
         let always_special = special_matcher(&always)?;
         let all_special = special_matcher(&all)?;
-        let whole = lfm2.then(|| {
+        let whole = (lfm2 || qwen4).then(|| {
             pieces
                 .iter()
                 .enumerate()

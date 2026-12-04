@@ -140,6 +140,11 @@ pub fn dot(kind: TensorType, row: &[u8], x: &Q8, scratch: &mut Vec<f32>) -> f32 
             };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if kind == TensorType::Bf16 && avx2() && row.len() == 2 * x.x.len() && x.x.len().is_multiple_of(32) {
+        // SAFETY: AVX2 and FMA were detected; the row holds exactly x's values.
+        return unsafe { dot_bf16(row, &x.x) };
+    }
     scratch.resize(x.x.len(), 0.0);
     kind.decode(row, scratch).expect("row");
     scratch.iter().zip(&x.x).map(|(a, b)| a * b).sum()
@@ -986,4 +991,44 @@ pub fn dot_k(kind: TensorType, row: &[u8], x: &Q8) -> f32 {
         }
     }
     total
+}
+
+/// A BF16 row dotted with an f32 input (exact products of the weights; f32 sums in four
+/// accumulators of 8 lanes).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_bf16(row: &[u8], x: &[f32]) -> f32 {
+    let w = row.as_ptr() as *const __m128i;
+    let xp = x.as_ptr();
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for i in 0..x.len() / 32 {
+        for (k, a) in acc.iter_mut().enumerate() {
+            let j = 4 * i + k;
+            // 8 BF16 values widened to f32: each is the high half of its f32.
+            // SAFETY: j < x.len() / 8 and the row holds 2 bytes per value (dot checks).
+            let (h, xv) = unsafe { (_mm_loadu_si128(w.add(j)), _mm256_loadu_ps(xp.add(8 * j))) };
+            let f = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+            *a = _mm256_fmadd_ps(f, xv, *a);
+        }
+    }
+    // SAFETY: AVX2 and FMA (this function's features).
+    unsafe { hsum(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]))) }
+}
+
+#[cfg(test)]
+mod bf16_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_rows_match_their_decoded_products() {
+        let n = 2048;
+        let x: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 13.0).collect();
+        let w: Vec<f32> = (0..n).map(|i| ((i * 53 % 97) as f32 - 48.0) / 7.0).collect();
+        let row: Vec<u8> = w.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let mut decoded = vec![0f32; n];
+        TensorType::Bf16.decode(&row, &mut decoded).unwrap();
+        let want: f64 = decoded.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+        let got = dot(TensorType::Bf16, &row, &Q8::new(&x, input_block(TensorType::Bf16)), &mut Vec::new());
+        assert!((got as f64 - want).abs() <= 1e-4 * want.abs().max(1.0), "{got} {want}");
+    }
 }

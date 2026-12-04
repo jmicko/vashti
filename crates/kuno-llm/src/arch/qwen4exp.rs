@@ -2256,8 +2256,9 @@ struct Mtp {
     sh_down: QMat,
     sh_inp: QMat,
     bank: Bank,
-    /// The draft vocabulary's rows of the main head, and their token ids.
-    head: QMat,
+    /// The draft vocabulary's rows of the main head (None: every token, the main head
+    /// itself), and their token ids.
+    head: Option<QMat>,
     vocab: Vec<u32>,
     kc: Buffer,
     vc: Buffer,
@@ -2304,12 +2305,17 @@ impl Mtp {
             })
         };
         // The draft vocabulary's rows of the main head (Q6_K rows gathered).
-        let out = main.matrix("output.weight")?;
-        let mut rows = Vec::with_capacity(vocab.len() * out.row_bytes);
-        for &id in &vocab {
-            rows.extend_from_slice(&out.bytes[id as usize * out.row_bytes..][..out.row_bytes]);
-        }
-        let head = QMat::upload(gpu, &Matrix { dtype: out.dtype, rows: vocab.len(), cols: out.cols, row_bytes: out.row_bytes, bytes: rows }, 1)?;
+        let full = main.file.tensors()["output.weight"].row_count() as usize;
+        let head = if vocab.len() == full && vocab.iter().enumerate().all(|(i, &id)| i == id as usize) {
+            None
+        } else {
+            let out = main.matrix("output.weight")?;
+            let mut rows = Vec::with_capacity(vocab.len() * out.row_bytes);
+            for &id in &vocab {
+                rows.extend_from_slice(&out.bytes[id as usize * out.row_bytes..][..out.row_bytes]);
+            }
+            Some(QMat::upload(gpu, &Matrix { dtype: out.dtype, rows: vocab.len(), cols: out.cols, row_bytes: out.row_bytes, bytes: rows }, 1)?)
+        };
         let l = "mtp.layers.0";
         let bank = Bank::load_fused(gpu, m, &format!("{l}.mlp.experts.gate_up_proj"), &format!("{l}.mlp.experts.down_proj"))?;
         let t = MAX_BATCH;
@@ -2419,7 +2425,7 @@ impl<'g> Qwen4Exp<'g> {
         p.copy(HC * D, 1, &m.res, (t - 1) * HC * D, 0, &m.hid, 0, 0);
         p.indep();
         self.mtp_hc_read_rows(&mut p, m, &m.head_hc, t);
-        p.mv_large(&m.head, &s.x, (t - 1) * D, &m.logits, 0);
+        p.mv_large(m.head.as_ref().unwrap_or(&self.output), &s.x, (t - 1) * D, &m.logits, 0);
         p.topk(&m.logits, 0, m.vocab.len(), DRAFT_TOP, &s.top_a, &s.top_b, m.top.buffer(), 0);
         Ok(p)
     }
