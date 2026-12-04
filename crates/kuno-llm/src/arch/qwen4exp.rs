@@ -305,6 +305,8 @@ pub struct Qwen4Exp<'g> {
     /// staging they come from.
     pending: Vec<(usize, usize, usize, usize, usize)>,
     pub capacity: usize,
+    /// Drafts a step takes at most (with a draft block).
+    max_drafts: usize,
     /// Run single tokens through the batch path (checks).
     pub force_batch: bool,
     /// Per block how often the last device-only batch chose each expert (host-visible).
@@ -902,6 +904,14 @@ impl<'g> Qwen4Exp<'g> {
             turn: 0,
             pending: Vec::new(),
             capacity,
+            // Each drafted token brings the host experts its verification uses: with large
+            // records (BF16: 6 MiB an expert, Qwen4's) one draft pays and more cost more than
+            // they save; small ones (Qwen3.8's IQ3_S) take every draft. KUNO_LLM_DRAFTS overrides.
+            max_drafts: std::env::var("KUNO_LLM_DRAFTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if records.iter().max().copied().unwrap_or(0) > 4 << 20 { 1 } else { DRAFTS })
+                .min(DRAFTS),
             force_batch: std::env::var("KUNO_LLM_FORCE_BATCH").is_ok(),
             usage,
             trace: None,
@@ -2850,7 +2860,7 @@ impl crate::model::Model for Qwen4Exp<'_> {
         Qwen4Exp::speculate(self, x, drafts, sample)
     }
     fn draft_limit(&self) -> usize {
-        if self.mtp.is_some() { DRAFTS } else { 0 }
+        if self.mtp.is_some() { self.max_drafts } else { 0 }
     }
     fn set_images(&mut self, images: Vec<crate::vision::Encoded>) -> Result<()> {
         Qwen4Exp::set_images(self, images)
