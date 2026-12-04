@@ -471,9 +471,12 @@ impl<'g> Qwen4Exp<'g> {
             let down = format!("{base}_down.weight");
             let inj = format!("{base}_inject.weight");
             let names: Vec<&str> = if inject { vec![&down, &inj] } else { vec![&down] };
+            // Newer converters store [down | inject] as one weight, the same rows.
+            let merged = format!("{base}_down_inject.weight");
+            let rows = if inject && !g.has(&down) { g.matrix(&merged)? } else { g.concat(&names)? };
             Ok(Hc {
                 norm: vecb(&format!("{base}_norm.weight"))?,
-                down: QMat::upload(&gpu, &padded(g.concat(&names)?, LOW), 1)?,
+                down: QMat::upload(&gpu, &padded(rows, LOW), 1)?,
                 up: mat(&format!("{base}_up.weight"))?,
             })
         };
@@ -504,10 +507,26 @@ impl<'g> Qwen4Exp<'g> {
                 let mut prm = g.vector(&format!("{b}ssm_a"))?;
                 prm.extend(g.vector(&format!("{b}ssm_dt.bias"))?);
                 prm.extend(g.vector(&format!("{b}ssm_norm.weight"))?);
+                // Newer converters merge [qkv | gate] and [beta | alpha] (each by rows).
+                let (qkv, gate, ab) = if g.has(&format!("{b}attn_qkv.weight")) {
+                    (
+                        g.matrix(&format!("{b}attn_qkv.weight"))?,
+                        g.matrix(&format!("{b}attn_gate.weight"))?,
+                        g.concat(&[&format!("{b}ssm_alpha.weight"), &format!("{b}ssm_beta.weight")])?,
+                    )
+                } else {
+                    let (n_qkv, n_v) = (2 * GK * GD + GV * GD, GV * GD);
+                    let qg = format!("{b}attn_qkv_gate.weight");
+                    let ba = format!("{b}ssm_beta_alpha.weight");
+                    let mut ab = g.rows(&ba, GV, GV)?;
+                    ab.rows += GV;
+                    ab.bytes.extend_from_slice(&g.rows(&ba, 0, GV)?.bytes);
+                    (g.rows(&qg, 0, n_qkv)?, g.rows(&qg, n_qkv, n_v)?, ab)
+                };
                 Mixer::Gdn {
-                    qkv: mat(&format!("{b}attn_qkv.weight"))?,
-                    gate: mat(&format!("{b}attn_gate.weight"))?,
-                    ab: QMat::upload(&gpu, &g.concat(&[&format!("{b}ssm_alpha.weight"), &format!("{b}ssm_beta.weight")])?, 1)?,
+                    qkv: QMat::upload(&gpu, &qkv, 1)?,
+                    gate: QMat::upload(&gpu, &gate, 1)?,
+                    ab: QMat::upload(&gpu, &ab, 1)?,
                     conv: vecb(&format!("{b}ssm_conv1d.weight"))?,
                     prm: floats(&gpu, &prm)?,
                     out: mat(&format!("{b}ssm_out.weight"))?,
@@ -703,8 +722,12 @@ impl<'g> Qwen4Exp<'g> {
         // slots (the most host experts of any block) come out of the same memory.
         // (Without a profile of the model, every block starts with its lowest-numbered experts
         // in equal numbers; trades bring in the ones replies use.)
-        let ranked = crate::experts::read_profile(PROFILE, blocks, EXPERTS)
-            .unwrap_or_else(|_| (0..EXPERTS).flat_map(|e| (0..blocks).map(move |l| (l, e))).collect());
+        // (The profile is Qwen3.8 Flash Next's: no other model's.)
+        let qwen38 = g.meta("tokenizer.ggml.pre").and_then(kuno_text::MetadataValue::as_str) == Some("qwen35");
+        let ranked = qwen38
+            .then(|| crate::experts::read_profile(PROFILE, blocks, EXPERTS).ok())
+            .flatten()
+            .unwrap_or_else(|| (0..EXPERTS).flat_map(|e| (0..blocks).map(move |l| (l, e))).collect());
         let fill = |budget: usize| {
             let mut resident: Vec<Vec<usize>> = vec![Vec::new(); blocks];
             let mut used = 0;
@@ -717,7 +740,26 @@ impl<'g> Qwen4Exp<'g> {
             }
             resident
         };
-        let resident = fill(budget);
+        let mut resident = fill(budget);
+        // With prefetching, the extras buffer (two slots of the most host experts any block
+        // has) must fit too: what demotion cannot cover comes off the residents' budget.
+        if prefetch {
+            let max_rec = records.iter().max().copied().unwrap_or(0);
+            let mut shrink = 0;
+            for _ in 0..8 {
+                let fewest = resident.iter().map(Vec::len).min().unwrap_or(0);
+                let used: usize = resident.iter().enumerate().map(|(l, r)| r.len() * records[l]).sum();
+                // Demotion moves residents above each block's fewest into the buffer.
+                let movable: usize = resident.iter().enumerate().map(|(l, r)| (r.len() - fewest) * records[l]).sum();
+                let bytes = 2 * (EXPERTS - fewest) * max_rec;
+                let total = used - movable.min(bytes) + bytes;
+                if total <= budget {
+                    break;
+                }
+                shrink += total - budget;
+                resident = fill(budget.saturating_sub(shrink));
+            }
+        }
         // With prefetching, the least used residents (while each block keeps at least the
         // fewest any block has) move to the shared extras buffer: two slots of the most host
         // experts any block has (records of the largest size). Long batches overwrite it
@@ -783,7 +825,12 @@ impl<'g> Qwen4Exp<'g> {
                 names
                     .par_iter()
                     .enumerate()
-                    .map(|(l, n)| Bank::load_split(&gpu, g, n, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l])), false))
+                    .map(|(l, n)| {
+                        let mut b = Bank::load_split(&gpu, g, n, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l])), false)?;
+                        // (The experts kernels read the route lists with this stride.)
+                        b.used = TOP_K;
+                        Ok(b)
+                    })
                     .collect::<Result<Vec<_>>>()
             })?
         };
@@ -2322,7 +2369,8 @@ impl Mtp {
             Some(QMat::upload(gpu, &Matrix { dtype: out.dtype, rows: vocab.len(), cols: out.cols, row_bytes: out.row_bytes, bytes: rows }, 1)?)
         };
         let l = "mtp.layers.0";
-        let bank = Bank::load_fused(gpu, m, &format!("{l}.mlp.experts.gate_up_proj"), &format!("{l}.mlp.experts.down_proj"))?;
+        let mut bank = Bank::load_fused(gpu, m, &format!("{l}.mlp.experts.gate_up_proj"), &format!("{l}.mlp.experts.down_proj"))?;
+        bank.used = dm.top_k;
         let t = MAX_BATCH;
         Ok(Self {
             fc_e: mat("mtp.fc_embedding.weight")?,

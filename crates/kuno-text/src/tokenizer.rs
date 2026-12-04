@@ -159,7 +159,11 @@ impl Qwen35Tokenizer {
             .ok_or(Error::ArithmeticOverflow)?;
         check_allocation(allocated, &limits)?;
         let eos = id(metadata, "tokenizer.ggml.eos_token_id", vocabulary.len())?;
-        let bos = id(metadata, "tokenizer.ggml.bos_token_id", vocabulary.len())?;
+        // Qwen4 names no BOS (it never adds one): its padding token, Qwen's <|endoftext|>, stands in.
+        let bos = match metadata.get("tokenizer.ggml.bos_token_id") {
+            None if !add_bos => id(metadata, "tokenizer.ggml.padding_token_id", vocabulary.len())?,
+            _ => id(metadata, "tokenizer.ggml.bos_token_id", vocabulary.len())?,
+        };
         if !matches!(unsigned(&types[eos as usize]), Some(3 | 4))
             || !matches!(unsigned(&types[bos as usize]), Some(3 | 4))
         {
