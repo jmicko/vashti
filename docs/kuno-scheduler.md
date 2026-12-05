@@ -102,14 +102,24 @@ next (the client runs the tools, possibly on another host, and may never call ba
 
 Nothing else protects a model, so the longest any request waits on an idle model is the
 window: a tool that runs for two hours does not keep a card reserved, and nobody waits on
-a tool that never calls back. (A model kept busy by a stream of requests, such as an agent
-loop, makes others queue just as a long reply does, as today.)
+a tool that never calls back.
 
 A request whose placements all need a protected model's memory **waits for the window to
 end** instead of evicting it (bounded by the window: 5 s against a reload of a minute or
 more). Whatever the request says, a request already running is never interrupted: a model
 with one in flight can only be shrunk or evicted once it finishes, so the scheduler
 compares waiting for it with a placement elsewhere.
+
+**No hogging.** Protection never lets a model's new requests jump ahead of someone already
+waiting for the card. Once a request is waiting, the protected model may finish the
+request in flight plus **one follow-up** that arrives within the window (the "still
+talking" case: the weather tool's answer going back to the model); after that, its new
+requests queue behind the waiter, first come first served, and lose their protection
+until the waiter has run. So a looping coding agent cannot keep a model nobody else wants
+on the card: someone waiting gets in after at most one more turn of the loop plus the
+window. A busy model and a waiter needing the same card then take turns, paying a swap
+each way, as today's single admission slot does; a placement on the other card avoids
+that when one fits.
 
 **Reload ahead.** When `keep_loaded` names a model that is not resident (it was released
 or its window passed, and another request took its card), it means "this model is needed
@@ -255,3 +265,5 @@ needs; nothing in phases 1-6 should assume one host.
   tools (a timer) block others for at most the window. `keep_loaded` naming an evicted
   model queues its reload. `keep_loaded: []` no longer waives anything: one request
   cannot cancel another's protection except by naming the model in `release`.
+- (2026-12-05) No hogging: once a request waits for a card, the protected model gets the
+  request in flight plus one follow-up within the window, then queues behind the waiter.
