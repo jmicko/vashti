@@ -40,7 +40,7 @@ so they slot in later.
 | Resource | Size | Notes |
 |---|---|---|
 | Intel Arc Pro B70 (`0000:2d:00.0`) | 32 GB | PCIe Gen3 x16 (~11 GB/s) |
-| RTX 3060 (`0000:04:00.0`) | 12 GB | x4 Gen3 via chipset (~2.9 GB/s); drives the display; intermittent Vulkan upload corruption (audio verifies uploads; the image engine does not yet) |
+| RTX 3060 (`0000:04:00.0`) | 12 GB, less a reserve for the display (default 1 GB, configurable) | x4 Gen3 via chipset (~2.9 GB/s); drives the display; intermittent Vulkan upload corruption (audio verifies uploads; the image engine does not yet) |
 | Host RAM | 125 GB | MoE experts in RAM; page cache speeds reloads |
 | CPU | Ryzen 9 5900XT, 16 cores | runs RAM-resident experts |
 
@@ -85,12 +85,20 @@ reload.
 
 A request names a model. The scheduler marks some residents **protected**:
 
-1. **Explicit:** the request's `keep_loaded` lists them (see API below).
-2. **Inferred:** a resident is protected while it has a request in flight, and for a short
+1. **Explicit:** when a request carries `keep_loaded`, it decides alone: the models it
+   lists are protected, and no others are. `keep_loaded: []` protects nothing, so a client
+   that knows better than the timing rule can say so: a person who switched tasks within
+   5 s, or another person using the same app at the same time (Kuno cannot tell users of
+   Vashti, or of different apps, apart).
+2. **Inferred** (requests without `keep_loaded`): a resident is protected for a short
    **window after its last request ends** (default **5 s**, configurable). The window is
    seconds on purpose: a tool call follows the chat model's reply almost at once, while a
    person moving to another part of Vashti takes longer, and that request should get the
    best card.
+
+Whatever the request says, a request already running is never interrupted: a model with
+one in flight can only be shrunk or evicted once it finishes, so the scheduler compares
+waiting for it with a placement elsewhere.
 
 Then, in order, the first that works:
 
@@ -132,7 +140,8 @@ limits and timeouts stay as they are, per lane.
 Ollama-compatible requests stay as they are. Additions (Kuno extensions; Ollama ignores
 unknown fields, so clients that do not send them are unaffected):
 
-- `keep_loaded`: a list of model names to protect while this request runs, accepted on
+- `keep_loaded`: the model names to protect while this request runs (`[]`: none; absent:
+  Kuno infers it), accepted on
   `/api/chat`, `/api/generate`, the OpenAI endpoints, `/kuno/v1/images/*`,
   `/kuno/v1/videos/generate`, vectorize and audio. Best effort: Kuno honours it when a
   placement allows, and never fails a request because of it.
@@ -142,8 +151,9 @@ unknown fields, so clients that do not send them are unaffected):
 - `/kuno/v1/capabilities` gains `scheduling: {"keep_loaded": true}` so Vashti can detect it.
 
 Vashti's side (Codex, via the coordination guide): send `keep_loaded: [<chat model>]` on
-requests it makes on the chat model's behalf (tool calls that run another model); send
-nothing when the user uses a model directly.
+requests it makes on the chat model's behalf (tool calls that run another model), and
+`keep_loaded: []` when the user uses a model directly (Images, a new chat with another
+model), so its requests never rely on the timing rule.
 
 ## Privacy
 
@@ -175,13 +185,31 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    streamed-weights placement.
 6. Coordination entry and Vashti integration (Codex), then install.
 7. Later: `kuno pull` into the catalog, and the Ollama fallback.
+8. Later: other hosts as devices (below).
 
 Each phase is installed only after on-host acceptance (switch times, companion cases,
 images, video, audio), as with earlier versions.
 
-## Open questions for the user
+## Later: other hosts (a mesh)
 
-- The protection window: 5 s by default? (Configurable either way.)
-- Should the 3060's display use be protected with a VRAM reserve (e.g. 1 GB)?
-- Image models on the 3060 will be several times slower. Worth building (phase 5) or keep
-  images on the B70 only?
+The user has other computers that can run models. Kuno on each could offer its devices to
+the others, and the scheduler would treat a remote host as more placements:
+
+- **Run where the model is:** a host that already has the model serves the request; the
+  placement's cost includes the network round trip.
+- **Load over the network:** to save disk, a host loads a model it does not store from a
+  peer. The first load is slower for large models (gigabit moves ~110 MB/s), so this suits
+  small models (embeddings, OCR, speech) best.
+
+Prompts and outputs would cross the network, so peers must be the user's own hosts,
+paired explicitly, with the traffic encrypted and authenticated, and the same content-free
+rules on every host. The catalog, placements and per-device lanes above are the shape this
+needs; nothing in phases 1-6 should assume one host.
+
+## Decisions (user, 2026-12-04)
+
+- Protection window: **5 s**, with `keep_loaded: []` to waive it explicitly.
+- Keep a **VRAM reserve on the 3060** for the display.
+- **Build images on the 3060** (phase 5), including upload verification: smaller image
+  models are coming that suit it.
+- A mesh of the user's hosts is a later goal; design for it, do not build it yet.
