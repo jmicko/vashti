@@ -307,6 +307,7 @@ impl Gateway {
             .route("/kuno/v1/learning", get(learning))
             .route("/kuno/v1/admission/pause", post(pause))
             .route("/kuno/v1/admission/resume", post(resume))
+            .route("/kuno/v1/benchmark", post(benchmark))
             .fallback(|| async { error(StatusCode::NOT_FOUND, "unknown_control_route") })
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
             .with_state(self.clone())
@@ -1019,6 +1020,112 @@ async fn generate_video(State(gateway): State<Arc<Gateway>>, request: Request) -
 async fn pause(State(gateway): State<Arc<Gateway>>) -> Json<Status> {
     gateway.admission.pause(true);
     status(State(gateway)).await
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct BenchmarkRequest {
+    /// Model names (default: every native model).
+    models: Vec<String>,
+    /// GPU PCI addresses (default: every GPU a worker can open).
+    devices: Vec<String>,
+}
+
+/// Measures the native models on the host's GPUs (`benchmark`), holding admission for the
+/// whole run: requests wait, and every model is unloaded first. Streams one JSON line per
+/// run and stores the results in the state directory.
+async fn benchmark(State(gateway): State<Arc<Gateway>>, body: Bytes) -> Response {
+    let request: BenchmarkRequest = if body.is_empty() {
+        BenchmarkRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "benchmark_request_invalid"),
+        }
+    };
+    let mut targets = Vec::new();
+    for c in &gateway.config.native_text {
+        targets.push(crate::benchmark::Target { model: c.model.clone(), launch: c.launch() });
+    }
+    if let Some(c) = &gateway.config.glm
+        && let Ok(launch) = c.launch()
+    {
+        targets.push(crate::benchmark::Target { model: c.model.clone(), launch });
+    }
+    for (m, _) in &gateway.takeover {
+        if let Ok(launch) = m.launch() {
+            targets.push(crate::benchmark::Target { model: m.name.clone(), launch });
+        }
+    }
+    if !request.models.is_empty() {
+        if let Some(_) = request.models.iter().find(|m| !targets.iter().any(|t| &t.model == *m)) {
+            return error(StatusCode::NOT_FOUND, "model_not_found");
+        }
+        targets.retain(|t| request.models.contains(&t.model));
+    }
+    let mut devices = crate::benchmark::devices().await;
+    if !request.devices.is_empty() {
+        if request.devices.iter().any(|d| !devices.iter().any(|x| x.pci_address.eq_ignore_ascii_case(d))) {
+            return error(StatusCode::NOT_FOUND, "device_not_found");
+        }
+        devices.retain(|d| request.devices.iter().any(|x| x.eq_ignore_ascii_case(&d.pci_address)));
+    }
+    let mut lease = match gateway.admission.acquire().await {
+        Ok(lease) => lease,
+        Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
+    };
+    if let Err(code) = gateway.evict_native_text().await {
+        return error(StatusCode::SERVICE_UNAVAILABLE, code);
+    }
+    if let Err(code) = gateway.evict_images().await {
+        return error(StatusCode::SERVICE_UNAVAILABLE, code);
+    }
+    if let Some(pool) = &gateway.managed
+        && let Err(code) = pool.prepare_native_text().await
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, code);
+    }
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let state_dir = gateway.config.state_dir.clone();
+    tokio::spawn(async move {
+        let mut store = crate::benchmark::Store::load(&state_dir);
+        for d in &devices {
+            store.record_device(d.clone());
+        }
+        for target in &targets {
+            // The model's fixed GPU memory, once a card has measured it.
+            let mut fixed: Option<u64> = None;
+            for device in &devices {
+                // The engine's default (experts filling the card), from a cold page cache;
+                // then none (the model's fixed GPU memory), which may fit where the
+                // default does not.
+                for (expert_mib, cold) in [(None, true), (Some(0), false)] {
+                    let run = match (fixed, device.total_bytes) {
+                        (Some(f), Some(total)) if f > total => crate::benchmark::too_large(target, device, expert_mib, f),
+                        _ => crate::benchmark::measure(target, &device.pci_address, expert_mib, cold).await,
+                    };
+                    if run.expert_mib == Some(0) && run.outcome == "ok" {
+                        fixed = run.vram_bytes;
+                    }
+                    let mut line = serde_json::to_vec(&run).unwrap_or_default();
+                    line.push(b'\n');
+                    store.record(run);
+                    let _ = store.save(&state_dir);
+                    let _ = sender.send(Bytes::from(line)).await;
+                }
+            }
+        }
+        let _ = sender.send(Bytes::from_static(b"{\"done\":true}\n")).await;
+        lease.complete();
+        drop(lease);
+    });
+    let events = futures_util::stream::unfold(receiver, |mut r| async move {
+        r.recv().await.map(|b| (Ok::<_, std::convert::Infallible>(b), r))
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .body(Body::from_stream(events))
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "response_failed"))
 }
 
 async fn resume(State(gateway): State<Arc<Gateway>>) -> Json<Status> {

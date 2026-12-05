@@ -81,6 +81,28 @@ from a budget (Qwen4 trades experts adaptively). Shrinking means asking the work
 to a smaller bank (its non-GPU experts stay in RAM), and growing back is a trade, not a
 reload.
 
+### First benchmark (this host, 2026-12-05, dev build)
+
+| Model | Card | Experts | Load | VRAM | RAM | Prefill | Decode | Output |
+|---|---|---|---|---|---|---|---|---|
+| Qwen4 35B-A3B BF16 | B70 | default | 63 s cold, 60 s warm | 30.4 GB | 61 GB | 951 tok/s | 27.8 | correct |
+| Qwen4 35B-A3B BF16 | B70 | none | 55 s | 13.3 GB | 60 GB | 866 | 13.7 | correct |
+| Qwen3.8 Flash Next IQ3_S | B70 | default | 64 s cold, 45 s warm | 30.7 GB | 48 GB | 535 | 35.5 | correct |
+| Qwen3.8 Flash Next IQ3_S | B70 | none | 38 s | 12.9 GB | 48 GB | 255 | 19.6 | correct |
+| GLM 5.3 Flash IQ3_XXS | B70 | default | 71 s (to first reply) | 30.8 GB | 92 GB | 177 | 13.8-14.4 | correct |
+| GLM 5.3 Flash IQ3_XXS | B70 | none | fails to load (engine needs a minimum bank) | | | | | |
+| Llama 3.1 8B Q8_0 | B70 | — | 17 s | 8.3 GB | ~0 | 2532 | 62.0 | correct |
+| Llama 3.1 8B Q8_0 | 3060 | — | 25 s | 8.8 GB | ~0 | 26 | 35.5 | **wrong** |
+| Crimson Cafe 12B Q4_K_M | B70 | — | 15 s | 7.6 GB | ~0 | 1548 | 62.7 | correct |
+| Crimson Cafe 12B Q4_K_M | 3060 | — | 25 s | 8.3 GB | ~0 | 16 | 30.8 | **wrong** |
+
+Qwen3.8 and Qwen4 need more than the 3060's 12 GB even without experts (recorded as
+`model_too_large`, not loaded). Kuno's text engine runs on the 3060 but its output is
+wrong there, so those placements are unusable until that is fixed: the scheduler must
+never use a placement whose check failed. Dense models' "no experts" run repeats the
+default (no elastic memory); the benchmark can skip it once engines report whether they
+have an expert cache.
+
 ## Deciding where a request runs
 
 A request names a model. The scheduler marks some residents **protected**. Kuno never
@@ -257,8 +279,18 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
 
 ## Build order
 
-1. **Measure:** each model's fixed and elastic memory per placement and its cold and warm
-   load times. Store them in the entries.
+1. **Measure (benchmark):** Kuno measures every model on every GPU of the host it runs
+   on; nothing about card speed, size or load times is written into Kuno (other hosts have
+   other cards). `kuno benchmark [--model NAME] [--device PCI]` (root; the service's
+   control endpoint `POST /kuno/v1/benchmark`) holds admission, unloads everything, and
+   for each model and GPU runs: the engine's default expert cache from a cold page cache
+   (then a warm restart), and with no expert cache (the model's fixed GPU memory, which may
+   fit a smaller card). Each run records load time cold and warm, GPU memory and RAM held,
+   prompt and generation speed, and whether the output is right (the prompt is a counting
+   sequence; a model must continue it, which also catches a card that corrupts weights).
+   Results go to `benchmarks.json` in the state directory, numbers only, keyed by the
+   model's files, the device and the Kuno version. Later the scheduler benchmarks a new
+   model by itself as low-priority work when the GPUs are idle.
 2. **Catalog + scheduler core:** model entries, residents, the decision procedure above with
    eviction only (steps 1-3, 6); replace `evict_natives_except` and the pool's
    stop-everything calls. Behaviour on one card matches today; tests drive it with

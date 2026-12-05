@@ -547,10 +547,10 @@ pub enum Event {
     Done(Metrics),
     Failed(&'static str),
 }
-struct Worker {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: ChildStdout,
+pub(crate) struct Worker {
+    pub(crate) child: Child,
+    pub(crate) input: Option<ChildStdin>,
+    pub(crate) output: ChildStdout,
 }
 #[derive(Default)]
 pub struct Runtime {
@@ -629,7 +629,7 @@ impl Runtime {
         let mut state = self.worker.lock().await;
         let result = async {
             if state.is_none() {
-                *state = Some(start(launch).await?);
+                *state = Some(start(launch, &[]).await?);
             }
             let worker = state.as_mut().ok_or("native_worker_unavailable")?;
             let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
@@ -704,7 +704,9 @@ impl Runtime {
         }
     }
 }
-async fn start(launch: &Launch) -> Result<Worker> {
+/// Starts a worker and waits until it is ready. `env`: engine settings the benchmark varies
+/// (the only variables a worker gets besides the fixed ones below).
+pub(crate) async fn start(launch: &Launch, env: &[(&str, String)]) -> Result<Worker> {
     crate::image_privacy::require_no_swap().map_err(|_| "native_worker_requires_no_swap")?;
     let parent = std::process::id();
     let mut command = Command::new(&launch.executable);
@@ -716,6 +718,7 @@ async fn start(launch: &Launch) -> Result<Worker> {
         .env("HOME", "/nonexistent")
         .env("MESA_SHADER_CACHE_DISABLE", "true")
         .env("__GL_SHADER_DISK_CACHE", "0")
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -759,7 +762,7 @@ async fn start(launch: &Launch) -> Result<Worker> {
         }
     }
 }
-fn worker_error(bytes: &[u8]) -> &'static str {
+pub(crate) fn worker_error(bytes: &[u8]) -> &'static str {
     match bytes {
         b"native_request_invalid" => "native_request_invalid",
         b"native_context_exceeded" => "native_context_exceeded",
@@ -779,7 +782,7 @@ pub fn error_status(code: &str) -> axum::http::StatusCode {
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     }
 }
-async fn read_response(output: &mut ChildStdout) -> Result<(u8, Zeroizing<Vec<u8>>)> {
+pub(crate) async fn read_response(output: &mut ChildStdout) -> Result<(u8, Zeroizing<Vec<u8>>)> {
     let mut header = [0; 9];
     output
         .read_exact(&mut header)

@@ -36,7 +36,7 @@ impl Vision {
 
 /// The model's files: a settings file (the native text model's: shards, MTP sidecar), or a
 /// directory of shards.
-fn sources(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str> {
+pub(crate) fn sources(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str> {
     let p = std::path::Path::new(path);
     // One GGUF file (an Ollama blob, for one).
     let mut magic = [0u8; 4];
@@ -95,7 +95,7 @@ fn settings(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str>
 }
 
 /// The settings' vision encoder (mmproj), if it names one.
-fn vision_source(path: &str) -> Option<PathBuf> {
+pub(crate) fn vision_source(path: &str) -> Option<PathBuf> {
     let text = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     v["mmproj"]["path"].as_str().map(PathBuf::from)

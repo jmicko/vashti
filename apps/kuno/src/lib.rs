@@ -1,5 +1,6 @@
 pub mod admission;
 pub mod audio;
+pub mod benchmark;
 pub mod cli;
 pub mod collections;
 pub mod config;

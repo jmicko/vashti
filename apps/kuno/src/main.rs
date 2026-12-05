@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 use tokio::net::TcpListener;
 
 const HELP: &str = "Kuno — local inference gateway (development)\n\n\
-Usage:\n  kuno [--host URL] [--config FILE] run MODEL [PROMPT] [OLLAMA_OPTIONS]\n  kuno [--host URL] [--config FILE] COMMAND [ARGS]\n    Commands: list (ls), ps, show, pull, push, stop, cp, rm, create\n  kuno fetch-models COLLECTION --directory ABSOLUTE_DIRECTORY\n  kuno serve [--config FILE]\n  kuno resources [--config FILE]\n  kuno check [--config FILE]\n  kuno doctor [--service ollama.service]\n  kuno install [--yes] [--service ollama.service] [--cli-user USER]\n  kuno upgrade [--yes] [--cli-user USER]\n  kuno configure-cli [--user USER]\n  kuno configure-managed (--workers FILE | --disable) [--yes]\n  kuno configure-image (--settings FILE | --disable) [--yes]\n  kuno configure-audio (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] | --disable) [--yes]\n  kuno configure-glm (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] [--context TOKENS] [--mmproj FILE] | --disable) [--yes]\n  kuno configure-vectorize (--workflow ID (--model GGUF [--gpu PCI_ADDRESS] | --disable) | --disable) [--yes]\n  kuno configure-takeover (--models OLLAMA_MODELS_DIRECTORY --model NAME... [--gpu PCI_ADDRESS] [--context TOKENS] | --disable) [--yes]\n  kuno configure-native-text (--settings FILE | --remove MODEL | --disable) [--yes]\n  kuno configure-timeouts [--response-headers SECONDS] [--stream-idle SECONDS] [--yes]\n  kuno recover [--yes]\n  kuno takeover-restore [--yes]\n  kuno takeover-plan [--config FILE] [--service ollama.service]\n  kuno takeover-bundle --output NEW_DIRECTORY [--config FILE] [--service ollama.service]\n\n\
+Usage:\n  kuno [--host URL] [--config FILE] run MODEL [PROMPT] [OLLAMA_OPTIONS]\n  kuno [--host URL] [--config FILE] COMMAND [ARGS]\n    Commands: list (ls), ps, show, pull, push, stop, cp, rm, create\n  kuno fetch-models COLLECTION --directory ABSOLUTE_DIRECTORY\n  kuno serve [--config FILE]\n  kuno resources [--config FILE]\n  kuno check [--config FILE]\n  kuno doctor [--service ollama.service]\n  kuno install [--yes] [--service ollama.service] [--cli-user USER]\n  kuno upgrade [--yes] [--cli-user USER]\n  kuno configure-cli [--user USER]\n  kuno configure-managed (--workers FILE | --disable) [--yes]\n  kuno configure-image (--settings FILE | --disable) [--yes]\n  kuno configure-audio (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] | --disable) [--yes]\n  kuno configure-glm (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] [--context TOKENS] [--mmproj FILE] | --disable) [--yes]\n  kuno configure-vectorize (--workflow ID (--model GGUF [--gpu PCI_ADDRESS] | --disable) | --disable) [--yes]\n  kuno configure-takeover (--models OLLAMA_MODELS_DIRECTORY --model NAME... [--gpu PCI_ADDRESS] [--context TOKENS] | --disable) [--yes]\n  kuno configure-native-text (--settings FILE | --remove MODEL | --disable) [--yes]\n  kuno benchmark [--model NAME]... [--device PCI_ADDRESS]...   (as root; requests wait meanwhile)\n  kuno configure-timeouts [--response-headers SECONDS] [--stream-idle SECONDS] [--yes]\n  kuno recover [--yes]\n  kuno takeover-restore [--yes]\n  kuno takeover-plan [--config FILE] [--service ollama.service]\n  kuno takeover-bundle --output NEW_DIRECTORY [--config FILE] [--service ollama.service]\n\n\
 Inference CLI endpoint: --host, KUNO_HOST, selected/installed config.listen, then 127.0.0.1:11434.\n\
 The original Ollama client is required on PATH; its readline history starts disabled.\n\
 OLLAMA_HOST never selects Kuno's CLI endpoint.\n\
@@ -52,6 +52,56 @@ fn main() {
         eprintln!("kuno: {code}");
         std::process::exit(1);
     }
+}
+
+/// `kuno benchmark`: asks the installed service to measure its models on this host's GPUs
+/// (requests wait meanwhile) and prints each run as it finishes.
+fn benchmark(models: Vec<String>, devices: Vec<String>) -> Result<(), &'static str> {
+    use std::io::BufRead;
+    let config = Config::read(Path::new("/etc/kuno/config.json"))?;
+    let token = std::fs::read_to_string("/etc/kuno/control-token").map_err(|_| "control_token_unreadable_run_as_root")?;
+    let client = reqwest::blocking::Client::builder().timeout(None).build().map_err(|_| "http_client_failed")?;
+    let response = client
+        .post(format!("http://{}/kuno/v1/benchmark", config.control_listen))
+        .bearer_auth(token.trim())
+        .json(&serde_json::json!({"models": models, "devices": devices}))
+        .send()
+        .map_err(|_| "benchmark_request_failed")?;
+    if !response.status().is_success() {
+        let body: serde_json::Value = response.json().unwrap_or_default();
+        eprintln!("{body}");
+        return Err("benchmark_refused");
+    }
+    let gib = |b: &serde_json::Value| b.as_u64().map_or("-".into(), |b| format!("{:.1}", b as f64 / (1u64 << 30) as f64));
+    let num = |v: &serde_json::Value| v.as_f64().map_or("-".into(), |v| format!("{v:.1}"));
+    println!("{:<34} {:<13} {:>7} {:>8} {:>8} {:>7} {:>7} {:>9} {:>8} {}", "model", "device", "experts", "cold s", "warm s", "VRAM", "RAM", "prefill/s", "decode/s", "check");
+    for line in std::io::BufReader::new(response).lines() {
+        let line = line.map_err(|_| "benchmark_stream_failed")?;
+        let run: serde_json::Value = serde_json::from_str(&line).map_err(|_| "benchmark_stream_failed")?;
+        if run.get("done").is_some() {
+            return Ok(());
+        }
+        let outcome = run["outcome"].as_str().unwrap_or("?");
+        let check = match (outcome, run["output_correct"].as_bool()) {
+            ("ok", Some(true)) => "correct".to_owned(),
+            ("ok", Some(false)) => "WRONG OUTPUT".to_owned(),
+            (code, _) => code.to_owned(),
+        };
+        let experts = run["expert_mib"].as_u64().map_or("default".into(), |m| format!("{m} MiB"));
+        println!(
+            "{:<34} {:<13} {:>7} {:>8} {:>8} {:>7} {:>7} {:>9} {:>8} {check}",
+            run["model"].as_str().unwrap_or("?"),
+            run["device"].as_str().unwrap_or("?"),
+            experts,
+            num(&run["load_cold_s"]),
+            num(&run["load_warm_s"]),
+            gib(&run["vram_bytes"]),
+            gib(&run["ram_bytes"]),
+            num(&run["prefill_tok_s"]),
+            num(&run["decode_tok_s"]),
+        );
+    }
+    Err("benchmark_stream_ended_early")
 }
 
 #[cfg(not(feature = "rust-image"))]
@@ -150,6 +200,19 @@ async fn run() -> Result<(), &'static str> {
             .map_err(|_| "model_download_task_failed")??;
         println!("model_collection_ready");
         return Ok(());
+    }
+    if command == "benchmark" {
+        let (mut models, mut devices) = (Vec::new(), Vec::new());
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--model" => models.push(args.next().ok_or("missing_model")?),
+                "--device" => devices.push(args.next().ok_or("missing_device")?),
+                _ => return Err("unknown_argument"),
+            }
+        }
+        return tokio::task::spawn_blocking(move || benchmark(models, devices))
+            .await
+            .map_err(|_| "benchmark_task_failed")?;
     }
     if command == "configure-native-text" {
         let action = args.next().ok_or("missing_native_configuration")?;
