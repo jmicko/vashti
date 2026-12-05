@@ -1,7 +1,7 @@
 # Kuno scheduler: one residency manager for every model and GPU
 
-Status (2026-12-05): phase 1 (benchmark) and phase 2 (scheduler core) built on
-`claude/scheduler`, not installed. Phases 3 onward are design.
+Status (2026-12-05): phases 1 (benchmark), 2 (scheduler core) and 3 (second card,
+protection, lanes) built on `claude/scheduler`, not installed. Phases 4 onward are design.
 
 ## Why
 
@@ -335,6 +335,29 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
 3. **Second card and protection:** placements on the 3060, the tool-call window,
    `keep_loaded`, `release` and priority ordering (steps 5 and the companion examples);
    per-device lanes.
+   *Built (2026-12-05):* `apps/kuno/src/admission.rs` (lanes) and the gateway's
+   placement, protection table and reload-ahead. What it does now:
+   - **Lanes.** Admission is per GPU: a request holds the GPUs it runs on (and those it
+     stops a model on), so requests on different GPUs run together. Waiters go by priority,
+     then arrival; a better-ranked waiter reserves the GPUs it waits for. Pictures, video,
+     models never measured, unloads and requests forwarded to Ollama hold every GPU, as
+     before, and wait while a model protected against them is loaded.
+   - **Placement.** Where the model is loaded; else its configured GPU (stopping what is
+     not busy or protected); else another GPU the benchmark verified it on
+     (`output_correct`), fastest decode first, through `benchmark::on_device`.
+   - **Protection** holds against requests of the same or lower priority: a model in use;
+     a request's `keep_loaded` models while it runs and for `tool_window_seconds` (5)
+     after; a reply that ended in a tool call (the response decides; until it does, a 2 s
+     grace keeps the GPU from changing hands). `release` (field or
+     `POST /kuno/v1/models/release`) ends windows. A kept model that is not loaded is
+     reloaded ahead on its configured GPU, and the request goes elsewhere if it can.
+   - Loads under way count against free memory until done.
+   On-host (dev gateway, both cards): a long Qwen4 reply on the B70 and a Llama request
+   ran together, Llama loading on the 3060; Crimson right after a Qwen4 tool call went to
+   the 3060; after a plain Qwen4 reply Llama took the B70 (8 s); a vectorize request with
+   `keep_loaded: [Qwen4]` ran on the 3060 while Qwen4 reloaded on the B70; after a tool
+   call, `release` let Llama take the B70 at once.
+   Not yet: a higher-priority request does not interrupt a running one (phase 4).
 4. **Pause and resume** for Kuno's text engines: priority preemption, keep-alive output,
    the token buffer for requests without a priority.
 5. **Elastic shrink and grow** for the MoE engines (step 4).

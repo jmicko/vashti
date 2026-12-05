@@ -17,6 +17,25 @@ pub struct Capabilities {
     /// Absent on Kuno versions without picture to SVG. Clients treat absence as unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vectorize: Option<crate::VectorizeCapabilities>,
+    /// Absent on Kuno versions without the scheduler's request fields. Clients treat absence
+    /// as unsupported (the fields are then ignored by Kuno's Ollama-compatible routes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<SchedulingCapabilities>,
+}
+
+/// The scheduler's request fields (docs/kuno-scheduler.md): accepted on `/api/chat`,
+/// `/api/generate`, the OpenAI chat and completion routes, and vectorize.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SchedulingCapabilities {
+    /// `keep_loaded: [model, ...]`: protected while the request runs and for the window after.
+    pub keep_loaded: bool,
+    /// `release: [model, ...]`: their windows end now; also `POST release_path {"models": [...]}`.
+    pub release: bool,
+    pub release_path: String,
+    /// `priority: "low" | "normal" | "high"`.
+    pub priority: bool,
+    /// Seconds a model stays protected after a reply that ends in a tool call.
+    pub tool_window_seconds: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

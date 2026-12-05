@@ -296,7 +296,7 @@ fn uncache(files: &[PathBuf]) {
     }
 }
 
-fn on_device(launch: &Launch, pci: &str) -> Result<Launch, &'static str> {
+pub(crate) fn on_device(launch: &Launch, pci: &str) -> Result<Launch, &'static str> {
     let mut launch = launch.clone();
     if launch.args.first().and_then(|a| a.to_str()) != Some("llm-worker") || launch.args.len() < 3 {
         return Err("benchmark_target_unsupported");

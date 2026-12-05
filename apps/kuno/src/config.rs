@@ -18,6 +18,9 @@ pub struct Config {
     pub activation_file: Option<PathBuf>,
     pub max_waiting: usize,
     pub queue_timeout_seconds: u64,
+    /// Seconds a model stays protected after a reply that ends in a tool call (so the tool's
+    /// answer finds it loaded); 0: no window.
+    pub tool_window_seconds: u64,
     /// Zero disables the response-header deadline for long prompt processing.
     pub response_header_timeout_seconds: u64,
     /// Zero disables the response-body idle deadline for long inference.
@@ -85,6 +88,7 @@ impl Default for Config {
             glm: None,
             ollama_takeover: None,
             vectorize: None,
+            tool_window_seconds: 5,
         }
     }
 }

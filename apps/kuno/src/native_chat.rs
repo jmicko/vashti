@@ -605,6 +605,12 @@ pub struct Output {
     json_calls: bool,
     json_mode: Option<bool>,
 }
+impl Output {
+    /// Whether the reply called a tool (a call was given out).
+    pub fn called(&self) -> bool {
+        self.call_index > 0
+    }
+}
 impl Drop for Output {
     fn drop(&mut self) {
         for t in &mut self.tools {

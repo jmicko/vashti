@@ -103,7 +103,45 @@ pub struct Gateway {
     /// The workflow whose model the vectorize worker holds (changed only under the
     /// admission lease).
     vectorize_loaded: std::sync::Mutex<Option<String>>,
+    /// Models protected from being stopped (scheduler names): in use, named in a running
+    /// request's `keep_loaded`, or in a window after a reply that ended in a tool call.
+    protection: std::sync::Mutex<std::collections::HashMap<String, Guard>>,
+    /// Loads under way (by lease): memory they will still take.
+    loading: std::sync::Mutex<Vec<(u64, Loading)>>,
+    /// Models being reloaded ahead (named in a `keep_loaded`, not loaded).
+    reloading: std::sync::Mutex<std::collections::HashSet<String>>,
 }
+
+/// One model's protection.
+struct Guard {
+    /// Running requests naming it in `keep_loaded`.
+    active: usize,
+    /// The end of its window.
+    until: Option<std::time::Instant>,
+    /// It holds against requests of this priority or lower.
+    priority: crate::admission::Priority,
+}
+
+/// A load under way: its footprint and the free memory when it started (what it took since
+/// shows as less free; the rest is still to come).
+struct Loading {
+    device: String,
+    footprint: crate::scheduler::Footprint,
+    vram_then: u64,
+    ram_then: u64,
+}
+
+/// Where a model runs: its GPU, its launch there, and what it needs.
+pub(crate) struct Placement {
+    lanes: crate::admission::Lanes,
+    launch: crate::native_text::Launch,
+    need: crate::scheduler::Need,
+    /// Loaded already.
+    ready: bool,
+}
+
+/// The public route that ends protection windows early (a courtesy; see `release`).
+pub const RELEASE_PATH: &str = "/kuno/v1/models/release";
 
 /// The native text models: the configured `native_text` ones and GLM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +154,141 @@ enum Native {
     /// Picture to SVG (`svg`): not a chat model, only `/kuno/v1/images/vectorize` runs it.
     Vectorize,
 }
+
+/// A native model's request admitted: placed, what was in its way stopped, its `keep_loaded`
+/// models protected (call `ended` when it finishes).
+struct Admitted {
+    lease: Lease,
+    placement: Placement,
+    keep: Vec<String>,
+    priority: crate::admission::Priority,
+}
+
+impl Admitted {
+    /// The request finished (before its lease ends): the load is over, and its kept models
+    /// get their window.
+    fn ended(&self, gateway: &Gateway) {
+        gateway.loaded(self.lease.id());
+        gateway.unhold(&self.keep, self.priority);
+    }
+}
+
+/// Admits a request for `native` (`workflow`: vectorize's): `release` ends those windows
+/// first; `keep` (model names) are protected while it runs and reloaded ahead when not
+/// loaded (on their GPU, which this request then avoids if it can).
+async fn admit_native(gateway: &Arc<Gateway>, native: Native, workflow: Option<&str>, priority: crate::admission::Priority, keep: &[String], release: &[String]) -> Result<Admitted, &'static str> {
+    if !release.is_empty() {
+        gateway.release(release);
+    }
+    let mut kept = Vec::new();
+    let mut avoid = Vec::new();
+    let mut reload = Vec::new();
+    for name in keep {
+        let Some(n) = gateway.native_named(name) else { continue };
+        let Some((unit, _, device, _)) = gateway.native_identity(n, None) else { continue };
+        if !gateway.native(n).resident() && !gateway.native(n).busy() {
+            avoid.push(device);
+            reload.push(n);
+        }
+        kept.push(unit);
+    }
+    gateway.hold(&kept, priority);
+    let workflow = workflow.map(str::to_owned);
+    let place = gateway.clone();
+    let placed = gateway
+        .admission
+        .acquire_placed(priority, move |view| {
+            let (g, avoid, workflow) = (place.clone(), avoid.clone(), workflow.clone());
+            async move { g.place_native(native, workflow.as_deref(), priority, &avoid, &view, false).await }
+        })
+        .await;
+    let (lease, placement) = match placed {
+        Ok(p) => p,
+        Err(code) => {
+            gateway.unhold(&kept, priority);
+            return Err(code);
+        }
+    };
+    let admitted = Admitted { lease, placement, keep: kept, priority };
+    // The kept models reload once this request has its place.
+    for n in reload {
+        gateway.reload_ahead(n, priority);
+    }
+    if !admitted.placement.ready {
+        if let Err(code) = gateway.settle(&admitted.placement.need, priority, &admitted.placement.lanes, None).await {
+            admitted.ended(gateway);
+            return Err(code);
+        }
+        gateway.loading(admitted.lease.id(), &admitted.placement.need, &gateway.free_now().await);
+    }
+    Ok(admitted)
+}
+
+/// How a native reply ended, told by both sides that see it: the response (whether the
+/// reply called a tool) and the task running it (done, before its lease ends). A reply that
+/// called a tool gets the tool window; while the response has not told yet, a short grace
+/// holds (so no other request takes the GPU between the two).
+struct Ending {
+    unit: String,
+    priority: crate::admission::Priority,
+    /// (The response's verdict, the task done.)
+    state: Mutex<(Option<bool>, bool)>,
+}
+
+const ENDING_GRACE: Duration = Duration::from_secs(2);
+
+impl Ending {
+    fn new(unit: String, priority: crate::admission::Priority) -> Self {
+        Self { unit, priority, state: Mutex::new((None, false)) }
+    }
+    fn tool_window(gateway: &Gateway) -> Duration {
+        Duration::from_secs(gateway.config.tool_window_seconds)
+    }
+    /// The response's verdict: the reply ended in a tool call or not.
+    fn decided(&self, gateway: &Gateway, called: bool) {
+        let Ok(mut s) = self.state.lock() else { return };
+        if s.0.is_some() {
+            return;
+        }
+        s.0 = Some(called);
+        if s.1 {
+            if called {
+                gateway.window(&self.unit, self.priority, Self::tool_window(gateway));
+            } else {
+                gateway.unwindow(&self.unit);
+            }
+        }
+    }
+    /// The task is done (its lease ends next).
+    fn task_done(&self, gateway: &Gateway) {
+        let Ok(mut s) = self.state.lock() else { return };
+        s.1 = true;
+        match s.0 {
+            Some(true) => gateway.window(&self.unit, self.priority, Self::tool_window(gateway)),
+            Some(false) => {}
+            None => gateway.window(&self.unit, self.priority, ENDING_GRACE),
+        }
+    }
+}
+
+/// Routes whose requests may name a native model (read before admission).
+const NATIVE_PATHS: &[&str] = &[
+    "/api/chat",
+    "/api/generate",
+    "/api/embed",
+    "/api/embeddings",
+    "/api/show",
+    "/api/create",
+    "/api/delete",
+    "/api/pull",
+    "/api/push",
+    "/api/copy",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/embeddings",
+    "/v1/responses",
+    "/v1/messages",
+];
 
 /// How the scheduler stops a resident.
 enum Stop {
@@ -251,6 +424,9 @@ impl Gateway {
             image_runtime: Default::default(),
             vectorize_runtime: Default::default(),
             vectorize_loaded: Default::default(),
+            protection: Default::default(),
+            loading: Default::default(),
+            reloading: Default::default(),
         }))
     }
 
@@ -278,6 +454,10 @@ impl Gateway {
         }
         self.vectorize_runtime.evict().await?;
         Ok(())
+    }
+    /// Whether any native model is configured (Kuno's own, GLM, or taken over from Ollama).
+    fn natives_configured(&self) -> bool {
+        !self.config.native_text.is_empty() || self.config.glm.is_some() || !self.takeover.is_empty()
     }
     fn native(&self, native: Native) -> &crate::native_text::Runtime {
         match native {
@@ -340,8 +520,9 @@ impl Gateway {
         }
     }
 
-    /// What the loaded models are (for the scheduler), each with how to stop it.
-    async fn residents(&self, store: &crate::benchmark::Store) -> Vec<(crate::scheduler::Resident, Stop)> {
+    /// What the loaded models are (for the scheduler), each with how to stop it: busy when
+    /// a request holds their GPU (`view`) or protected against `priority` (but `own`).
+    async fn residents(&self, store: &crate::benchmark::Store, priority: crate::admission::Priority, own: &str, view: Option<&crate::admission::View>) -> Vec<(crate::scheduler::Resident, Stop)> {
         let mut out = Vec::new();
         let natives = [Native::Glm, Native::Vectorize]
             .into_iter()
@@ -353,9 +534,10 @@ impl Gateway {
             if !runtime.resident() && !busy {
                 continue;
             }
-            let Some((unit, model, device, launch)) = self.native_identity(n, None) else {
+            let Some((unit, model, configured, launch)) = self.native_identity(n, None) else {
                 continue;
             };
+            let device = runtime.device().unwrap_or(configured);
             out.push((
                 crate::scheduler::Resident {
                     unit,
@@ -382,15 +564,117 @@ impl Gateway {
                 ));
             }
         }
+        for (r, _) in &mut out {
+            if r.unit != own && self.protected(&r.unit, priority) {
+                r.busy = true;
+            }
+            if let (Some(view), Some(d)) = (view, &r.device)
+                && view.held(d)
+            {
+                r.busy = true;
+            }
+        }
         out
     }
 
-    /// Stops what is in the way of `need` (docs/kuno-scheduler.md): a model measured on its GPU
-    /// shares the GPU when it fits, else the cheapest residents to lose are stopped; a model
-    /// never measured there stops every other (as Kuno did before the scheduler). `own`: a
+    /// Free memory now, less what loads under way will still take.
+    async fn free_now(&self) -> crate::scheduler::Free {
+        let mut free = live_free().await;
+        if let Ok(loading) = self.loading.lock() {
+            for (_, l) in loading.iter() {
+                if let Some((_, f)) = free.vram.iter_mut().find(|(d, _)| d.eq_ignore_ascii_case(&l.device)) {
+                    let taken = l.vram_then.saturating_sub(*f);
+                    *f = f.saturating_sub(l.footprint.vram.saturating_sub(taken));
+                }
+                let taken = l.ram_then.saturating_sub(free.ram);
+                free.ram = free.ram.saturating_sub(l.footprint.ram.saturating_sub(taken));
+            }
+        }
+        free
+    }
+
+    /// Where `native` can run now (docs/kuno-scheduler.md, "Deciding where a request runs"):
+    /// where it is loaded; else its configured GPU, stopping residents not protected against
+    /// `priority`; else another GPU the benchmark verified it on, fastest first (`avoid`:
+    /// GPUs tried last, where a `keep_loaded` model will reload). `preferred_only`: its
+    /// configured GPU or nothing (a reload ahead). Never measured there: every GPU.
+    async fn place_native(&self, native: Native, workflow: Option<&str>, priority: crate::admission::Priority, avoid: &[String], view: &crate::admission::View, preferred_only: bool) -> crate::admission::Attempt<Placement> {
+        use crate::admission::{Attempt, Lanes};
+        use crate::scheduler::Plan;
+        let Some((unit, model, preferred, launch)) = self.native_identity(native, workflow) else {
+            return Attempt::Fail("native_text_unavailable");
+        };
+        let store = crate::benchmark::Store::load(&self.config.state_dir);
+        let residents: Vec<_> = self.residents(&store, priority, &unit, Some(view)).await.into_iter().map(|(r, _)| r).collect();
+        // Loaded: there (its GPU free of other requests).
+        if let Some(r) = residents.iter().find(|r| r.unit == unit) {
+            let device = r.device.clone().unwrap_or(preferred);
+            let lanes = Lanes::Devices(vec![device.clone()]);
+            let Ok(launch) = crate::benchmark::on_device(&launch, &device) else {
+                return Attempt::Fail("native_text_unavailable");
+            };
+            let need = crate::scheduler::Need { unit, device: device.clone(), footprint: None };
+            return if view.free(&device) { Attempt::Go(lanes, Placement { lanes: Lanes::Devices(vec![device]), launch, need, ready: true }) } else { Attempt::Wait(lanes) };
+        }
+        let free = self.free_now().await;
+        let Some(footprint) = measured(&store, &model, &preferred, Some(&launch)) else {
+            // Never measured: everything else stops (as before the scheduler), once nothing
+            // protected is in the way.
+            let need = crate::scheduler::Need { unit, device: preferred, footprint: None };
+            if view.held.is_empty() && view.reserved.is_empty() && crate::scheduler::plan(&need, &residents, &free) != Plan::Wait {
+                return Attempt::Go(Lanes::All, Placement { lanes: Lanes::All, launch, need, ready: false });
+            }
+            return Attempt::Wait(Lanes::All);
+        };
+        let mut candidates = vec![(preferred.clone(), footprint)];
+        if !preferred_only {
+            let mut others: Vec<(String, crate::scheduler::Footprint, f64)> = store
+                .runs
+                .iter()
+                .filter(|r| r.model == model && r.expert_mib.is_none() && r.output_correct == Some(true) && !r.device.eq_ignore_ascii_case(&preferred))
+                .filter_map(|r| Some((r.device.clone(), measured(&store, &model, &r.device, Some(&launch))?, r.decode_tok_s.unwrap_or(0.0))))
+                .collect();
+            others.sort_by(|a, b| b.2.total_cmp(&a.2));
+            candidates.extend(others.into_iter().map(|(d, f, _)| (d, f)));
+            // GPUs a kept model will reload to: last.
+            candidates.sort_by_key(|(d, _)| avoid.iter().any(|a| a.eq_ignore_ascii_case(d)));
+        }
+        for (device, footprint) in candidates {
+            if !view.free(&device) {
+                continue;
+            }
+            let need = crate::scheduler::Need { unit: unit.clone(), device: device.clone(), footprint: Some(footprint) };
+            let mut lanes = vec![device.clone()];
+            match crate::scheduler::plan(&need, &residents, &free) {
+                Plan::Wait => continue,
+                Plan::Evict(units) => {
+                    // What it stops elsewhere (for RAM) is its too.
+                    for r in residents.iter().filter(|r| units.contains(&r.unit)) {
+                        if let Some(d) = &r.device
+                            && !lanes.iter().any(|l| l.eq_ignore_ascii_case(d))
+                        {
+                            lanes.push(d.clone());
+                        }
+                    }
+                    if !lanes.iter().all(|d| view.free(d)) {
+                        continue;
+                    }
+                }
+                Plan::Ready | Plan::Load => {}
+            }
+            let Ok(launch) = crate::benchmark::on_device(&launch, &device) else {
+                continue;
+            };
+            let lanes = Lanes::Devices(lanes);
+            return Attempt::Go(lanes.clone(), Placement { lanes, launch, need, ready: false });
+        }
+        Attempt::Wait(Lanes::Devices(vec![preferred]))
+    }
+
+    /// Stops what is in the way of `need` within the lanes a request holds (asking again with
+    /// fresh numbers until it fits; what is outside them, busy or protected stays). `own`: a
     /// resident the caller manages itself (the image worker for a picture), left out.
-    /// Called under the admission lease.
-    async fn make_room(&self, need: crate::scheduler::Need, own: Option<&str>) -> Result<(), &'static str> {
+    async fn settle(&self, need: &crate::scheduler::Need, priority: crate::admission::Priority, lanes: &crate::admission::Lanes, own: Option<&str>) -> Result<(), &'static str> {
         if let Some(pool) = &self.managed {
             if pool.recovery_required() {
                 return Err("resource_recovery_required");
@@ -398,44 +682,175 @@ impl Gateway {
             pool.release_catalog().await?;
         }
         let store = crate::benchmark::Store::load(&self.config.state_dir);
-        let deadline = std::time::Instant::now() + Duration::from_secs(self.config.queue_timeout_seconds);
-        loop {
-            let mut residents = self.residents(&store).await;
+        for _ in 0..32 {
+            let mut residents = self.residents(&store, priority, &need.unit, None).await;
             residents.retain(|(r, _)| Some(r.unit.as_str()) != own);
-            let list: Vec<_> = residents.iter().map(|(r, _)| r.clone()).collect();
-            match crate::scheduler::plan(&need, &list, &live_free().await) {
-                crate::scheduler::Plan::Ready | crate::scheduler::Plan::Load => return Ok(()),
-                crate::scheduler::Plan::Evict(units) => {
-                    for (r, stop) in &residents {
-                        if !units.contains(&r.unit) {
-                            continue;
-                        }
-                        match stop {
-                            Stop::Native(n) => self.native(*n).evict().await?,
-                            Stop::Image => self.image_runtime.evict().await?,
-                            Stop::Ollama(device) => {
-                                if let Some(pool) = &self.managed {
-                                    pool.stop_device(device).await?;
-                                }
-                            }
-                        }
-                    }
+            for (r, _) in &mut residents {
+                if r.device.as_deref().is_some_and(|d| !lanes.touches(d)) {
+                    r.busy = true;
                 }
-                crate::scheduler::Plan::Wait => {
-                    if std::time::Instant::now() > deadline {
-                        return Err("scheduler_wait_timeout");
+            }
+            let list: Vec<_> = residents.iter().map(|(r, _)| r.clone()).collect();
+            let crate::scheduler::Plan::Evict(units) = crate::scheduler::plan(need, &list, &self.free_now().await) else {
+                return Ok(());
+            };
+            for (r, stop) in &residents {
+                if !units.contains(&r.unit) {
+                    continue;
+                }
+                match stop {
+                    Stop::Native(n) => self.native(*n).evict().await?,
+                    Stop::Image => self.image_runtime.evict().await?,
+                    Stop::Ollama(device) => {
+                        if let Some(pool) = &self.managed {
+                            pool.stop_device(device).await?;
+                        }
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
         }
+        Ok(())
     }
 
-    /// The scheduler's view of a native model about to run.
-    fn native_need(&self, native: Native, workflow: Option<&str>) -> Option<crate::scheduler::Need> {
-        let (unit, model, device, launch) = self.native_identity(native, workflow)?;
+    /// A load under way for the lease `id` (until `loaded`).
+    fn loading(&self, id: u64, need: &crate::scheduler::Need, free: &crate::scheduler::Free) {
+        let Some(footprint) = need.footprint else { return };
+        let vram_then = free.vram.iter().find(|(d, _)| d.eq_ignore_ascii_case(&need.device)).map_or(0, |(_, f)| *f);
+        if let Ok(mut l) = self.loading.lock() {
+            l.push((id, Loading { device: need.device.clone(), footprint, vram_then, ram_then: free.ram }));
+        }
+    }
+    fn loaded(&self, id: u64) {
+        if let Ok(mut l) = self.loading.lock() {
+            l.retain(|(i, _)| *i != id);
+        }
+    }
+
+    /// Whether `unit` is protected against a request of `priority`.
+    fn protected(&self, unit: &str, priority: crate::admission::Priority) -> bool {
+        let Ok(mut p) = self.protection.lock() else { return false };
+        let now = std::time::Instant::now();
+        p.retain(|_, g| g.active > 0 || g.until.is_some_and(|u| u > now));
+        p.get(unit).is_some_and(|g| g.priority >= priority)
+    }
+    /// `units` protected while a request runs.
+    fn hold(&self, units: &[String], priority: crate::admission::Priority) {
+        if let Ok(mut p) = self.protection.lock() {
+            for u in units {
+                let g = p.entry(u.clone()).or_insert(Guard { active: 0, until: None, priority });
+                g.active += 1;
+                g.priority = g.priority.max(priority);
+            }
+        }
+    }
+    /// The request holding `units` ended: they get a window.
+    fn unhold(&self, units: &[String], priority: crate::admission::Priority) {
+        if let Ok(mut p) = self.protection.lock() {
+            for u in units {
+                if let Some(g) = p.get_mut(u) {
+                    g.active = g.active.saturating_sub(1);
+                }
+            }
+        }
+        for u in units {
+            self.window(u, priority, Duration::from_secs(self.config.tool_window_seconds));
+        }
+    }
+    /// `unit` protected for `length` from now.
+    fn window(&self, unit: &str, priority: crate::admission::Priority, length: Duration) {
+        if length.is_zero() {
+            return;
+        }
+        if let Ok(mut p) = self.protection.lock() {
+            let until = std::time::Instant::now() + length;
+            let g = p.entry(unit.to_owned()).or_insert(Guard { active: 0, until: None, priority });
+            g.until = Some(g.until.map_or(until, |u| u.max(until)));
+            g.priority = g.priority.max(priority);
+        }
+    }
+    /// Ends `unit`'s window (a grace that turned out not needed).
+    fn unwindow(&self, unit: &str) {
+        if let Ok(mut p) = self.protection.lock()
+            && let Some(g) = p.get_mut(unit)
+        {
+            g.until = None;
+        }
+        self.admission.wake();
+    }
+    /// Ends the windows of the models named (a courtesy: running requests keep theirs).
+    pub fn release(&self, names: &[String]) {
+        let units: Vec<String> = names.iter().filter_map(|n| self.unit_named(n)).collect();
+        if let Ok(mut p) = self.protection.lock() {
+            for u in &units {
+                if let Some(g) = p.get_mut(u) {
+                    g.until = None;
+                }
+            }
+        }
+        self.admission.wake();
+    }
+    /// The scheduler's name for a model a client names.
+    fn unit_named(&self, name: &str) -> Option<String> {
+        if let Some(n) = self.native_named(name) {
+            return self.native_identity(n, None).map(|(unit, ..)| unit);
+        }
+        self.config.vectorize.as_ref().filter(|v| v.workflows.contains_key(name)).map(|_| format!("vectorize:{name}"))
+    }
+
+    /// Reloads `native` ahead on its configured GPU (a `keep_loaded` model not loaded: needed
+    /// again soon), as soon as what is in the way there is idle and unprotected against
+    /// `priority`; best effort, once per model at a time.
+    fn reload_ahead(self: &Arc<Self>, native: Native, priority: crate::admission::Priority) {
+        let Some((unit, ..)) = self.native_identity(native, None) else { return };
+        if self.native(native).resident() || self.native(native).busy() {
+            return;
+        }
+        if !self.reloading.lock().map(|mut r| r.insert(unit.clone())).unwrap_or(false) {
+            return;
+        }
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            let placed = gateway
+                .admission
+                .acquire_placed(priority, |view| {
+                    let g = gateway.clone();
+                    async move { g.place_native(native, None, priority, &[], &view, true).await }
+                })
+                .await;
+            if let Ok((mut lease, placement)) = placed
+                && !placement.ready
+                && lease.dispatched().is_ok()
+                && gateway.settle(&placement.need, priority, &placement.lanes, None).await.is_ok()
+            {
+                gateway.loading(lease.id(), &placement.need, &gateway.free_now().await);
+                let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+                let drain = async { while receiver.recv().await.is_some() {} };
+                let (settled, ()) = tokio::join!(gateway.native(native).run(&placement.launch, crate::native_text::preload(), sender), drain);
+                gateway.loaded(lease.id());
+                if settled {
+                    lease.complete();
+                }
+            }
+            if let Ok(mut r) = gateway.reloading.lock() {
+                r.remove(&unit);
+            }
+        });
+    }
+
+    /// Whether a request needing every GPU (`need`: of unknown memory) may start: nothing
+    /// protected against `priority` is in its way. `own`: a resident the caller manages.
+    async fn place_all(&self, need: &crate::scheduler::Need, priority: crate::admission::Priority, own: Option<&str>, view: &crate::admission::View) -> crate::admission::Attempt<()> {
+        use crate::admission::{Attempt, Lanes};
+        if !(view.held.is_empty() && view.reserved.is_empty()) {
+            return Attempt::Wait(Lanes::All);
+        }
         let store = crate::benchmark::Store::load(&self.config.state_dir);
-        Some(crate::scheduler::Need { unit, footprint: measured(&store, &model, &device, Some(&launch)), device })
+        let residents: Vec<_> = self.residents(&store, priority, &need.unit, None).await.into_iter().map(|(r, _)| r).filter(|r| Some(r.unit.as_str()) != own).collect();
+        if crate::scheduler::plan(need, &residents, &self.free_now().await) == crate::scheduler::Plan::Wait {
+            Attempt::Wait(Lanes::All)
+        } else {
+            Attempt::Go(Lanes::All, ())
+        }
     }
 
     pub fn compatibility(self: &Arc<Self>) -> Router {
@@ -448,6 +863,7 @@ impl Gateway {
             .route(kuno_protocol::VECTORIZE_PATH, post(vectorize_image))
             .route("/kuno/v1/audio/transcriptions", post(transcribe_audio))
             .route("/kuno/v1/audio/speech", post(speak_audio))
+            .route(RELEASE_PATH, post(release_models))
             .layer(middleware::from_fn(inference_guard));
         images
             .fallback(compatibility_fallback)
@@ -612,6 +1028,13 @@ async fn capabilities(State(gateway): State<Arc<Gateway>>) -> Response {
             videos: Some(discovery.videos),
             audio: Some(audio_capabilities(&gateway).await),
             vectorize: Some(vectorize_capabilities(&gateway)),
+            scheduling: Some(kuno_protocol::SchedulingCapabilities {
+                keep_loaded: true,
+                release: true,
+                release_path: RELEASE_PATH.into(),
+                priority: true,
+                tool_window_seconds: gateway.config.tool_window_seconds,
+            }),
         }),
     )
         .into_response()
@@ -977,8 +1400,20 @@ async fn generate_image(State(gateway): State<Arc<Gateway>>, request: Request) -
         };
         return error(status, code);
     }
-    let mut lease = match gateway.admission.acquire().await {
-        Ok(lease) => lease,
+    // Every GPU, once nothing protected is in the way (a picture's memory is not measured
+    // yet: everything else stops, as before the scheduler, but Ollama's workers on other GPUs).
+    let need = crate::scheduler::Need { unit: "image:load".into(), device: config.pci_address.clone(), footprint: None };
+    let place = gateway.clone();
+    let placed_need = need.clone();
+    let mut lease = match gateway
+        .admission
+        .acquire_placed(crate::admission::Priority::Normal, move |view| {
+            let (g, need) = (place.clone(), placed_need.clone());
+            async move { g.place_all(&need, crate::admission::Priority::Normal, Some("image"), &view).await }
+        })
+        .await
+    {
+        Ok((lease, ())) => lease,
         Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
     };
     let (previews, stream_previews) = tokio::sync::watch::channel(None);
@@ -997,10 +1432,7 @@ async fn generate_image(State(gateway): State<Arc<Gateway>>, request: Request) -
                 .managed
                 .as_ref()
                 .ok_or("image_requires_managed_pool")?;
-            // Every other model off the GPUs but Ollama's workers on other GPUs (a picture's
-            // memory is not measured yet: as before the scheduler).
-            let need = crate::scheduler::Need { unit: "image:load".into(), device: config.pci_address.clone(), footprint: None };
-            gateway.make_room(need, Some("image")).await?;
+            gateway.settle(&need, crate::admission::Priority::Normal, &crate::admission::Lanes::All, Some("image")).await?;
             let executable = std::env::current_exe().map_err(|_| "executable_unavailable")?;
             let finished = gateway
                 .image_runtime
@@ -1125,8 +1557,20 @@ async fn generate_video(State(gateway): State<Arc<Gateway>>, request: Request) -
         audio: recipe.audio,
         steps: recipe.steps(),
     };
-    let mut lease = match gateway.admission.acquire().await {
-        Ok(lease) => lease,
+    // Every GPU, once nothing protected is in the way (a picture's memory is not measured
+    // yet: everything else stops, as before the scheduler, but Ollama's workers on other GPUs).
+    let need = crate::scheduler::Need { unit: "image:load".into(), device: config.pci_address.clone(), footprint: None };
+    let place = gateway.clone();
+    let placed_need = need.clone();
+    let mut lease = match gateway
+        .admission
+        .acquire_placed(crate::admission::Priority::Normal, move |view| {
+            let (g, need) = (place.clone(), placed_need.clone());
+            async move { g.place_all(&need, crate::admission::Priority::Normal, Some("image"), &view).await }
+        })
+        .await
+    {
+        Ok((lease, ())) => lease,
         Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
     };
     let (previews, stream_previews) = tokio::sync::watch::channel(None);
@@ -1144,10 +1588,7 @@ async fn generate_video(State(gateway): State<Arc<Gateway>>, request: Request) -
                 .managed
                 .as_ref()
                 .ok_or("image_requires_managed_pool")?;
-            // Every other model off the GPUs but Ollama's workers on other GPUs (a picture's
-            // memory is not measured yet: as before the scheduler).
-            let need = crate::scheduler::Need { unit: "image:load".into(), device: config.pci_address.clone(), footprint: None };
-            gateway.make_room(need, Some("image")).await?;
+            gateway.settle(&need, crate::admission::Priority::Normal, &crate::admission::Lanes::All, Some("image")).await?;
             let executable = std::env::current_exe().map_err(|_| "executable_unavailable")?;
             let job = crate::image_residency::Job::Video(recipe, progress);
             let finished = gateway
@@ -1444,7 +1885,10 @@ async fn proxy(State(gateway): State<Arc<Gateway>>, request: Request) -> Respons
             Err(code) => error(StatusCode::SERVICE_UNAVAILABLE, code),
         };
     }
-    let lease = if class != RequestClass::Metadata {
+    // Requests that may name a native model are admitted once read (`forward`): the
+    // scheduler places those on a GPU instead of every GPU.
+    let deferred = gateway.natives_configured() && NATIVE_PATHS.contains(&request.uri().path());
+    let lease = if class != RequestClass::Metadata && !deferred {
         match gateway.admission.acquire().await {
             Ok(lease) => Some(lease),
             Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
@@ -1468,29 +1912,10 @@ async fn forward(
     mut lease: Option<Lease>,
 ) -> Response {
     let (mut parts, mut body) = request.into_parts();
+    let mut priority = crate::admission::Priority::Normal;
     // (Any native model: Kuno's own, or one taken over from Ollama.)
-    if !gateway.config.native_text.is_empty()
-        || gateway.config.glm.is_some()
-        || !gateway.takeover.is_empty()
-    {
-        if matches!(
-            parts.uri.path(),
-            "/api/chat"
-                | "/api/generate"
-                | "/api/embed"
-                | "/api/embeddings"
-                | "/api/show"
-                | "/api/create"
-                | "/api/delete"
-                | "/api/pull"
-                | "/api/push"
-                | "/api/copy"
-                | "/v1/chat/completions"
-                | "/v1/completions"
-                | "/v1/embeddings"
-                | "/v1/responses"
-                | "/v1/messages"
-        ) {
+    if gateway.natives_configured() {
+        if NATIVE_PATHS.contains(&parts.uri.path()) {
             let bytes = match tokio::time::timeout(
                 Duration::from_secs(300),
                 axum::body::to_bytes(body, 64 * 1024 * 1024),
@@ -1501,6 +1926,7 @@ async fn forward(
                 _ => return error(StatusCode::BAD_REQUEST, "native_request_body_unavailable"),
             };
             if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                priority = crate::admission::Priority::parse(value.get("priority")).unwrap_or_default();
                 let named = ["model", "name", "source", "destination"]
                     .iter()
                     .find_map(|key| {
@@ -1536,11 +1962,29 @@ async fn forward(
                         };
                         return Json(show.unwrap_or_default()).into_response();
                     }
-                    return native_inference(gateway, value, parts.uri.path(), lease, native).await;
+                    drop(lease);
+                    return native_inference(gateway, value, parts.uri.path(), native).await;
                 }
                 crate::native_text::scrub_json(&mut value);
             }
             body = Body::from(bytes);
+        }
+        // Not a native model's: every GPU, once no native model protected against it is in
+        // the way (Ollama's memory is not known to the scheduler).
+        if lease.is_none() && class != RequestClass::Metadata {
+            let need = crate::scheduler::Need { unit: "ollama:request".into(), device: String::new(), footprint: None };
+            let place = gateway.clone();
+            match gateway
+                .admission
+                .acquire_placed(priority, move |view| {
+                    let (g, need) = (place.clone(), need.clone());
+                    async move { g.place_all(&need, priority, None, &view).await }
+                })
+                .await
+            {
+                Ok((l, ())) => lease = Some(l),
+                Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
+            }
         }
         if class != RequestClass::Metadata
             && let Err(code) = gateway.evict_native_text().await
@@ -2047,6 +2491,23 @@ fn vectorize_capabilities(gateway: &Gateway) -> kuno_protocol::VectorizeCapabili
     }
 }
 
+/// `POST /kuno/v1/models/release {"models": [...]}`: their protection windows end now (a
+/// courtesy, e.g. before a long tool runs). Never interrupts or unloads anything itself.
+async fn release_models(State(gateway): State<Arc<Gateway>>, body: axum::body::Bytes) -> Response {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return error(StatusCode::BAD_REQUEST, "release_request_invalid");
+    };
+    let Some(models) = value.get("models").and_then(serde_json::Value::as_array) else {
+        return error(StatusCode::BAD_REQUEST, "release_request_invalid");
+    };
+    let names: Vec<String> = models.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect();
+    if names.len() != models.len() || names.len() > 64 {
+        return error(StatusCode::BAD_REQUEST, "release_request_invalid");
+    }
+    gateway.release(&names);
+    Json(serde_json::json!({"released": names})).into_response()
+}
+
 /// Picture to SVG: validated and the picture's place on the canvas found before admission,
 /// then (the other models off the GPU) the worker writes the SVG, streamed as NDJSON:
 /// `started` (canvas and content box), `text` pieces, then one `result` (the whole SVG) or
@@ -2096,10 +2557,9 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
     let Some(model) = gateway.config.vectorize.as_ref().and_then(|c| c.workflows.get(workflow.id)) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "vectorize_not_configured");
     };
-    let launch = match model.launch(workflow) {
-        Ok(l) => l,
-        Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
-    };
+    if let Err(code) = model.launch(workflow) {
+        return error(StatusCode::SERVICE_UNAVAILABLE, code);
+    }
     let seed = body.seed.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
     });
@@ -2115,33 +2575,37 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
         continuation: false,
         images: vec![picture],
     };
-    let mut lease = match gateway.admission.acquire().await {
-        Ok(lease) => lease,
+    let priority = match crate::admission::Priority::parse(body.priority.as_ref().map(|p| serde_json::Value::String(p.clone())).as_ref()) {
+        Ok(p) => p,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    let admitted = match admit_native(&gateway, Native::Vectorize, Some(workflow.id), priority, &body.keep_loaded.clone().unwrap_or_default(), &body.release.clone().unwrap_or_default()).await {
+        Ok(a) => a,
         Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
     };
-    let Some(need) = gateway.native_need(Native::Vectorize, Some(workflow.id)) else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "vectorize_unavailable");
-    };
-    if let Err(code) = gateway.make_room(need, None).await {
-        return error(StatusCode::SERVICE_UNAVAILABLE, code);
-    }
+    // Its launch on the GPU it was placed on.
+    let launch = admitted.placement.launch.clone();
     // A worker holding another workflow's model is replaced.
     let loaded = gateway.vectorize_loaded.lock().map(|l| l.clone()).unwrap_or_default();
     if loaded.as_deref() != Some(workflow.id) {
         if let Err(code) = gateway.vectorize_runtime.evict().await {
+            admitted.ended(&gateway);
             return error(StatusCode::SERVICE_UNAVAILABLE, code);
         }
         if let Ok(mut l) = gateway.vectorize_loaded.lock() {
             *l = Some(workflow.id.to_owned());
         }
     }
-    if let Err(code) = lease.dispatched() {
+    let mut admitted = admitted;
+    if let Err(code) = admitted.lease.dispatched() {
+        admitted.ended(&gateway);
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     }
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
     let task_gateway = gateway.clone();
     tokio::spawn(async move {
         let settled = task_gateway.vectorize_runtime.run_with(&launch, request, sender, true).await;
+        admitted.ended(&task_gateway);
         // Stopped after a few idle minutes (its memory back to language models).
         let seen = task_gateway.vectorize_runtime.uses();
         let idle = task_gateway.clone();
@@ -2150,7 +2614,7 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
             let _ = idle.vectorize_runtime.evict_if_idle(seen).await;
         });
         if settled {
-            lease.complete();
+            admitted.lease.complete();
         }
     });
     let canvas = workflow.canvas;
@@ -2213,10 +2677,18 @@ async fn native_inference(
     gateway: Arc<Gateway>,
     value: serde_json::Value,
     path: &str,
-    mut lease: Option<Lease>,
     native: Native,
 ) -> Response {
     let mut value = value;
+    // The scheduler's fields (Kuno's; Ollama ignores them).
+    let priority = match crate::admission::Priority::parse(value.get("priority")) {
+        Ok(p) => p,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+    };
+    let names = |key: &str| -> Vec<String> {
+        value.get(key).and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    };
+    let (keep, release) = (names("keep_loaded"), names("release"));
     let format = match native {
         // (The enrolled model's format: Qwen3.8 Flash Next's or Qwen4's.)
         Native::Text(i) => gateway.config.native_text[i].format(),
@@ -2273,19 +2745,18 @@ async fn native_inference(
     };
     let chat = prepared.chat;
     let stream = prepared.stream;
-    // Room for it: what is in the way stopped (the scheduler).
-    let Some(need) = gateway.native_need(native, None) else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "native_text_unavailable");
-    };
-    if let Err(code) = gateway.make_room(need, None).await {
-        return error(StatusCode::SERVICE_UNAVAILABLE, code);
-    }
-    if let Some(lease) = &mut lease
-        && let Err(code) = lease.dispatched()
-    {
-        return error(StatusCode::SERVICE_UNAVAILABLE, code);
-    }
+    let _ = launch;
+    // An unload (`keep_alive: 0` and nothing to answer): every GPU, then it stops.
     let Some(request) = prepared.request else {
+        let mut lease = match gateway.admission.acquire_all(priority).await {
+            Ok(lease) => Some(lease),
+            Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
+        };
+        if let Some(lease) = &mut lease
+            && let Err(code) = lease.dispatched()
+        {
+            return error(StatusCode::SERVICE_UNAVAILABLE, code);
+        }
         let result = gateway.native(native).evict().await;
         // evict only returns after wait/reap; a live process retains uncertainty.
         if result != Err("native_worker_reap_failed")
@@ -2303,10 +2774,23 @@ async fn native_inference(
             Err(code) => error(StatusCode::SERVICE_UNAVAILABLE, code),
         };
     };
+    // Placed (where it is loaded, or where it fits: the scheduler), what was in the way stopped.
+    let mut admitted = match admit_native(&gateway, native, None, priority, &keep, &release).await {
+        Ok(a) => a,
+        Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
+    };
+    if let Err(code) = admitted.lease.dispatched() {
+        admitted.ended(&gateway);
+        return error(StatusCode::SERVICE_UNAVAILABLE, code);
+    }
+    let launch = admitted.placement.launch.clone();
+    // How the reply ended decides the model's window (a tool call: protected a few seconds).
+    let ending = Arc::new(Ending::new(admitted.placement.need.unit.clone(), priority));
     let preload = request.outputs == 0;
     let mut output = prepared.output;
     let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
     let task_gateway = gateway.clone();
+    let task_ending = ending.clone();
     tokio::spawn(async move {
         let runtime = task_gateway.native(native);
         let settled = match fallback {
@@ -2376,11 +2860,12 @@ async fn native_inference(
                 let _ = idle.glm_runtime.evict_if_idle(seen).await;
             });
         }
-        if settled
-            && closed != Err("native_worker_reap_failed")
-            && let Some(lease) = &mut lease
-        {
-            lease.complete();
+        admitted.ended(&task_gateway);
+        if prepared.keep_alive {
+            task_ending.task_done(&task_gateway);
+        }
+        if settled && closed != Err("native_worker_reap_failed") {
+            admitted.lease.complete();
         }
     });
     if !stream {
@@ -2404,6 +2889,7 @@ async fn native_inference(
                         Ok(delta) => collected.push(delta),
                         Err(code) => return error(StatusCode::BAD_GATEWAY, code),
                     }
+                    ending.decided(&gateway, output.called());
                     let mut v =
                         crate::native_text::chunk(&model, chat, &collected.content, Some(&metrics));
                     collected.annotate(&mut v, chat);
@@ -2428,9 +2914,12 @@ async fn native_inference(
         Some(event) => event,
         None => return error(StatusCode::BAD_GATEWAY, "native_worker_response_incomplete"),
     };
+    let stream_gateway = gateway.clone();
     let events = futures_util::stream::unfold(
         (receiver, model, Some(first), output, false),
-        move |(mut receiver, model, mut first, mut output, mut terminal)| async move {
+        move |(mut receiver, model, mut first, mut output, mut terminal)| {
+        let (gateway, ending) = (stream_gateway.clone(), ending.clone());
+        async move {
             if terminal {
                 return None;
             }
@@ -2462,7 +2951,9 @@ async fn native_inference(
                     },
                     crate::native_text::Event::Done(metrics) => {
                         terminal = true;
-                        match output.feed("", true) {
+                        let fed = output.feed("", true);
+                        ending.decided(&gateway, output.called());
+                        match fed {
                             Ok(mut delta) => {
                                 let mut v = crate::native_text::chunk(
                                     &model,
@@ -2492,7 +2983,7 @@ async fn native_inference(
                 Ok::<_, std::convert::Infallible>(encoded),
                 (receiver, model, first, output, terminal),
             ))
-        },
+        }},
     );
     (
         [

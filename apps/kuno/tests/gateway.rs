@@ -93,6 +93,7 @@ impl Fixture {
             stream_idle_timeout_seconds,
             response_header_timeout_seconds,
             queue_timeout_seconds: 1,
+            tool_window_seconds: 5,
             managed,
             image,
             native_text: Vec::new(),

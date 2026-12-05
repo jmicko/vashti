@@ -113,7 +113,7 @@ pub struct Prepared {
     pub keep_alive: bool,
     pub(crate) output: crate::native_chat::Output,
 }
-fn preload() -> wire::Generate {
+pub(crate) fn preload() -> wire::Generate {
     wire::Generate {
         prompt: Zeroizing::new(Vec::new()),
         outputs: 0,
@@ -560,8 +560,14 @@ pub struct Runtime {
     uses: AtomicU64,
     /// When the last request ended (for the scheduler: what to stop first).
     last: std::sync::Mutex<Option<Instant>>,
+    /// The GPU (PCI address) its worker was started on.
+    device: std::sync::Mutex<Option<String>>,
 }
 impl Runtime {
+    /// The GPU its worker runs on (when it has one).
+    pub fn device(&self) -> Option<String> {
+        self.device.lock().ok()?.clone()
+    }
     /// Seconds since the last request ended (0 before any).
     pub fn idle_s(&self) -> f64 {
         self.last.lock().ok().and_then(|l| *l).map_or(0.0, |t| t.elapsed().as_secs_f64())
@@ -648,6 +654,9 @@ impl Runtime {
         let _ended = Ended(&self.last);
         let result = async {
             if state.is_none() {
+                if let Ok(mut d) = self.device.lock() {
+                    *d = launch.args.get(2).and_then(|a| a.to_str()).map(str::to_owned);
+                }
                 *state = Some(start(launch, &[]).await?);
             }
             let worker = state.as_mut().ok_or("native_worker_unavailable")?;

@@ -37,6 +37,15 @@ pub struct VectorizeRequest {
     /// At least 1; at most the workflow's `max_outputs` (default its `default_outputs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Scheduling (`Capabilities::scheduling`): `"low" | "normal" | "high"`; absent: normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    /// Models to keep loaded while this runs and for the window after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_loaded: Option<Vec<String>>,
+    /// Models whose protection window ends now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Vec<String>>,
 }
 
 impl VectorizeRequest {
@@ -127,6 +136,9 @@ mod tests {
             top_k: None,
             min_p: None,
             max_tokens: None,
+            priority: None,
+            keep_loaded: None,
+            release: None,
         }
     }
 

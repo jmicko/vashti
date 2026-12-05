@@ -19,6 +19,56 @@ Kuno, and the reverse. All releases so far were betas; this applies going forwar
 - Host install labels (`v19`, `v20`) only name installs on this host; they are not
   releases.
 
+**Kuno scheduler: models share GPUs; requests may name a priority, models to keep loaded,
+and models to release (2026-12-05). Built on branch `claude/scheduler` (design:
+`docs/kuno-scheduler.md`); not installed yet. Vashti handoff; everything here is optional
+for Vashti.**
+
+Kuno side (no change needed for Vashti to keep working: the routes and responses are
+Ollama's as before):
+- **Loading.** Kuno no longer stops every model to load another. A model the benchmark
+  (`kuno benchmark`) measured on a GPU loads beside what is there when it fits, else the
+  loaded models cheapest to lose go first. Requests whose models are on different GPUs run
+  at the same time (each GPU runs one request at a time). A model not measured yet, a
+  picture, video and anything forwarded to Ollama still take every GPU, as before.
+- **Companions on the RTX 3060.** When the model a request needs would have to stop a
+  protected model (below) on the B70, Kuno runs it on another GPU it was verified on, if
+  any (today: Llama 3.1 8B, Crimson Cafe 12B, Unlimited-SVG fit the 3060).
+- **Tool-call window.** A reply that ends in a tool call keeps its model protected for
+  `tool_window_seconds` (5) so the tool's answer finds it loaded; a reply that ends
+  otherwise gets no window. Kuno never reads tool calls to guess plans beyond that.
+- **Discovery:** `/kuno/v1/capabilities` has
+  `scheduling: {"keep_loaded": true, "release": true, "release_path": "/kuno/v1/models/release", "priority": true, "tool_window_seconds": 5}`.
+  Absent: an older Kuno. Send the fields below only when it is present: an older Kuno's
+  vectorize route rejects unknown fields (`400 vectorize_request_invalid`).
+- **Request fields** on `/api/chat`, `/api/generate`, the OpenAI chat/completion routes and
+  `/kuno/v1/images/vectorize`:
+  - `priority`: `"low" | "normal" | "high"` (absent: normal). Waiting requests go highest
+    first; protection holds only against the same or lower priority. (Pausing a lower
+    request for a higher one is the next phase; today a higher one does not wait for
+    protection but does wait for a running request.)
+  - `keep_loaded: [model, ...]`: protected while this request runs and for the window
+    after it. A named model that is not loaded is reloaded ahead on its own GPU, and this
+    request is placed elsewhere if it can be.
+  - `release: [model, ...]`: those windows end now (a courtesy).
+  - Any other value of `priority` is `400 priority_invalid`.
+- **`POST /kuno/v1/models/release {"models": [...]}`** (keyless, like inference): ends the
+  windows of those models; it never interrupts or unloads anything. Answer:
+  `{"released": [...]}`.
+
+Vashti side (Codex; suggested, each independent):
+1. Read `scheduling` from capabilities; send the fields only when it is present.
+2. `priority: "high"` on requests made for a person's message; `"low"` for background
+   work with no deadline; nothing (normal) otherwise.
+3. When a chat model's tool runs another model (an image, a vectorize, another chat model),
+   send `keep_loaded: [<chat model>]` on that request, so the chat model stays loaded (or
+   reloads while the tool runs) for its next turn.
+4. Before a tool known to run long (a timer, a long render), `POST release_path` with the
+   chat model, so others need not wait out its window.
+5. Test: with Qwen4 loaded on the B70, a tool call followed by a vectorize request with
+   `keep_loaded: [Qwen4]` runs the vectorize on the 3060 and Qwen4's next turn starts
+   without a reload.
+
 **Kuno v21: Qwen4-35B-A3B joins Qwen3.8 Flash Next as a native text model (2026-12-04).
 Built and tested on branch `claude/qwen4`; not installed yet (that needs the user's approval).
 Vashti handoff.** Qwen3.8 Flash Next stays as it is; Qwen4 is an additional model. Kuno will
