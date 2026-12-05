@@ -29,7 +29,7 @@ fn diff(a: &[f32], b: &[f32]) -> f32 {
 fn main() {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let g = Gguf::open(&paths).expect("open");
-    let gpu = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
+    let gpu = Gpu::open(std::env::var("GPU_PCI").map(Select::Pci).unwrap_or(Select::Vendor(0x8086))).expect("gpu");
     let o = Ops::new(&gpu).unwrap();
     let mut seed = 0x9e3779b97f4a7c15u64;
     // hc: down (+inject) with activation, then hcup.

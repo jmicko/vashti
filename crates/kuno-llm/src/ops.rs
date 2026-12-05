@@ -141,7 +141,10 @@ impl Ops {
     /// overrides the 12 specialization constants (BLOCK_SIZE, BM, BN, BK, WM, WN, WMITER, TM,
     /// TN, TK, WARP, ALIGNED).
     pub fn mmc_kernel(&self, kind: u32) -> Option<(&'static Kernel, u32, u32)> {
-        if self.q.qmmc.is_none() || self.gpu.subgroup() != Some(16) {
+        // Intel's form (16-lane subgroups, 8-row half matrices: qmmc's) or, elsewhere, the
+        // 32-lane form on 16 x 16 x 16 half matrices (NVIDIA's).
+        let narrow = self.gpu.subgroup() == Some(16);
+        if !(if narrow { self.q.qmmc.is_some() } else { self.gpu.has_half16() && self.gpu.subgroup() == Some(32) }) {
             return None;
         }
         // The newer ggml's one quantized shader (format by specialization: MmTypeA, id 12).
@@ -149,13 +152,13 @@ impl Ops {
             return None;
         }
         let spv: &[u8] = include_bytes!("../shaders/ggml-spv/mmn_quant.spv");
-        let mut spec: Vec<u32> = std::env::var("KUNO_LLM_MMC_SPEC").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).filter(|v: &Vec<u32>| v.len() == 12).unwrap_or(vec![512, 128, 256, 32, 32, 32, 2, 8, 16, 16, 16, 1]);
+        let mut spec: Vec<u32> = std::env::var("KUNO_LLM_MMC_SPEC").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).filter(|v: &Vec<u32>| v.len() == 12).unwrap_or(if narrow { vec![512, 128, 256, 32, 32, 32, 2, 8, 16, 16, 16, 1] } else { vec![128, 128, 128, 32, 64, 64, 2, 16, 16, 16, 32, 1] });
         spec.push(kind);
         let mut map = self.mmc.lock().ok()?;
         if let Some(k) = map.get(&kind) {
             return Some((k, spec[1], spec[2]));
         }
-        let k = self.gpu.kernel_spec(spv, 3, 16, Some(16), &spec).ok()?;
+        let k = self.gpu.kernel_spec(spv, 3, 16, self.gpu.subgroup(), &spec).ok()?;
         let k: &'static Kernel = Box::leak(Box::new(k));
         map.insert(kind, k);
         Some((k, spec[1], spec[2]))
@@ -199,13 +202,16 @@ impl Ops {
             copy: k(include_bytes!("../shaders/copy.spv"), 2, 6)?,
             flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
             pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
-            flashd: gpu.kernel(include_bytes!("../shaders/flashd.spv"), 8, 15, Some(16))?,
-            flashd4: gpu.kernel(include_bytes!("../shaders/flashd4.spv"), 8, 15, Some(16))?,
+            // (Written for 16-lane subgroups; elsewhere its 16-lane-cluster form.)
+            flashd: if gpu.narrow() { gpu.kernel(include_bytes!("../shaders/flashd.spv"), 8, 15, Some(16))? } else { gpu.kernel(include_bytes!("../shaders/flashd_w.spv"), 8, 15, gpu.subgroup())? },
+            // (Written for 16-lane subgroups; elsewhere its 16-lane-cluster form.)
+            flashd4: if gpu.narrow() { gpu.kernel(include_bytes!("../shaders/flashd4.spv"), 8, 15, Some(16))? } else { gpu.kernel(include_bytes!("../shaders/flashd4_w.spv"), 8, 15, gpu.subgroup())? },
             counters: quant::upload(gpu, &[0u8; 4096])?,
             tohalf: k(include_bytes!("../shaders/tohalf.spv"), 2, 6)?,
             layernorm: k(include_bytes!("../shaders/layernorm.spv"), 4, 2)?,
             ropev: k(include_bytes!("../shaders/ropev.spv"), 2, 6)?,
-            gdn2: gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))?,
+            // (Written for 16-lane subgroups; elsewhere its 16-lane-cluster form.)
+            gdn2: if gpu.narrow() { gpu.kernel(include_bytes!("../shaders/gdn2.spv"), 6, 8, Some(16))? } else { gpu.kernel(include_bytes!("../shaders/gdn2_w.spv"), 6, 8, gpu.subgroup())? },
             group: k(include_bytes!("../shaders/group.spv"), 3, 5)?,
             qmec: if gpu.has_half8() && gpu.subgroup() == Some(16) {
                 Some(gpu.kernel(include_bytes!("../shaders/qmec.spv"), 7, 14, Some(16))?)

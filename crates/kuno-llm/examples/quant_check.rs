@@ -7,7 +7,7 @@ use kuno_llm::{Gguf, quant};
 fn main() {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let g = Gguf::open(&paths).expect("open");
-    let gpu = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
+    let gpu = Gpu::open(std::env::var("GPU_PCI").map(Select::Pci).unwrap_or(Select::Vendor(0x8086))).expect("gpu");
     let k = quant::Kernels::new(&gpu).expect("kernels");
     let ops = kuno_llm::ops::Ops::new(&gpu).expect("ops");
     let mut seen = std::collections::BTreeSet::new();

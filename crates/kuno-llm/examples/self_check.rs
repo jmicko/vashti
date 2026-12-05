@@ -1,6 +1,6 @@
 //! The language engine's startup driver check, with its margin (worst error / allowed).
 fn main() {
-    let gpu = kuno_image::engine::gpu::Gpu::open(kuno_image::engine::gpu::Select::Vendor(0x8086)).expect("gpu");
+    let gpu = kuno_image::engine::gpu::Gpu::open(std::env::var("GPU_PCI").map(kuno_image::engine::gpu::Select::Pci).unwrap_or(kuno_image::engine::gpu::Select::Vendor(0x8086))).expect("gpu");
     let ops = kuno_llm::ops::Ops::new(&gpu).expect("ops");
     let t = std::time::Instant::now();
     let m = kuno_llm::self_check::measure(&gpu, &ops).expect("check");

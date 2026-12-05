@@ -6,6 +6,18 @@
 // snap: the state after each token but the last also to snaps[t].
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
+// Subgroups of 16 lanes (Intel). With WIDE (devices without 16-lane subgroups, e.g. NVIDIA's
+// 32): 16-lane clusters of the invocation index stand in for them.
+#ifdef WIDE
+#extension GL_KHR_shader_subgroup_clustered : require
+#define SG_ID (gl_LocalInvocationIndex / 16u)
+#define SG_LANE (gl_LocalInvocationIndex % 16u)
+#define SG_ADD(x) subgroupClusteredAdd(x, 16u)
+#else
+#define SG_ID gl_SubgroupID
+#define SG_LANE gl_SubgroupInvocationID
+#define SG_ADD(x) subgroupAdd(x)
+#endif
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer U { float u[]; };
 layout(set = 0, binding = 1) readonly buffer AB { float ab[]; };
@@ -22,7 +34,7 @@ shared float q[D], k[D];
 shared float red[16];
 void main() {
     uint h = gl_WorkGroupID.x, kh = h % p.key_heads;
-    uint col = gl_WorkGroupID.y * 16u + gl_SubgroupID, g = gl_SubgroupInvocationID;
+    uint col = gl_WorkGroupID.y * 16u + SG_ID, g = SG_LANE;
     uint lane = gl_LocalInvocationIndex;
     // This lane's 8 state values: rows 8g..8g+7 of column col.
     uint base = h * D * D + col;
@@ -34,8 +46,8 @@ void main() {
         float qv = 0.0, kv = 0.0;
         if (lane < D) qv = u[ub + kh * D + lane];
         else kv = u[ub + p.key_heads * D + kh * D + lane - D];
-        float sq = subgroupAdd(lane < D ? qv * qv : kv * kv);
-        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sq;
+        float sq = SG_ADD(lane < D ? qv * qv : kv * kv);
+        if (SG_LANE == 0u) red[SG_ID] = sq;
         barrier();
         float nq = 0.0, nk = 0.0;
         for (uint i = 0u; i < 8u; i++) { nq += red[i]; nk += red[8u + i]; }
@@ -49,14 +61,14 @@ void main() {
         float v = u[ub + 2u * p.key_heads * D + h * D + col];
         float pred = 0.0;
         for (uint i = 0u; i < 8u; i++) pred += s[i] * k[8u * g + i];
-        pred = subgroupAdd(pred);
+        pred = SG_ADD(pred);
         float delta = (v - pred * decay) * beta;
         float o = 0.0;
         for (uint i = 0u; i < 8u; i++) {
             s[i] = s[i] * decay + k[8u * g + i] * delta;
             o += s[i] * q[8u * g + i];
         }
-        o = subgroupAdd(o);
+        o = SG_ADD(o);
         if (g == 0u) raw[t * p.z_stride + h * D + col] = o;
         if (p.snap > 0u && t + 1u < p.tokens)
             for (uint i = 0u; i < 8u; i++) snaps[t * p.heads * D * D + base + (8u * g + i) * D] = s[i];

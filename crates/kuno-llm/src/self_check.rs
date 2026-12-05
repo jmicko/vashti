@@ -59,7 +59,7 @@ fn error(got: &[f32], want: &[f32]) -> f64 {
 
 /// Runs the check on `gpu` (`ops` made for it): Q8_0, Q4_K, Q6_K and IQ3_S products for one
 /// token, a few tokens, and a batch (cooperative matrices, and llama.cpp's kernels where the
-/// device has them).
+/// device has them), and one token's attention.
 pub fn self_check(gpu: &Gpu, ops: &Ops) -> Result<()> {
     if measure(gpu, ops)? <= 1.0 { Ok(()) } else { Err("gpu_driver_check_failed") }
 }
@@ -120,7 +120,64 @@ fn measure_with(gpu: &Gpu, ops: &Ops, corrupt: bool) -> Result<f64> {
             worst = f64::INFINITY;
         }
     }
+    // Both decode kernels: at most 4 query heads per kv head (flashd4), and 8 (flashd).
+    worst = worst.max(attention(gpu, ops, &mut noise, 8)?);
+    worst = worst.max(attention(gpu, ops, &mut noise, 4)?);
+    if worst.is_nan() {
+        worst = f64::INFINITY;
+    }
     Ok(worst)
+}
+
+/// An f16's bits for a value f16 holds exactly (multiples of 1/256 below 1 here).
+fn half(x: f32) -> u16 {
+    if x == 0.0 {
+        return 0;
+    }
+    let b = x.to_bits();
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    ((b >> 16) & 0x8000) as u16 | ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
+}
+
+/// One token's attention over a half-precision cache (the grouped decode kernel; 32 query
+/// heads of 128), against the CPU in f64: its error as a fraction of what it allows.
+fn attention(gpu: &Gpu, ops: &Ops, noise: &mut Noise, kv_heads: usize) -> Result<f64> {
+    let (heads, dim, n) = (32usize, 128usize, 100usize);
+    let exact = |noise: &mut Noise| (noise.unit() * 512.0).round() / 256.0;
+    let q: Vec<f32> = (0..3 * heads * dim).map(|_| noise.unit()).collect();
+    let k: Vec<f32> = (0..n * kv_heads * dim).map(|_| exact(noise)).collect();
+    let v: Vec<f32> = (0..n * kv_heads * dim).map(|_| exact(noise)).collect();
+    let cache = |x: &[f32]| -> Result<Buffer> {
+        let mut h: Vec<u16> = x.iter().map(|&x| half(x)).collect();
+        h.resize(h.len() + 4096, 0);
+        quant::upload(gpu, bytes_of(&h))
+    };
+    let (kb, vb) = (cache(&k)?, cache(&v)?);
+    let qb = quant::upload(gpu, bytes_of(&q))?;
+    let out = quant::upload(gpu, bytes_of(&vec![0f32; heads * dim]))?;
+    let part = quant::upload(gpu, bytes_of(&vec![0f32; heads * (n.div_ceil(16) + 1) * (dim + 2)]))?;
+    let mut p = Pass::new(ops);
+    p.flash_decode_q8(&qb, &kb, &vb, &part, &out, None, None, true, heads, kv_heads, dim, n, n.div_ceil(16) + 1);
+    p.run(gpu)?;
+    drop(p);
+    let readback = gpu.readback((heads * dim * 4) as u64)?;
+    let mut got = vec![0f32; heads * dim];
+    gpu.read_floats(&out, 0, &readback, &mut got)?;
+    let mut want = vec![0f32; heads * dim];
+    for h in 0..heads {
+        let kh = h / (heads / kv_heads);
+        let logits: Vec<f64> = (0..n)
+            .map(|t| (0..dim).map(|i| q[h * dim + i] as f64 * k[(t * kv_heads + kh) * dim + i] as f64).sum::<f64>() / (dim as f64).sqrt())
+            .collect();
+        let m = logits.iter().cloned().fold(f64::MIN, f64::max);
+        let w: Vec<f64> = logits.iter().map(|l| (l - m).exp()).collect();
+        let sum: f64 = w.iter().sum();
+        for i in 0..dim {
+            want[h * dim + i] = ((0..n).map(|t| w[t] * v[(t * kv_heads + kh) * dim + i] as f64).sum::<f64>() / sum) as f32;
+        }
+    }
+    // (A kernel run at the wrong subgroup width is off by tens of percent.)
+    Ok(error(&got, &want) / 1e-3)
 }
 
 #[cfg(test)]

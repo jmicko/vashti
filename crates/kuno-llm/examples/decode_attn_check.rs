@@ -29,7 +29,7 @@ fn unhalf(h: u16) -> f64 {
 }
 
 fn main() {
-    let gpu = Gpu::open(Select::Pci("0000:2d:00.0".into())).expect("gpu");
+    let gpu = Gpu::open(Select::Pci(std::env::var("GPU_PCI").unwrap_or("0000:2d:00.0".into()))).expect("gpu");
     let o = Ops::new(&gpu).unwrap();
     let (heads, kvh, dim) = (32usize, 8usize, 128usize);
     let mut seed = 7u64;

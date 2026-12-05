@@ -21,6 +21,19 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
+// Subgroups of 16 lanes (Intel). With WIDE (devices without 16-lane subgroups, e.g. NVIDIA's
+// 32): 16-lane clusters of the invocation index stand in for them.
+#ifdef WIDE
+#define SG_ID (gl_LocalInvocationIndex / 16u)
+#define SG_LANE (gl_LocalInvocationIndex % 16u)
+#define SG_ADD(x) subgroupClusteredAdd(x, 16u)
+#define SG_MAX(x) subgroupClusteredMax(x, 16u)
+#else
+#define SG_ID gl_SubgroupID
+#define SG_LANE gl_SubgroupInvocationID
+#define SG_ADD(x) subgroupAdd(x)
+#define SG_MAX(x) subgroupMax(x)
+#endif
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) buffer K { vec4 kc[]; };
@@ -101,7 +114,7 @@ void merge_head(uint h) {
 
 void grouped() {
     uint j = gl_LocalInvocationIndex, kh = gl_WorkGroupID.x, s = gl_WorkGroupID.y;
-    uint sg = gl_SubgroupID, sl = gl_SubgroupInvocationID;
+    uint sg = SG_ID, sl = SG_LANE;
     uint G = p.heads / p.kv_heads, dim = p.dim, d4 = dim / 4u, row = p.kv_heads * dim;
     uint sp = p.span == 0u ? 256u : p.span;
     uint start = s * sp, count = min(sp, p.n - start), cur = p.n - 1u, half_ = p.rot / 2u;
@@ -191,14 +204,14 @@ void grouped() {
         if (sg < G) {
             float m = gm[sg];
             for (uint pp = sl; pp < bc; pp += 16u) m = max(m, lg[sg * 256u + pp]);
-            m = subgroupMax(m);
+            m = SG_MAX(m);
             float l = 0.0;
             for (uint pp = sl; pp < bc; pp += 16u) {
                 float e = exp(lg[sg * 256u + pp] - m);
                 lg[sg * 256u + pp] = e;
                 l += e;
             }
-            l = subgroupAdd(l);
+            l = SG_ADD(l);
             if (sl == 0u) {
                 float scale = exp(gm[sg] - m);
                 hs[sg] = scale;

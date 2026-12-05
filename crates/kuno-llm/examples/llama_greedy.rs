@@ -18,7 +18,7 @@ fn main() {
         ids.insert(0, tok.bos_token_id());
     }
     let t0 = std::time::Instant::now();
-    let gpu = Gpu::open_copy(Select::Vendor(0x8086)).expect("gpu");
+    let gpu = Gpu::open_copy(std::env::var("GPU_PCI").map(Select::Pci).unwrap_or(Select::Vendor(0x8086))).expect("gpu");
     let mut m = kuno_llm::arch::llama::Llama::new(&g, gpu, ctx).expect("engine");
     eprintln!("loaded in {:.1}s; {:?}; prompt {} tokens", t0.elapsed().as_secs_f64(), m.dims, ids.len());
     // TOP: the prompt's next-token log-probabilities (top 5) and exit.
