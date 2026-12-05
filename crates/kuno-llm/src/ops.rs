@@ -23,6 +23,8 @@ pub struct Ops {
     pub hostlist: Kernel,
     /// flash.comp's batches on cooperative matrices (Xe2: subgroup 16; keys, values and
     /// probabilities as halves, sums f32: relative error ~5e-4, 4.3x faster at 6.5K tokens).
+    /// flash.comp over half caches (KV16), where flash2 is missing.
+    pub flash_h: Kernel,
     pub flash2: Option<Kernel>,
     pub flashd: Kernel,
     /// flashd for at most 4 query heads per kv head (phase 3 with less shared memory: more
@@ -201,6 +203,7 @@ impl Ops {
             rope: k(include_bytes!("../shaders/rope.spv"), 2, 8)?,
             copy: k(include_bytes!("../shaders/copy.spv"), 2, 6)?,
             flash: k(include_bytes!("../shaders/flash.spv"), 7, 11)?,
+            flash_h: k(include_bytes!("../shaders/flash_h.spv"), 7, 11)?,
             pool: k(include_bytes!("../shaders/pool.spv"), 4, 5)?,
             // (Written for 16-lane subgroups; elsewhere its 16-lane-cluster form.)
             flashd: if gpu.narrow() { gpu.kernel(include_bytes!("../shaders/flashd.spv"), 8, 15, Some(16))? } else { gpu.kernel(include_bytes!("../shaders/flashd_w.spv"), 8, 15, gpu.subgroup())? },
@@ -1025,7 +1028,7 @@ impl<'a> Pass<'a> {
         let tb = if blocked && sel.is_none() && g > 0 && 16 % g == 0 && std::env::var_os("KUNO_LLM_NO_FLASH_BLOCKS").is_none() { 16 / g } else { 1 };
         let (kernel, grid, two) = match (&self.o.flash2, wide) {
             (Some(k2), true) => (k2, [kv_heads as u32, tokens.div_ceil(tb) as u32, 1], true),
-            _ => (&self.o.flash, [heads as u32, tokens as u32, 1], false),
+            _ => (if kv16 { &self.o.flash_h } else { &self.o.flash }, [heads as u32, tokens as u32, 1], false),
         };
         let mut c = vec![
                 heads as u32,

@@ -21,13 +21,17 @@ fn main() {
         rows.extend_from_slice(&newline);
     }
     rows.extend_from_slice(&sep);
-    let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Vendor(0x8086)).unwrap();
+    let gpu = kuno_image::engine::gpu::Gpu::open_copy(std::env::var("GPU_PCI").map(kuno_image::engine::gpu::Select::Pci).unwrap_or(kuno_image::engine::gpu::Select::Vendor(0x8086))).unwrap();
     let t0 = std::time::Instant::now();
     let mut m = kuno_llm::arch::deepseek_ocr::DeepseekOcr::new(&g, gpu, 32768).unwrap();
     println!("load {:.2}s", t0.elapsed().as_secs_f64());
     m.set_image(rows).unwrap();
     let t0 = std::time::Instant::now();
-    m.prompt(&prompt).unwrap();
+    // PROMPT_CHUNK: the prompt in batches of this many tokens (1: as decode steps).
+    match std::env::var("PROMPT_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(c) => prompt.chunks(c).for_each(|b| m.forward(b).unwrap()),
+        None => m.prompt(&prompt).unwrap(),
+    }
     println!("prompt {} tokens {:.3}s", prompt.len(), t0.elapsed().as_secs_f64());
     // f32 CPU reference (ref_logits.py): per step the top two ids and logits.
     let f32_top: Vec<(u32, f32, u32, f32)> = std::fs::read_to_string(args.get(5).cloned().unwrap_or(format!("{dir}/f32_top.json")))

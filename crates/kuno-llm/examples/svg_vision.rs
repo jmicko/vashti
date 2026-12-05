@@ -21,7 +21,7 @@ fn main() {
     let runs: usize = args.get(3).map_or(1, |s| s.parse().unwrap());
     let pos = g.vector("sam.pos_embed").unwrap();
     compare("sam positions", &kuno_llm::svg_vision::resize_bicubic_aa(&pos, 64, 128, 768), &load(&format!("{dir}/pos_sam.f32")));
-    let gpu = kuno_image::engine::gpu::Gpu::open_copy(kuno_image::engine::gpu::Select::Vendor(0x8086)).unwrap();
+    let gpu = kuno_image::engine::gpu::Gpu::open_copy(std::env::var("GPU_PCI").map(kuno_image::engine::gpu::Select::Pci).unwrap_or(kuno_image::engine::gpu::Select::Vendor(0x8086))).unwrap();
     let t0 = std::time::Instant::now();
     let v = kuno_llm::svg_vision::SvgVision::new(&g, gpu).unwrap();
     println!("load {:.2}s", t0.elapsed().as_secs_f64());
@@ -29,10 +29,21 @@ fn main() {
     let mut s = None;
     for _ in 0..runs {
         let t0 = std::time::Instant::now();
-        s = Some(v.stages(&pix).unwrap());
-        println!("encode {:.3}s", t0.elapsed().as_secs_f64());
+        let r = v.stages(&pix).unwrap();
+        let sum = |x: &[f32]| x.iter().map(|v| f64::from(*v).abs()).sum::<f64>();
+        println!("encode {:.3}s (sums sam {:.6e} clip {:.6e} proj {:.6e})", t0.elapsed().as_secs_f64(), sum(&r.sam), sum(&r.clip), sum(&r.proj));
+        s = Some(r);
     }
     let s = s.unwrap();
+    if std::env::var("PROFILE").is_ok() {
+        *kuno_llm::ops::PROFILE.lock().unwrap() = Some(Default::default());
+        v.stages(&pix).unwrap();
+        let mut rows: Vec<_> = kuno_llm::ops::PROFILE.lock().unwrap().take().unwrap().into_iter().collect();
+        rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        for (k, (t, n)) in rows {
+            println!("{k:>20} {t:9.3} {n}");
+        }
+    }
     // SAM's output is [channel][cell] in the reference, [cell][channel] here.
     let sam_ref = load(&format!("{dir}/sam32.f32"));
     let cells = sam_ref.len() / 1024;

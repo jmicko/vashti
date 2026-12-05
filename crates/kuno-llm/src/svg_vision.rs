@@ -278,16 +278,16 @@ pub struct SvgVision {
     gather: Kernel,
     relpos: Kernel,
     relattn: Kernel,
-    patch_w: Buffer,
+    patch_w: QMat,
     patch_b: Buffer,
     pos: Buffer,
     sam: Vec<SamBlock>,
-    neck0: Buffer,
+    neck0: QMat,
     neck1: Norm,
-    neck2: Buffer,
+    neck2: QMat,
     neck3: Norm,
-    net2: Buffer,
-    net3: Buffer,
+    net2: QMat,
+    net3: QMat,
     cls: Buffer,
     clip_pos: Buffer,
     pre: Norm,
@@ -310,6 +310,8 @@ impl SvgVision {
         let reader = g.file.positional_reader().map_err(|_| "model_read_failed")?;
         let vec = |name: &str| -> Result<Vec<f32>> { g.vector(name) };
         let buf = |v: &[f32]| upload(&gpu, bytes_of(v));
+        // An f32 matrix of `rows` rows (the convolutions, as rows of their kernels).
+        let f32_mat = |v: &[f32], rows: usize| -> Result<QMat> { Ok(QMat { kind: 0, rows, cols: v.len() / rows, experts: 1, buffer: upload(&gpu, bytes_of(v))? }) };
         let lin = |name: &str| -> Result<Lin> {
             Ok(Lin { w: QMat::load(&gpu, g, &reader, &[&format!("{name}.weight")])?, b: buf(&vec(&format!("{name}.bias"))?)? })
         };
@@ -380,16 +382,16 @@ impl SvgVision {
             gather: k(include_bytes!("../shaders/svg/gather.spv"), 3, 2)?,
             relpos: k(include_bytes!("../shaders/svg/relpos.spv"), 4, 5)?,
             relattn: k(include_bytes!("../shaders/svg/relattn.spv"), 3, 8)?,
-            patch_w: buf(&vec("sam.patch_embed.proj.weight")?)?,
+            patch_w: f32_mat(&vec("sam.patch_embed.proj.weight")?, SAM_W)?,
             patch_b: buf(&vec("sam.patch_embed.proj.bias")?)?,
             pos: buf(&pos)?,
             sam,
-            neck0: buf(&vec("sam.neck.0.weight")?)?,
+            neck0: f32_mat(&vec("sam.neck.0.weight")?, NECK)?,
             neck1: norm("sam.neck.1")?,
-            neck2: buf(&conv_rows(&vec("sam.neck.2.weight")?, NECK, NECK, 3))?,
+            neck2: f32_mat(&conv_rows(&vec("sam.neck.2.weight")?, NECK, NECK, 3), NECK)?,
             neck3: norm("sam.neck.3")?,
-            net2: buf(&conv_rows(&vec("sam.net_2.weight")?, 512, NECK, 3))?,
-            net3: buf(&conv_rows(&vec("sam.net_3.weight")?, FEAT, 512, 3))?,
+            net2: f32_mat(&conv_rows(&vec("sam.net_2.weight")?, 512, NECK, 3), 512)?,
+            net3: f32_mat(&conv_rows(&vec("sam.net_3.weight")?, FEAT, 512, 3), FEAT)?,
             cls: buf(&vec("clip.embeddings.class_embedding")?)?,
             clip_pos: buf(&clip_pos)?,
             pre: norm("clip.pre_layrnorm")?,
@@ -485,9 +487,7 @@ impl SvgVision {
         let mut pass = Pass::new(&self.o);
         let p = &mut pass;
         p.label("sam patches");
-        if !p.mm_f32(&self.patch_w, SAM_W, pd, &xp, 0, pd, &h, 0, SAM_W, TOKENS) {
-            return Err("gpu_unsupported");
-        }
+        p.mvt(&self.patch_w, &xp, 0, pd, &h, 0, SAM_W, TOKENS);
         p.ew(13, TOKENS * SAM_W, &h, 0, &self.patch_b, 0, &h, 0, f32::from_bits(SAM_W as u32));
         p.ew(6, TOKENS * SAM_W, &self.pos, 0, &self.pos, 0, &h, 0, 1.0);
         for b in &self.sam {
@@ -512,18 +512,15 @@ impl SvgVision {
             p.ew(6, TOKENS * SAM_W, &tmp, 0, &tmp, 0, &h, 0, 1.0);
         }
         p.label("sam neck");
-        let mut ok = p.mm_f32(&self.neck0, NECK, SAM_W, &h, 0, SAM_W, &n0, 0, NECK, TOKENS);
+        p.mvt(&self.neck0, &h, 0, SAM_W, &n0, 0, NECK, TOKENS);
         p.layernorm(&n0, &n1, &self.neck1.g, &self.neck1.b, NECK, TOKENS, 1e-6);
         self.gather(p, &n1, &self.col1, &col, NECK, TOKENS * 9);
-        ok &= p.mm_f32(&self.neck2, NECK, 9 * NECK, &col, 0, 9 * NECK, &n0, 0, NECK, TOKENS);
+        p.mvt(&self.neck2, &col, 0, 9 * NECK, &n0, 0, NECK, TOKENS);
         p.layernorm(&n0, &n1, &self.neck3.g, &self.neck3.b, NECK, TOKENS, 1e-6);
         self.gather(p, &n1, &self.col2, &col, NECK, TOKENS / 4 * 9);
-        ok &= p.mm_f32(&self.net2, 512, 9 * NECK, &col, 0, 9 * NECK, &s2, 0, 512, TOKENS / 4);
+        p.mvt(&self.net2, &col, 0, 9 * NECK, &s2, 0, 512, TOKENS / 4);
         self.gather(p, &s2, &self.col3, &col, 512, CELLS * CELLS * 9);
-        ok &= p.mm_f32(&self.net3, FEAT, 9 * 512, &col, 0, 9 * 512, &sam, 0, FEAT, CELLS * CELLS);
-        if !ok {
-            return Err("gpu_unsupported");
-        }
+        p.mvt(&self.net3, &col, 0, 9 * 512, &sam, 0, FEAT, CELLS * CELLS);
         // CLIP over SAM's cells (after its class token), the positions, its pre-norm.
         p.label("clip");
         let ct = CELLS * CELLS + 1;

@@ -120,9 +120,13 @@ fn measure_with(gpu: &Gpu, ops: &Ops, corrupt: bool) -> Result<f64> {
             worst = f64::INFINITY;
         }
     }
-    // Both decode kernels: at most 4 query heads per kv head (flashd4), and 8 (flashd).
-    worst = worst.max(attention(gpu, ops, &mut noise, 8)?);
-    worst = worst.max(attention(gpu, ops, &mut noise, 4)?);
+    // Both decode kernels: at most 4 query heads per kv head (flashd4), and 8 (flashd); then
+    // batches over half caches (flash2, or flash.comp built with KV16), with 1 and 4 query
+    // heads per kv head.
+    worst = worst.max(attention(gpu, ops, &mut noise, 8, 1)?);
+    worst = worst.max(attention(gpu, ops, &mut noise, 4, 1)?);
+    worst = worst.max(attention(gpu, ops, &mut noise, 32, 20)?);
+    worst = worst.max(attention(gpu, ops, &mut noise, 8, 20)?);
     if worst.is_nan() {
         worst = f64::INFINITY;
     }
@@ -141,10 +145,12 @@ fn half(x: f32) -> u16 {
 
 /// One token's attention over a half-precision cache (the grouped decode kernel; 32 query
 /// heads of 128), against the CPU in f64: its error as a fraction of what it allows.
-fn attention(gpu: &Gpu, ops: &Ops, noise: &mut Noise, kv_heads: usize) -> Result<f64> {
+fn attention(gpu: &Gpu, ops: &Ops, noise: &mut Noise, kv_heads: usize, tokens: usize) -> Result<f64> {
+    // `tokens` == 1: a decode step over n positions (flashd); more: a batch at the last
+    // `tokens` positions, each attending up to itself (flash2 or flash.comp over halves).
     let (heads, dim, n) = (32usize, 128usize, 100usize);
     let exact = |noise: &mut Noise| (noise.unit() * 512.0).round() / 256.0;
-    let q: Vec<f32> = (0..3 * heads * dim).map(|_| noise.unit()).collect();
+    let q: Vec<f32> = (0..3 * tokens * heads * dim).map(|_| noise.unit()).collect();
     let k: Vec<f32> = (0..n * kv_heads * dim).map(|_| exact(noise)).collect();
     let v: Vec<f32> = (0..n * kv_heads * dim).map(|_| exact(noise)).collect();
     let cache = |x: &[f32]| -> Result<Buffer> {
@@ -154,29 +160,39 @@ fn attention(gpu: &Gpu, ops: &Ops, noise: &mut Noise, kv_heads: usize) -> Result
     };
     let (kb, vb) = (cache(&k)?, cache(&v)?);
     let qb = quant::upload(gpu, bytes_of(&q))?;
-    let out = quant::upload(gpu, bytes_of(&vec![0f32; heads * dim]))?;
+    let out = quant::upload(gpu, bytes_of(&vec![0f32; (tokens + 16) * heads * dim]))?;
     let part = quant::upload(gpu, bytes_of(&vec![0f32; heads * (n.div_ceil(16) + 1) * (dim + 2)]))?;
     let mut p = Pass::new(ops);
-    p.flash_decode_q8(&qb, &kb, &vb, &part, &out, None, None, true, heads, kv_heads, dim, n, n.div_ceil(16) + 1);
+    let base = n - tokens;
+    if tokens == 1 {
+        p.flash_decode_q8(&qb, &kb, &vb, &part, &out, None, None, true, heads, kv_heads, dim, n, n.div_ceil(16) + 1);
+    } else {
+        p.flash_blocked(&qb, heads * dim, &kb, &vb, &out, heads * dim, heads, kv_heads, dim, base, tokens, true);
+    }
     p.run(gpu)?;
     drop(p);
-    let readback = gpu.readback((heads * dim * 4) as u64)?;
-    let mut got = vec![0f32; heads * dim];
+    let readback = gpu.readback((tokens * heads * dim * 4) as u64)?;
+    let mut got = vec![0f32; tokens * heads * dim];
     gpu.read_floats(&out, 0, &readback, &mut got)?;
-    let mut want = vec![0f32; heads * dim];
-    for h in 0..heads {
-        let kh = h / (heads / kv_heads);
-        let logits: Vec<f64> = (0..n)
-            .map(|t| (0..dim).map(|i| q[h * dim + i] as f64 * k[(t * kv_heads + kh) * dim + i] as f64).sum::<f64>() / (dim as f64).sqrt())
-            .collect();
-        let m = logits.iter().cloned().fold(f64::MIN, f64::max);
-        let w: Vec<f64> = logits.iter().map(|l| (l - m).exp()).collect();
-        let sum: f64 = w.iter().sum();
-        for i in 0..dim {
-            want[h * dim + i] = ((0..n).map(|t| w[t] * v[(t * kv_heads + kh) * dim + i] as f64).sum::<f64>() / sum) as f32;
+    let mut want = vec![0f32; tokens * heads * dim];
+    for t in 0..tokens {
+        let seen = if tokens == 1 { n } else { base + t + 1 };
+        for h in 0..heads {
+            let kh = h / (heads / kv_heads);
+            let qr = &q[(t * heads + h) * dim..][..dim];
+            let logits: Vec<f64> = (0..seen)
+                .map(|s| (0..dim).map(|i| qr[i] as f64 * k[(s * kv_heads + kh) * dim + i] as f64).sum::<f64>() / (dim as f64).sqrt())
+                .collect();
+            let m = logits.iter().cloned().fold(f64::MIN, f64::max);
+            let w: Vec<f64> = logits.iter().map(|l| (l - m).exp()).collect();
+            let sum: f64 = w.iter().sum();
+            for i in 0..dim {
+                want[(t * heads + h) * dim + i] = ((0..seen).map(|s| w[s] * v[(s * kv_heads + kh) * dim + i] as f64).sum::<f64>() / sum) as f32;
+            }
         }
     }
-    // (A kernel run at the wrong subgroup width is off by tens of percent.)
+    // (A kernel run at the wrong subgroup width, or reading the halves as floats, is off by
+    // tens of percent.)
     Ok(error(&got, &want) / 1e-3)
 }
 

@@ -11,5 +11,6 @@ glslangValidator -V --target-env vulkan1.3 --quiet -DMAXG=4u -o flashd4.spv flas
 glslangValidator -V --target-env vulkan1.3 --quiet -DWIDE -o flashd_w.spv flashd.comp
 glslangValidator -V --target-env vulkan1.3 --quiet -DWIDE -DMAXG=4u -o flashd4_w.spv flashd.comp
 glslangValidator -V --target-env vulkan1.3 --quiet -DWIDE -o gdn2_w.spv gdn2.comp
+glslangValidator -V --target-env vulkan1.3 --quiet -DKV16 -o flash_h.spv flash.comp
 sh glm/build.sh
 sh svg/build.sh

@@ -103,7 +103,7 @@ After the NVIDIA kernel fix (cd3e1c2a) and with images, vectorize and audio adde
 | Llama 3.1 8B Q8_0 | 3060 | 26 s | 8.8 GB | prefill 349 tok/s, decode 35.7 | correct |
 | Crimson Cafe 12B Q4_K_M | 3060 | 25 s | 8.3 GB | prefill 117, decode 31.7 | correct |
 | Unlimited-SVG | B70 | 19 s | 8.0 GB | prefill 1567, decode 275 | correct (SVG) |
-| Unlimited-SVG | 3060 | fails to start (its vision encoder; to look at) | | | |
+| Unlimited-SVG | 3060 | 49 s (incl. a 15 s first picture) | 8.0 GB | prefill 347, decode 167 | correct (same SVG as the B70) |
 | Qwen Image 2512 | B70 / 3060 | 14 s / 19 s | 19.6 / 7.3 GB | 512x512, 8 steps: 3.7 s / 29.5 s | 3060 matches the B70 |
 | Qwen Image 2.1 | B70 / 3060 | 5.5 s / 12.9 s | 8.9 / 8.5 GB | 512x512, 8 steps: 3.4 s / 13.8 s | 3060 matches the B70 |
 | LFM3 audio | B70 / 3060 | 5.4 s / 6.1 s | 2.6 / 2.5 GB | a 3 s sentence: speak 0.2 / 0.4 s, transcribe 0.1 / 0.2 s | heard back right |

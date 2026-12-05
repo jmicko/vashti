@@ -1280,12 +1280,81 @@ impl Gpu {
         let Some(stage) = &staged.stage else {
             return Ok(buffer);
         };
-        let region = [vk::BufferCopy::default().size(bytes)];
-        self.run(|device, commands| unsafe {
-            // SAFETY: both buffers hold `bytes` bytes.
-            device.cmd_copy_buffer(commands, stage.buffer, buffer.buffer, &region);
-        })?;
+        self.verified_copy(stage, bytes, &buffer, 0)?;
         Ok(buffer)
+    }
+    /// Whether uploads (`place`, `upload`; not `copy_staged`) are read back and compared (`KUNO_GPU_VERIFY_UPLOADS` = 1 or 0; by
+    /// default on NVIDIA's GPUs: on the RTX 3060 test host, driver 595.99, staged copies
+    /// sometimes arrived with whole 64 KiB pages wrong, with no error reported, and every
+    /// result from those weights was off).
+    pub fn verifies_uploads(&self) -> bool {
+        match std::env::var("KUNO_GPU_VERIFY_UPLOADS").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => self.core.vendor == 0x10de,
+        }
+    }
+    /// Copies the first `bytes` bytes of the host staging buffer `stage` to byte `offset` of
+    /// `to`; when uploads are verified, reads them back and compares, copying again on a
+    /// mismatch (three tries, then `gpu_upload_corrupt`).
+    fn verified_copy(&self, stage: &Buffer, bytes: u64, to: &Buffer, offset: u64) -> Result<(), &'static str> {
+        let region = [vk::BufferCopy::default().dst_offset(offset).size(bytes)];
+        let copy = || {
+            self.run(|device, commands| unsafe {
+                // SAFETY: the callers checked the range against both buffers.
+                device.cmd_copy_buffer(commands, stage.buffer, to.buffer, &region);
+            })
+        };
+        copy()?;
+        if bytes == 0 || !self.verifies_uploads() {
+            return Ok(());
+        }
+        const PIECE: u64 = 16 << 20;
+        let through = self.readback(PIECE.min(bytes).next_multiple_of(4))?;
+        // SAFETY: the staging buffer is host-visible and holds at least `bytes` bytes; the
+        // device only reads it, and only during the copies here.
+        let want = unsafe {
+            let at = check(
+                self.core.device.map_memory(stage.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()),
+                "gpu_memory",
+            )?;
+            std::slice::from_raw_parts(at.cast::<u8>(), bytes as usize)
+        };
+        let result = (|| {
+            for _ in 0..3 {
+                let mut same = true;
+                let mut start = 0;
+                while start < bytes && same {
+                    let n = PIECE.min(bytes - start);
+                    let words = n.div_ceil(4);
+                    // A tail shorter than a word is compared through the word holding it
+                    // only when it lies inside the buffer; else bytewise from the stage.
+                    if offset + start + words * 4 > to.bytes {
+                        break;
+                    }
+                    let region = [vk::BufferCopy::default().src_offset(offset + start).size(words * 4)];
+                    {
+                        let _turn = self.core.turn.lock().map_err(|_| "gpu_failed")?;
+                        self.run_locked(|device, commands| unsafe {
+                            // SAFETY: the range lies inside `to` and the readback area.
+                            device.cmd_copy_buffer(commands, to.buffer, through.stage.buffer, &region);
+                        })?;
+                    }
+                    // SAFETY: the readback mapping holds `n` bytes just written by the copy.
+                    let got = unsafe { std::slice::from_raw_parts(through.at, n as usize) };
+                    same = got == &want[start as usize..(start + n) as usize];
+                    start += n;
+                }
+                if same {
+                    return Ok(());
+                }
+                copy()?;
+            }
+            Err("gpu_upload_corrupt")
+        })();
+        // SAFETY: mapped above; `want` is not used past here.
+        unsafe { self.core.device.unmap_memory(stage.memory) };
+        result
     }
     /// A reusable host-side landing area for reading results back.
     pub fn readback(&self, bytes: u64) -> Result<Readback, &'static str> {
@@ -1392,6 +1461,9 @@ impl Gpu {
         let Some(stage) = &from.stage else {
             return Ok(());
         };
+        // Not verified: this streams layers kept on the host (each use copies them again, so
+        // a bad copy spoils one result, not every later one) and reading them back would
+        // cost as much as the copy.
         self.copy(stage, 0, stage.bytes, to, offset)
     }
     /// A zero-filled storage buffer in host memory that kernels read and write over the bus
@@ -1431,6 +1503,10 @@ impl Gpu {
         (free > 0).then_some(free)
     }
     fn staging(&self, bytes: u64) -> Result<Buffer, &'static str> {
+        // Verified uploads read the stage back on the host: cached memory where offered.
+        if self.verifies_uploads() {
+            return self.staging_to_read(bytes);
+        }
         self.allocate(
             bytes,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
@@ -1447,7 +1523,13 @@ impl Gpu {
                 | vk::MemoryPropertyFlags::HOST_COHERENT
                 | vk::MemoryPropertyFlags::HOST_CACHED,
         )
-        .or_else(|_| self.staging(bytes))
+        .or_else(|_| {
+            self.allocate(
+                bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+        })
     }
     /// A host-visible storage buffer kept mapped: kernels read and write it in place (over
     /// the bus), and the host through `Mapped` between passes, with no copy submissions.
@@ -1614,13 +1696,7 @@ impl Gpu {
             std::ptr::copy_nonoverlapping(data.as_ptr(), at.cast::<u8>(), data.len());
             device.unmap_memory(stage.memory);
         }
-        let region = [vk::BufferCopy::default()
-            .dst_offset(offset)
-            .size(data.len() as u64)];
-        self.run(|device, commands| unsafe {
-            // SAFETY: the range was checked against both buffers above.
-            device.cmd_copy_buffer(commands, stage.buffer, to.buffer, &region);
-        })
+        self.verified_copy(&stage, data.len() as u64, to, offset)
     }
     /// Reads `bytes` bytes at byte `offset` of `from`.
     pub fn download(

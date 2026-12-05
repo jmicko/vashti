@@ -6,8 +6,19 @@
 #version 460
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+#ifdef KV16
+// KV16: the caches hold halves (two per word, the lower first).
+layout(set = 0, binding = 1) readonly buffer K { uint kw[]; };
+layout(set = 0, binding = 2) readonly buffer V { uint vw[]; };
+float half_at(uint w, uint i) { vec2 f = unpackHalf2x16(w); return (i & 1u) != 0u ? f.y : f.x; }
+#define KC(i) half_at(kw[(i) >> 1], (i))
+#define VC(i) half_at(vw[(i) >> 1], (i))
+#else
 layout(set = 0, binding = 1) readonly buffer K { float kc[]; };
 layout(set = 0, binding = 2) readonly buffer V { float vc[]; };
+#define KC(i) kc[i]
+#define VC(i) vc[i]
+#endif
 layout(set = 0, binding = 3) buffer O { float o[]; };
 layout(set = 0, binding = 4) readonly buffer G { float gate[]; };
 // With sel_stride > 0: token t attends positions sel[t*sel_stride ..][..cnt[t]] (QSA's choice).
@@ -38,7 +49,7 @@ void main() {
             s = 0.0;
             for (uint d = 0u; d < p.dim; d += 4u)
                 s += dot(vec4(qs[d], qs[d + 1u], qs[d + 2u], qs[d + 3u]),
-                         vec4(kc[kb + d], kc[kb + d + 1u], kc[kb + d + 2u], kc[kb + d + 3u]));
+                         vec4(KC(kb + d), KC(kb + d + 1u), KC(kb + d + 2u), KC(kb + d + 3u)));
             s *= p.scale;
         }
         red[j] = s;
@@ -56,7 +67,7 @@ void main() {
         acc *= corr;
         uint cn = min(256u, n - c0);
         if (j < p.dim)
-            for (uint i = 0u; i < cn; i++) acc += pr[i] * vc[((sparse ? sel[so + c0 + i] : c0 + i) * p.kv_heads + kh) * p.dim + j];
+            for (uint i = 0u; i < cn; i++) acc += pr[i] * VC(((sparse ? sel[so + c0 + i] : c0 + i) * p.kv_heads + kh) * p.dim + j);
         m = mc;
         barrier();
     }
