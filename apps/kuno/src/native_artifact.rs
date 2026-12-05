@@ -68,9 +68,15 @@ pub struct Details {
     pub digest: String,
 }
 impl Details {
-    /// From the model's GGUF metadata (its first shard) and its shards' artifacts.
-    pub fn read(first: &std::path::Path, shards: &[Artifact]) -> Result<Self> {
-        let file = kuno_text::GgufFile::open_shards(&[first], kuno_text::GgufLimits::default()).map_err(|_| "native_settings_unsupported")?;
+    /// From the model's GGUF metadata (`paths`: its shards where this host reads them) and its
+    /// shards' artifacts.
+    pub fn read(paths: &[std::path::PathBuf], shards: &[Artifact]) -> Result<Self> {
+        let limits = kuno_text::GgufLimits::default();
+        let file = match paths {
+            [one] => kuno_text::GgufFile::open(one, limits),
+            many => kuno_text::GgufFile::open_shards(many, limits),
+        }
+        .map_err(|_| "native_settings_unsupported")?;
         let meta = file.metadata();
         let text = |k: &str| match meta.get(k) {
             Some(kuno_text::MetadataValue::String(s)) => Some(s.clone()),

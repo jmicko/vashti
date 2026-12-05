@@ -1024,8 +1024,9 @@ fn attest_native_models(
     }
     let source = fs::File::open(&native.settings).map_err(|_| "native_settings_unavailable")?;
     let trusted = native.settings == installed && crate::native_artifact::trusted_settings(&source);
-    // The first shard where this host reads it (its metadata describes the model).
-    let mut first = None;
+    // The shards where this host reads them (their metadata describes the model).
+    let mut hosted = Vec::new();
+    let shard_count = model.shards.len();
     for item in model
         .shards
         .iter_mut()
@@ -1048,14 +1049,13 @@ fn attest_native_models(
             item.path = Path::new(&store.models).join(tail);
         }
         let identity = crate::native_artifact::verify(item, trusted)?.0;
-        if first.is_none() {
-            first = Some(item.path.clone());
+        if hosted.len() < shard_count {
+            hosted.push(item.path.clone());
         }
         item.path = namespace_path;
         item.identity = Some(identity);
     }
-    let first = first.ok_or("native_settings_unsupported")?;
-    model.details = Some(crate::native_artifact::Details::read(&first, &model.shards)?);
+    model.details = Some(crate::native_artifact::Details::read(&hosted, &model.shards)?);
     settings.bytes = serde_json::to_vec_pretty(&model).map_err(|_| "native_settings_invalid")?;
     Ok(())
 }
