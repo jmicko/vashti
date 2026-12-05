@@ -87,35 +87,38 @@ A request names a model. The scheduler marks some residents **protected**. Prote
 comes only from requests; Kuno never reads model output to guess what a client will do
 next (the client runs the tools, possibly on another host, and may never call back).
 
-1. **Explicit:** when a request carries `keep_loaded`, it decides alone: the models it
-   lists are protected while it runs, and no others are. `keep_loaded: []` protects
-   nothing, so a client that knows better than the timing rule can say so: a person who
-   switched tasks within 5 s, or another person using the same app at the same time (Kuno
-   cannot tell users of Vashti, or of different apps, apart).
-2. **Inferred** (requests without `keep_loaded`): a resident is protected for a short
-   **window after its last request ends** (default **5 s**, configurable). The window is
-   seconds on purpose: a tool call follows the chat model's reply almost at once, while a
-   person moving to another part of Vashti takes longer, and that request should get the
-   best card. When a request ends, the models it listed in `keep_loaded` get the same
-   window, so the listing model's next turn finds them still loaded.
+1. **The grace window:** every model is protected for a short **window after each request
+   ends** (default **5 s**, configurable), whatever the reply was. A reply ending in a
+   tool call looks to Kuno like any other reply, and the window covers the gap: a tool
+   that takes milliseconds (the weather) finds the chat model still loaded, as if it had
+   kept talking, instead of costing a swap each way.
+2. **`keep_loaded`:** a request listing models protects them while it runs, and they get
+   a fresh window when it ends, so the chat model's next turn finds them loaded. Nested
+   tools (agents calling agents) keep the same model protected the same way.
+3. **Release (a courtesy):** a client may end a model's window early: when it knows a tool
+   will run long (a timer, a long render), or when its user switched tasks within 5 s.
+   It only saves the waiting request a few seconds; a client that never sends it costs
+   others at most the window. Kuno cannot tell users apart, so any client may release.
 
-There are no long holds. A model whose reply ended is fair game once its window passes,
-whatever the reply was: a tool that runs for two hours (a timer) does not keep a card
-reserved, and nobody waits on a tool that never calls back.
+Nothing else protects a model, so the longest any request waits on an idle model is the
+window: a tool that runs for two hours does not keep a card reserved, and nobody waits on
+a tool that never calls back. (A model kept busy by a stream of requests, such as an agent
+loop, makes others queue just as a long reply does, as today.)
 
-Whatever the request says, a request already running is never interrupted: a model with
-one in flight can only be shrunk or evicted once it finishes, so the scheduler compares
-waiting for it with a placement elsewhere.
+A request whose placements all need a protected model's memory **waits for the window to
+end** instead of evicting it (bounded by the window: 5 s against a reload of a minute or
+more). Whatever the request says, a request already running is never interrupted: a model
+with one in flight can only be shrunk or evicted once it finishes, so the scheduler
+compares waiting for it with a placement elsewhere.
 
-**Reload ahead.** When `keep_loaded` names a model that is not resident (another request
-took its card in the meantime), it means "this model is needed again soon". The scheduler
-places the request's own model so it does not need that card if a placement allows (the
-companion goes to the 3060), and queues the named model to reload on its preferred card as
-soon as the residents in the way are idle and unprotected. The reload overlaps the tool's
-work instead of following it. Requests that name the same model collapse into one queued
-reload, so nested tools (agents calling agents) that keep naming the chat model add
-nothing; when several clients name different models that need the same card, the most
-recent request wins and the others load when asked, as today.
+**Reload ahead.** When `keep_loaded` names a model that is not resident (it was released
+or its window passed, and another request took its card), it means "this model is needed
+again soon". The scheduler places the request's own model so it does not need that card if
+a placement allows (the companion goes to the 3060), and queues the named model to reload
+on its preferred card as soon as the residents in the way are idle and unprotected. The
+reload overlaps the tool's work instead of following it. Requests that name the same model
+collapse into one queued reload; when several clients name different models that need the
+same card, the most recent request wins and the others load when asked, as today.
 
 Then, in order, the first that works:
 
@@ -128,7 +131,8 @@ Then, in order, the first that works:
    shrink, load.
 5. **A slower placement on another device** that fits (steps 2-4 there): this is where a
    companion lands on the 3060.
-6. **Evict protected residents** (the old behaviour) → load on the preferred card.
+6. **Wait for the protecting windows to end** (at most the window), then evict → load on
+   the preferred card.
 7. Only if the model fits nowhere at all: `model_too_large`.
 
 Steps 4 and 5 are ordered by measured cost. For the companion case, the comparison is the
@@ -143,14 +147,15 @@ For direct use (nothing protected), step 3 simply gives the new model the B70.
 - Voice conversation: speech and transcription on the 3060 while the chat model holds the
   B70; requests in flight on each run at the same time.
 - Two large MoE models: RAM decides; the second evicts the first.
+- A quick tool: GLM replies with a weather tool call; the tool answers in 200 ms and GLM's
+  next turn arrives within the window → no swap.
 - Two people (the user's edge case, 2026-12-05): person A's GLM reply ends in a tool call
-  whose tool uses another model; before the tool's request arrives, person B's Qwen
-  request comes in with `keep_loaded: []`. GLM is no longer running, so Qwen takes the
-  B70. The tool's request then arrives with `keep_loaded: [GLM]`: the tool model goes to
-  the 3060, and GLM is queued to reload once B's Qwen request finishes, so it is loading
-  while the tool runs. With one B70 and RAM for one large MoE model, someone waits either
-  way; this keeps the wait to one reload, overlapped with the tool, and never makes B wait
-  on a tool that may never return.
+  whose tool uses another model; person B's Qwen request arrives first. GLM is in its
+  window, so B waits up to 5 s. If the tool's request arrives with `keep_loaded: [GLM]`,
+  its model goes to the 3060 and GLM stays; B runs once GLM's turn is done. If Vashti
+  knew the tool was slow and released GLM, or the window passed, Qwen takes the B70; a
+  later `keep_loaded: [GLM]` then queues GLM to reload once B's request finishes, so it
+  loads while the tool runs.
 
 ## Running in parallel
 
@@ -166,20 +171,24 @@ Ollama-compatible requests stay as they are. Additions (Kuno extensions; Ollama 
 unknown fields, so clients that do not send them are unaffected):
 
 - `keep_loaded`: the model names to protect while this request runs and for the window
-  after it (`[]`: none; absent: Kuno infers it). A listed model that is not resident is
-  reloaded ahead (above). Accepted on
+  after it. A listed model that is not resident is reloaded ahead (above). Accepted on
   `/api/chat`, `/api/generate`, the OpenAI endpoints, `/kuno/v1/images/*`,
   `/kuno/v1/videos/generate`, vectorize and audio. Best effort: Kuno honours it when a
   placement allows, and never fails a request because of it.
+- `release`: model names whose window ends now (a courtesy), accepted on the same requests
+  (so a user switching to Images can release the chat model in the image request itself)
+  and alone as `POST /kuno/v1/models/release {"models": [...]}` (a client starting a long
+  tool). It never interrupts a running request and never unloads anything by itself.
 - `keep_alive` (Ollama's) keeps its meaning: how long a model may stay idle before it is
   unloaded; `0` unloads it after the request.
 - `/api/ps` reports each resident's device(s) and `size_vram`, as Ollama does.
-- `/kuno/v1/capabilities` gains `scheduling: {"keep_loaded": true}` so Vashti can detect it.
+- `/kuno/v1/capabilities` gains `scheduling: {"keep_loaded": true, "release": true}` so Vashti can detect it.
 
 Vashti's side (Codex, via the coordination guide): send `keep_loaded: [<chat model>]` on
-requests it makes on the chat model's behalf (tool calls that run another model), and
-`keep_loaded: []` when the user uses a model directly (Images, a new chat with another
-model), so its requests never rely on the timing rule.
+requests it makes on the chat model's behalf (tool calls that run another model);
+release the chat model when it starts a tool it knows is slow, and in the first request
+when the user moves to another model directly (Images, a new chat with another model).
+Both are optional: without them Kuno's window still bounds every wait to seconds.
 
 ## Privacy
 
@@ -234,12 +243,15 @@ needs; nothing in phases 1-6 should assume one host.
 
 ## Decisions (user, 2026-12-04)
 
-- Protection window: **5 s**, with `keep_loaded: []` to waive it explicitly.
+- Protection window: **5 s** after every request, tool call or not.
 - Keep a **VRAM reserve on the 3060** for the display.
 - **Build images on the 3060** (phase 5), including upload verification: smaller image
   models are coming that suit it.
 - A mesh of the user's hosts is a later goal; design for it, do not build it yet.
 - (2026-12-05) Kuno does **not** parse tool calls to hold models: what happens after a
-  reply is the client's decision. A reply's end releases its model after the window;
-  `keep_loaded` naming an evicted model queues its reload. No long holds, so long-running
-  tools (a timer) never block other users.
+  reply is the client's decision. Every reply's end gets the 5 s window (a quick tool
+  never causes a swap); a waiting request waits it out instead of evicting; clients may
+  release early as a courtesy (`release`); there are no longer holds, so long-running
+  tools (a timer) block others for at most the window. `keep_loaded` naming an evicted
+  model queues its reload. `keep_loaded: []` no longer waives anything: one request
+  cannot cancel another's protection except by naming the model in `release`.
