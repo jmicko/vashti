@@ -83,22 +83,39 @@ reload.
 
 ## Deciding where a request runs
 
-A request names a model. The scheduler marks some residents **protected**:
+A request names a model. The scheduler marks some residents **protected**. Protection
+comes only from requests; Kuno never reads model output to guess what a client will do
+next (the client runs the tools, possibly on another host, and may never call back).
 
 1. **Explicit:** when a request carries `keep_loaded`, it decides alone: the models it
-   lists are protected, and no others are. `keep_loaded: []` protects nothing, so a client
-   that knows better than the timing rule can say so: a person who switched tasks within
-   5 s, or another person using the same app at the same time (Kuno cannot tell users of
-   Vashti, or of different apps, apart).
+   lists are protected while it runs, and no others are. `keep_loaded: []` protects
+   nothing, so a client that knows better than the timing rule can say so: a person who
+   switched tasks within 5 s, or another person using the same app at the same time (Kuno
+   cannot tell users of Vashti, or of different apps, apart).
 2. **Inferred** (requests without `keep_loaded`): a resident is protected for a short
    **window after its last request ends** (default **5 s**, configurable). The window is
    seconds on purpose: a tool call follows the chat model's reply almost at once, while a
    person moving to another part of Vashti takes longer, and that request should get the
-   best card.
+   best card. When a request ends, the models it listed in `keep_loaded` get the same
+   window, so the listing model's next turn finds them still loaded.
+
+There are no long holds. A model whose reply ended is fair game once its window passes,
+whatever the reply was: a tool that runs for two hours (a timer) does not keep a card
+reserved, and nobody waits on a tool that never calls back.
 
 Whatever the request says, a request already running is never interrupted: a model with
 one in flight can only be shrunk or evicted once it finishes, so the scheduler compares
 waiting for it with a placement elsewhere.
+
+**Reload ahead.** When `keep_loaded` names a model that is not resident (another request
+took its card in the meantime), it means "this model is needed again soon". The scheduler
+places the request's own model so it does not need that card if a placement allows (the
+companion goes to the 3060), and queues the named model to reload on its preferred card as
+soon as the residents in the way are idle and unprotected. The reload overlaps the tool's
+work instead of following it. Requests that name the same model collapse into one queued
+reload, so nested tools (agents calling agents) that keep naming the chat model add
+nothing; when several clients name different models that need the same card, the most
+recent request wins and the others load when asked, as today.
 
 Then, in order, the first that works:
 
@@ -126,6 +143,14 @@ For direct use (nothing protected), step 3 simply gives the new model the B70.
 - Voice conversation: speech and transcription on the 3060 while the chat model holds the
   B70; requests in flight on each run at the same time.
 - Two large MoE models: RAM decides; the second evicts the first.
+- Two people (the user's edge case, 2026-12-05): person A's GLM reply ends in a tool call
+  whose tool uses another model; before the tool's request arrives, person B's Qwen
+  request comes in with `keep_loaded: []`. GLM is no longer running, so Qwen takes the
+  B70. The tool's request then arrives with `keep_loaded: [GLM]`: the tool model goes to
+  the 3060, and GLM is queued to reload once B's Qwen request finishes, so it is loading
+  while the tool runs. With one B70 and RAM for one large MoE model, someone waits either
+  way; this keeps the wait to one reload, overlapped with the tool, and never makes B wait
+  on a tool that may never return.
 
 ## Running in parallel
 
@@ -140,8 +165,9 @@ limits and timeouts stay as they are, per lane.
 Ollama-compatible requests stay as they are. Additions (Kuno extensions; Ollama ignores
 unknown fields, so clients that do not send them are unaffected):
 
-- `keep_loaded`: the model names to protect while this request runs (`[]`: none; absent:
-  Kuno infers it), accepted on
+- `keep_loaded`: the model names to protect while this request runs and for the window
+  after it (`[]`: none; absent: Kuno infers it). A listed model that is not resident is
+  reloaded ahead (above). Accepted on
   `/api/chat`, `/api/generate`, the OpenAI endpoints, `/kuno/v1/images/*`,
   `/kuno/v1/videos/generate`, vectorize and audio. Best effort: Kuno honours it when a
   placement allows, and never fails a request because of it.
@@ -213,3 +239,7 @@ needs; nothing in phases 1-6 should assume one host.
 - **Build images on the 3060** (phase 5), including upload verification: smaller image
   models are coming that suit it.
 - A mesh of the user's hosts is a later goal; design for it, do not build it yet.
+- (2026-12-05) Kuno does **not** parse tool calls to hold models: what happens after a
+  reply is the client's decision. A reply's end releases its model after the window;
+  `keep_loaded` naming an evicted model queues its reload. No long holds, so long-running
+  tools (a timer) never block other users.
