@@ -143,8 +143,11 @@ tokens, the tokens generated so far and its sampler state (seed, RNG position), 
 only, never on disk. Its KV cache is kept in RAM if RAM allows, otherwise dropped and
 rebuilt on resume by prefilling prompt + generated tokens. Resumed output is the same as if
 it had never paused (same tokens, same sampler stream), as far as the engine is
-deterministic. Models served through Ollama cannot be paused mid-reply; there the
-higher-priority request waits for the reply to finish. Images and video can pause between
+deterministic. Models served through Ollama cannot be paused mid-reply: a
+higher-priority request gives such a reply a **grace period** (default **10 s**,
+configurable) to finish, then cancels it with an error (an `error` chunk on a stream, as
+Ollama sends; an error status otherwise), and the client handles it or regenerates. Adding
+native support for a model removes the problem. Images and video can pause between
 denoising steps (keeping the latents) in a later phase; until then they finish first.
 
 **Keeping a paused connection alive.** A paused stream must not look dead to its client:
@@ -310,4 +313,4 @@ needs; nothing in phases 1-6 should assume one host.
 - (2026-12-05) Priorities low/normal/high (absent = normal). Higher pauses lower when it has
   nowhere to run; the paused request resumes automatically on the same connection, kept
   alive by empty chunks, and by a slow trickle of pre-generated tokens for requests without
-  a priority.
+  a priority. Ollama-served replies cannot pause: cancelled with an error after a 10 s grace.
