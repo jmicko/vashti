@@ -83,44 +83,34 @@ reload.
 
 ## Deciding where a request runs
 
-A request names a model. The scheduler marks some residents **protected**. Protection
-comes only from requests; Kuno never reads model output to guess what a client will do
-next (the client runs the tools, possibly on another host, and may never call back).
+A request names a model. The scheduler marks some residents **protected**. Kuno never
+guesses a client's plans from a reply's content; it only notes how the reply ended, which
+it reports to the client anyway (`done_reason` / `finish_reason`).
 
-1. **The grace window:** every model is protected for a short **window after each request
-   ends** (default **5 s**, configurable), whatever the reply was. A reply ending in a
-   tool call looks to Kuno like any other reply, and the window covers the gap: a tool
-   that takes milliseconds (the weather) finds the chat model still loaded, as if it had
-   kept talking, instead of costing a swap each way.
-2. **`keep_loaded`:** a request listing models protects them while it runs, and they get
-   a fresh window when it ends, so the chat model's next turn finds them loaded. Nested
-   tools (agents calling agents) keep the same model protected the same way.
-3. **Release (a courtesy):** a client may end a model's window early: when it knows a tool
-   will run long (a timer, a long render), or when its user switched tasks within 5 s.
-   It only saves the waiting request a few seconds; a client that never sends it costs
-   others at most the window. Kuno cannot tell users apart, so any client may release.
+1. **Tool-call window:** when a reply ends in a **tool call**, its model is protected for a
+   short **window** (default **5 s**, configurable). A fast tool (the weather) finds the
+   model still loaded, as if it had kept talking, so five lookups in one answer cost no
+   swap. A reply that ends any other way (the model finished) gets **no** window: that is
+   where another request may take the card.
+2. **`keep_loaded`:** a request listing models protects them while it runs, and they get a
+   fresh window when it ends, so the chat model's next turn finds them loaded. Nested tools
+   (agents calling agents) keep the same model protected the same way.
+3. **Release (a courtesy):** a client may end a window early, when it knows a tool will run
+   long (a timer, a long render). It only saves a waiting request a few seconds; a client
+   that never sends it costs others at most the window. Kuno cannot tell users apart, so
+   any client may release.
 
-Nothing else protects a model, so the longest any request waits on an idle model is the
-window: a tool that runs for two hours does not keep a card reserved, and nobody waits on
-a tool that never calls back.
+So the longest anyone waits on an **idle** model is the window: a tool that runs for two
+hours does not keep a card reserved, and nobody waits on a tool that never calls back.
 
-A request whose placements all need a protected model's memory **waits for the window to
-end** instead of evicting it (bounded by the window: 5 s against a reload of a minute or
-more). Whatever the request says, a request already running is never interrupted: a model
-with one in flight can only be shrunk or evicted once it finishes, so the scheduler
-compares waiting for it with a placement elsewhere.
-
-**No hogging.** Kuno sees only requests, so a model working through tool calls (five
-weather lookups in one answer) and a coding agent that runs until a person stops it look
-the same: the model's requests keep arriving within the window. Both keep the card while
-nobody else needs it. Once a request is **waiting** for the card, the protected model keeps
-it for at most a **waiter's budget** (default **60 s**, configurable, about one large
-model's reload): its requests within the window still run as before, so a multi-tool answer
-normally finishes without a swap. When the budget runs out, the request in flight finishes,
-the waiter goes next, and the busy model's new requests queue behind it, first come first
-served. A client's `release` ends this early. A busy model and a waiter needing the same
-card then take turns, paying a swap each way, as today's single admission slot does; a
-placement on the other card avoids that when one fits.
+A **busy** model keeps its card for as long as its work continues, without a time limit:
+requests in flight, and new requests that arrive in its windows. A long research answer or
+a coding agent working through tool calls is one continuous piece of work, and the user
+decided (2026-12-05) that it may hold the card. Other requests **for the same model** run
+on it in between (first come, first served on its lane); requests that need **another
+model** on that card wait until the model's work ends with a reply that is not a tool call
+(a harness that restarts the agent after each finished answer leaves that gap) or a window
+passes unused. Priorities (below) are how something more important gets in sooner.
 
 **Reload ahead.** When `keep_loaded` names a model that is not resident (it was released
 or its window passed, and another request took its card), it means "this model is needed
@@ -130,6 +120,44 @@ on its preferred card as soon as the residents in the way are idle and unprotect
 reload overlaps the tool's work instead of following it. Requests that name the same model
 collapse into one queued reload; when several clients name different models that need the
 same card, the most recent request wins and the others load when asked, as today.
+
+## Priorities
+
+Each request has a **priority**: `low`, `normal` or `high`. A request without one is
+`normal`: most clients (a coding harness, apps that do not know Kuno's API) send none.
+Vashti sends `high` for a person's messages and `low` for background work with no
+deadline (a "dream" pass, watching for deals).
+
+- Waiting requests are admitted highest priority first, then first come, first served.
+- Protection (windows, `keep_loaded`, a busy model's continuing work) holds only against
+  requests of the **same or lower** priority. A higher-priority request that has no other
+  placement does not wait for it.
+- A higher-priority request that has nowhere to run **pauses** lower-priority requests in
+  the way instead of waiting for them. A paused request is not cancelled, does not fail and
+  keeps its connection: it is resumed automatically once the higher-priority work is done
+  (its model reloaded if it was evicted), continuing from the token where it stopped, like
+  Vashti's continue feature but inside Kuno. Same-priority requests never pause each other.
+
+**Pausing and resuming (text, Kuno's own engines).** The paused request keeps its prompt
+tokens, the tokens generated so far and its sampler state (seed, RNG position), in memory
+only, never on disk. Its KV cache is kept in RAM if RAM allows, otherwise dropped and
+rebuilt on resume by prefilling prompt + generated tokens. Resumed output is the same as if
+it had never paused (same tokens, same sampler stream), as far as the engine is
+deterministic. Models served through Ollama cannot be paused mid-reply; there the
+higher-priority request waits for the reply to finish. Images and video can pause between
+denoising steps (keeping the latents) in a later phase; until then they finish first.
+
+**Keeping a paused connection alive.** A paused stream must not look dead to its client:
+- streaming requests get keep-alive output while paused: empty-content chunks on Ollama's
+  NDJSON (`"content": ""`, `done: false`), SSE comment lines on the OpenAI endpoints; both
+  are valid for clients and carry no text;
+- for requests **without** a priority (the client likely does not know Kuno and may have a
+  short timeout), Kuno first generates a small buffer of tokens ahead before yielding the
+  card, then releases them slowly during the pause, so clients that time out on missing
+  content (not only missing bytes) still see progress;
+- non-streaming requests (`stream: false`): the response status and headers are already
+  sent, and leading whitespace before the JSON body is valid JSON, so Kuno sends a space
+  now and then while paused.
 
 Then, in order, the first that works:
 
@@ -142,8 +170,9 @@ Then, in order, the first that works:
    shrink, load.
 5. **A slower placement on another device** that fits (steps 2-4 there): this is where a
    companion lands on the 3060.
-6. **Wait for the protecting windows to end** (at most the window), then evict → load on
-   the preferred card.
+6. **Wait** for the protected residents' work to end (a window passes, or a reply ends
+   without a tool call), then evict → load on the preferred card. A higher-priority request
+   pauses lower-priority work instead (above).
 7. Only if the model fits nowhere at all: `model_too_large`.
 
 Steps 4 and 5 are ordered by measured cost. For the companion case, the comparison is the
@@ -158,15 +187,20 @@ For direct use (nothing protected), step 3 simply gives the new model the B70.
 - Voice conversation: speech and transcription on the 3060 while the chat model holds the
   B70; requests in flight on each run at the same time.
 - Two large MoE models: RAM decides; the second evicts the first.
-- A quick tool: GLM replies with a weather tool call; the tool answers in 200 ms and GLM's
-  next turn arrives within the window → no swap.
+- A quick tool: GLM answers with five weather lookups; each tool returns in 200 ms and
+  GLM's next turn arrives within the window → no swap.
 - Two people (the user's edge case, 2026-12-05): person A's GLM reply ends in a tool call
-  whose tool uses another model; person B's Qwen request arrives first. GLM is in its
-  window, so B waits up to 5 s. If the tool's request arrives with `keep_loaded: [GLM]`,
-  its model goes to the 3060 and GLM stays; B runs once GLM's turn is done. If Vashti
-  knew the tool was slow and released GLM, or the window passed, Qwen takes the B70; a
-  later `keep_loaded: [GLM]` then queues GLM to reload once B's request finishes, so it
-  loads while the tool runs.
+  whose tool uses another model; person B's Qwen request (same priority) arrives first.
+  GLM is in its window, so B waits up to 5 s. If the tool's request arrives with
+  `keep_loaded: [GLM]`, its model goes to the 3060 and GLM stays; B runs once GLM's answer
+  ends without a tool call. If Vashti knew the tool was slow and released GLM, or the
+  window passed, Qwen takes the B70; a later `keep_loaded: [GLM]` then queues GLM to reload
+  once B's request finishes, so it loads while the tool runs.
+- A coding harness (no priority, so `normal`) runs an agent on a coding model for hours.
+  Another `normal` request for a different model on the B70 gets in when the agent's answer
+  ends and the harness starts the next one. A person's message from Vashti (`high`) pauses
+  the agent's request, runs, and the agent's request resumes where it stopped; the harness
+  only sees a slow stretch of output.
 
 ## Running in parallel
 
@@ -186,6 +220,8 @@ unknown fields, so clients that do not send them are unaffected):
   `/api/chat`, `/api/generate`, the OpenAI endpoints, `/kuno/v1/images/*`,
   `/kuno/v1/videos/generate`, vectorize and audio. Best effort: Kuno honours it when a
   placement allows, and never fails a request because of it.
+- `priority`: `"low" | "normal" | "high"` (absent: `normal`), accepted on the same
+  requests (above).
 - `release`: model names whose window ends now (a courtesy), accepted on the same requests
   (so a user switching to Images can release the chat model in the image request itself)
   and alone as `POST /kuno/v1/models/release {"models": [...]}` (a client starting a long
@@ -193,13 +229,13 @@ unknown fields, so clients that do not send them are unaffected):
 - `keep_alive` (Ollama's) keeps its meaning: how long a model may stay idle before it is
   unloaded; `0` unloads it after the request.
 - `/api/ps` reports each resident's device(s) and `size_vram`, as Ollama does.
-- `/kuno/v1/capabilities` gains `scheduling: {"keep_loaded": true, "release": true}` so Vashti can detect it.
+- `/kuno/v1/capabilities` gains `scheduling: {"keep_loaded": true, "release": true, "priority": true}` so Vashti can detect it.
 
 Vashti's side (Codex, via the coordination guide): send `keep_loaded: [<chat model>]` on
 requests it makes on the chat model's behalf (tool calls that run another model);
-release the chat model when it starts a tool it knows is slow, and in the first request
-when the user moves to another model directly (Images, a new chat with another model).
-Both are optional: without them Kuno's window still bounds every wait to seconds.
+release the chat model when it starts a tool it knows is slow; `priority: "high"` for a
+person's requests and `"low"` for background work. All optional: without them Kuno's window
+still bounds every wait on an idle model to seconds.
 
 ## Privacy
 
@@ -224,14 +260,17 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    eviction only (steps 1-3, 6); replace `evict_natives_except` and the pool's
    stop-everything calls. Behaviour on one card matches today; tests drive it with
    synthetic devices.
-3. **Second card and protection:** placements on the 3060, the inferred window and
-   `keep_loaded` (steps 5 and the companion examples); per-device lanes.
-4. **Elastic shrink and grow** for the MoE engines (step 4).
-5. **Images on the 3060:** upload verification in the image engine first, then the
-   streamed-weights placement.
-6. Coordination entry and Vashti integration (Codex), then install.
-7. Later: `kuno pull` into the catalog, and the Ollama fallback.
-8. Later: other hosts as devices (below).
+3. **Second card and protection:** placements on the 3060, the tool-call window,
+   `keep_loaded`, `release` and priority ordering (steps 5 and the companion examples);
+   per-device lanes.
+4. **Pause and resume** for Kuno's text engines: priority preemption, keep-alive output,
+   the token buffer for requests without a priority.
+5. **Elastic shrink and grow** for the MoE engines (step 4).
+6. **Images on the 3060:** upload verification in the image engine first, then the
+   streamed-weights placement; pausing images and video between steps.
+7. Coordination entry and Vashti integration (Codex), then install.
+8. Later: `kuno pull` into the catalog, and the Ollama fallback.
+9. Later: other hosts as devices (below).
 
 Each phase is installed only after on-host acceptance (switch times, companion cases,
 images, video, audio), as with earlier versions.
@@ -254,18 +293,21 @@ needs; nothing in phases 1-6 should assume one host.
 
 ## Decisions (user, 2026-12-04)
 
-- Protection window: **5 s** after every request, tool call or not.
+- Protection window: **5 s**, after a reply that ends in a tool call (revised 2026-12-05;
+  replies that end otherwise get none).
 - Keep a **VRAM reserve on the 3060** for the display.
 - **Build images on the 3060** (phase 5), including upload verification: smaller image
   models are coming that suit it.
 - A mesh of the user's hosts is a later goal; design for it, do not build it yet.
-- (2026-12-05) Kuno does **not** parse tool calls to hold models: what happens after a
-  reply is the client's decision. Every reply's end gets the 5 s window (a quick tool
-  never causes a swap); a waiting request waits it out instead of evicting; clients may
-  release early as a courtesy (`release`); there are no longer holds, so long-running
-  tools (a timer) block others for at most the window. `keep_loaded` naming an evicted
-  model queues its reload. `keep_loaded: []` no longer waives anything: one request
-  cannot cancel another's protection except by naming the model in `release`.
-- (2026-12-05) No hogging: once a request waits for a card, the protected model keeps it
-  for at most the waiter's budget (60 s default), then the waiter goes next. (A count of
-  follow-ups was rejected: it would split a multi-tool answer.)
+- (2026-12-05) Kuno does not guess from reply content; it only uses how a reply ended
+  (tool call or not). No long holds: a model idle after a tool call is protected for at
+  most the window; clients may release early. `keep_loaded` naming an evicted model queues
+  its reload. `keep_loaded: []` waives nothing.
+- (2026-12-05) No time budget: a busy model (long research answer, coding agent) may hold
+  its card as long as its work continues. Same-model requests share it; other models wait
+  for a reply that ends without a tool call. A count of follow-ups and a waiter's time
+  budget were both rejected.
+- (2026-12-05) Priorities low/normal/high (absent = normal). Higher pauses lower when it has
+  nowhere to run; the paused request resumes automatically on the same connection, kept
+  alive by empty chunks, and by a slow trickle of pre-generated tokens for requests without
+  a priority.
