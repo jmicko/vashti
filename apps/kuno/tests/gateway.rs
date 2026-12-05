@@ -95,7 +95,7 @@ impl Fixture {
             queue_timeout_seconds: 1,
             managed,
             image,
-            native_text: None,
+            native_text: Vec::new(),
             glm: None,
             ollama_takeover: None,
             vectorize: None,

@@ -447,9 +447,7 @@ fn artifacts(installation: &Installation, executable: Vec<u8>) -> Result<Vec<Art
     for (path, bytes, mode) in crate::gpu_driver::artifacts()? {
         artifacts.push(Artifact { path: path.into(), bytes, mode });
     }
-    artifacts.extend(native_text_artifacts(
-        installation.config.native_text.as_ref(),
-    )?);
+    artifacts.extend(native_text_artifacts(&installation.config.native_text)?);
     Ok(artifacts)
 }
 
@@ -783,7 +781,7 @@ fn validate_installed_config(original: &Config, current: &Config) -> Result<()> 
     let mut expected = original.clone();
     expected.managed = None;
     expected.image = None;
-    expected.native_text = None;
+    expected.native_text = Vec::new();
     expected.audio = None;
     expected.glm = None;
     expected.ollama_takeover = None;
@@ -793,7 +791,7 @@ fn validate_installed_config(original: &Config, current: &Config) -> Result<()> 
     let mut actual = current.clone();
     actual.managed = None;
     actual.image = None;
-    actual.native_text = None;
+    actual.native_text = Vec::new();
     actual.audio = None;
     actual.glm = None;
     actual.ollama_takeover = None;
@@ -966,43 +964,66 @@ pub fn configure_takeover(takeover: Option<crate::ollama_models::Config>) -> Res
 }
 
 const NATIVE_TEXT_WORKER: &str = "/usr/local/lib/kuno/native-text-worker";
+/// The first native text model's settings (later ones: `native-text-settings-<name>.json`).
 const NATIVE_TEXT_SETTINGS: &str = "/etc/kuno/native-text-settings.json";
-fn native_text_artifacts(config: Option<&crate::native_text::Config>) -> Result<Vec<Artifact>> {
-    let Some(config) = config else {
-        return Ok(Vec::new());
-    };
+/// A change to the native text models.
+pub enum NativeChange {
+    /// Adds the model, or replaces the one of its name.
+    Set(crate::native_text::Config),
+    /// Removes the model of this name.
+    Remove(String),
+    /// Removes them all.
+    Disable,
+}
+/// Each model's settings, owned where its configuration says they are.
+fn native_text_artifacts(configs: &[crate::native_text::Config]) -> Result<Vec<Artifact>> {
+    configs.iter().map(|c| native_settings_artifact(&c.settings, &c.settings)).collect()
+}
+/// The settings file at `source`, installed at `path`.
+fn native_settings_artifact(source: &Path, path: &Path) -> Result<Artifact> {
     // The settings only: the worker is this executable (`kuno llm-worker`); the retired lab
     // worker is no longer installed.
-    trusted_file(&config.settings)?;
-    let settings = fs::read(&config.settings).map_err(|_| "native_settings_read_failed")?;
+    trusted_file(source)?;
+    let settings = fs::read(source).map_err(|_| "native_settings_read_failed")?;
     if settings.len() > 64 * 1024 {
         return Err("native_runtime_invalid");
     }
     let _: serde_json::Value =
         serde_json::from_slice(&settings).map_err(|_| "native_settings_invalid")?;
-    Ok(vec![Artifact {
-        path: NATIVE_TEXT_SETTINGS.trim_start_matches('/').into(),
+    Ok(Artifact {
+        path: path.strip_prefix("/").map_err(|_| "native_settings_invalid")?.into(),
         bytes: settings,
         mode: 0o644,
-    }])
+    })
+}
+/// Where a model's settings are installed: where they are if it is enrolled; else the
+/// first model's path if free, else one named after the model.
+fn native_settings_path(configs: &[crate::native_text::Config], model: &str) -> PathBuf {
+    if let Some(c) = configs.iter().find(|c| c.model == model) {
+        return c.settings.clone();
+    }
+    if !configs.iter().any(|c| c.settings == Path::new(NATIVE_TEXT_SETTINGS)) {
+        return NATIVE_TEXT_SETTINGS.into();
+    }
+    let name: String = model
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b == b'.' { b as char } else { '-' })
+        .collect();
+    format!("/etc/kuno/native-text-settings-{name}.json").into()
 }
 fn attest_native_models(
     native: &crate::native_text::Config,
+    installed: &Path,
     installation: &crate::config::Config,
-    assets: &mut [Artifact],
+    settings: &mut Artifact,
 ) -> Result<()> {
-    let settings = assets
-        .iter_mut()
-        .find(|a| a.path == Path::new(NATIVE_TEXT_SETTINGS.trim_start_matches('/')))
-        .ok_or("native_settings_invalid")?;
     let mut model: crate::native_artifact::Settings =
         serde_json::from_slice(&settings.bytes).map_err(|_| "native_settings_invalid")?;
     if !(1..=8).contains(&model.shards.len()) || model.device_id != 0xe223 {
         return Err("native_settings_unsupported");
     }
     let source = fs::File::open(&native.settings).map_err(|_| "native_settings_unavailable")?;
-    let trusted = native.settings == Path::new(NATIVE_TEXT_SETTINGS)
-        && crate::native_artifact::trusted_settings(&source);
+    let trusted = native.settings == installed && crate::native_artifact::trusted_settings(&source);
     // The first shard where this host reads it (its metadata describes the model).
     let mut first = None;
     for item in model
@@ -1040,46 +1061,71 @@ fn attest_native_models(
 }
 /// Enroll optional source assets as OWNED files in the same reversible deployment
 /// as the gateway/configuration. Ordinary upgrades retain these exact assets.
-pub fn configure_native_text(native: Option<crate::native_text::Config>) -> Result<()> {
+pub fn configure_native_text(change: NativeChange) -> Result<()> {
     require_root()?;
     let transaction = Transaction::open(Path::new("/"), Path::new(SETUP))?;
     transaction.verify_installed()?;
     let mut installation = current_installation()?;
-    let mut native_assets = native_text_artifacts(native.as_ref())?;
-    if let Some(config) = &native {
-        attest_native_models(config, &installation.config, &mut native_assets)?;
-    }
-    if let Some(config) = &native {
-        config.validate()?;
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| "native_catalog_unavailable")?;
-        let response = client
-            .get(format!("http://{}/api/tags", installation.config.upstream))
-            .send()
-            .map_err(|_| "native_catalog_unavailable")?;
-        let value: serde_json::Value = response
-            .error_for_status()
-            .map_err(|_| "native_catalog_unavailable")?
-            .json()
-            .map_err(|_| "native_catalog_invalid")?;
-        if value["models"]
-            .as_array()
-            .ok_or("native_catalog_invalid")?
-            .iter()
-            .any(|m| m["name"] == config.model || m["model"] == config.model)
-        {
-            return Err("native_model_name_conflict");
+    let mut configs = installation.config.native_text.clone();
+    let mut added = None;
+    match change {
+        NativeChange::Disable => configs.clear(),
+        NativeChange::Remove(model) => {
+            let before = configs.len();
+            configs.retain(|c| c.model != model);
+            if configs.len() == before {
+                return Err("native_model_not_found");
+            }
+        }
+        NativeChange::Set(native) => {
+            native.validate()?;
+            let installed = native_settings_path(&configs, &native.model);
+            let mut asset = native_settings_artifact(&native.settings, &installed)?;
+            attest_native_models(&native, &installed, &installation.config, &mut asset)?;
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|_| "native_catalog_unavailable")?;
+            let response = client
+                .get(format!("http://{}/api/tags", installation.config.upstream))
+                .send()
+                .map_err(|_| "native_catalog_unavailable")?;
+            let value: serde_json::Value = response
+                .error_for_status()
+                .map_err(|_| "native_catalog_unavailable")?
+                .json()
+                .map_err(|_| "native_catalog_invalid")?;
+            if value["models"]
+                .as_array()
+                .ok_or("native_catalog_invalid")?
+                .iter()
+                .any(|m| m["name"] == native.model || m["model"] == native.model)
+            {
+                return Err("native_model_name_conflict");
+            }
+            let config = crate::native_text::Config {
+                executable: NATIVE_TEXT_WORKER.into(),
+                settings: installed,
+                ..native
+            };
+            match configs.iter_mut().find(|c| c.model == config.model) {
+                Some(c) => *c = config.clone(),
+                None => configs.push(config.clone()),
+            }
+            added = Some((config, asset));
         }
     }
-    installation.config.native_text = native.map(|mut config| {
-        config.executable = NATIVE_TEXT_WORKER.into();
-        config.settings = NATIVE_TEXT_SETTINGS.into();
-        config
-    });
+    // The other models' settings as installed; the changed one's as attested.
+    let mut native_assets = Vec::new();
+    for c in &configs {
+        match &added {
+            Some((a, asset)) if a.model == c.model => native_assets.push(asset.clone()),
+            _ => native_assets.push(native_settings_artifact(&c.settings, &c.settings)?),
+        }
+    }
+    installation.config.native_text = configs;
     installation.config.validate()?;
     require_image_engine(&installation.config)?;
     let executable = fs::read(std::env::current_exe().map_err(|_| "executable_unavailable")?)
@@ -1697,7 +1743,7 @@ mod tests {
             upstream: "127.0.0.1:11435".parse().unwrap(),
             state_dir: "/var/lib/kuno".into(),
             activation_file: Some(READY.into()),
-            native_text: None,
+            native_text: Vec::new(),
             glm: None,
             ollama_takeover: None,
             vectorize: None,
@@ -1772,13 +1818,38 @@ mod tests {
     fn native_enrollment_is_mutable_without_relaxing_listener_identity() {
         let original = configured_installation();
         let mut current = original.clone();
-        current.native_text = Some(crate::native_text::Config {
+        current.native_text = vec![crate::native_text::Config {
             model: "kuno-test:iq3_s".into(),
             executable: NATIVE_TEXT_WORKER.into(),
             settings: NATIVE_TEXT_SETTINGS.into(),
             pci_address: "0000:2d:00.0".into(),
+        }];
+        current.validate().unwrap();
+        // A second model, with its own settings.
+        let second = native_settings_path(&current.native_text, "kuno-other:bf16");
+        assert_eq!(second, Path::new("/etc/kuno/native-text-settings-kuno-other-bf16.json"));
+        assert_eq!(native_settings_path(&current.native_text, "kuno-test:iq3_s"), Path::new(NATIVE_TEXT_SETTINGS));
+        current.native_text.push(crate::native_text::Config {
+            model: "kuno-other:bf16".into(),
+            executable: NATIVE_TEXT_WORKER.into(),
+            settings: second,
+            pci_address: "0000:2d:00.0".into(),
         });
         current.validate().unwrap();
+        validate_installed_config(&original, &current).unwrap();
+        // One model is written as an object (as earlier versions read), more as a list.
+        let both = serde_json::to_value(&current).unwrap();
+        assert!(both["native_text"].is_array());
+        let read: Config = serde_json::from_value(both).unwrap();
+        assert_eq!(read.native_text.len(), 2);
+        current.native_text.truncate(1);
+        let one = serde_json::to_value(&current).unwrap();
+        assert!(one["native_text"].is_object());
+        let read: Config = serde_json::from_value(one).unwrap();
+        assert_eq!(read.native_text.len(), 1);
+        let mut dup = current.clone();
+        dup.native_text.push(dup.native_text[0].clone());
+        assert!(dup.validate().is_err());
         validate_installed_config(&original, &current).unwrap();
         current.upstream = "127.0.0.1:11999".parse().unwrap();
         assert!(validate_installed_config(&original, &current).is_err());

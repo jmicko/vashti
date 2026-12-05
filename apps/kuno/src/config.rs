@@ -24,7 +24,10 @@ pub struct Config {
     pub stream_idle_timeout_seconds: u64,
     pub managed: Option<crate::pool::PoolConfig>,
     pub image: Option<crate::image_runtime::ImageConfig>,
-    pub native_text: Option<crate::native_text::Config>,
+    /// Kuno's native text models (the first: its default). Written as one object while there
+    /// is one, the form earlier versions read; a list for more.
+    #[serde(with = "native_list")]
+    pub native_text: Vec<crate::native_text::Config>,
     /// Speech (CPU). Without it, a ready audio collection in the image models directory
     /// is used.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,7 +80,7 @@ impl Default for Config {
             stream_idle_timeout_seconds: 0,
             managed: None,
             image: None,
-            native_text: None,
+            native_text: Vec::new(),
             audio: None,
             glm: None,
             ollama_takeover: None,
@@ -127,10 +130,16 @@ impl Config {
         if let Some(managed) = &self.managed {
             managed.validate(&ports)?;
         }
-        if let Some(native) = &self.native_text {
+        for (i, native) in self.native_text.iter().enumerate() {
             native.validate()?;
             if self.managed.is_none() {
                 return Err("native_text_requires_managed_pool");
+            }
+            if self.native_text[..i]
+                .iter()
+                .any(|n| n.model == native.model || n.settings == native.settings)
+            {
+                return Err("native_text_configuration_invalid");
             }
         }
         if let Some(glm) = &self.glm {
@@ -138,10 +147,7 @@ impl Config {
             if self.managed.is_none() {
                 return Err("glm_requires_managed_pool");
             }
-            if self
-                .native_text
-                .as_ref()
-                .is_some_and(|n| n.model == glm.model)
+            if self.native_text.iter().any(|n| n.model == glm.model)
             {
                 return Err("glm_configuration_invalid");
             }
@@ -227,5 +233,31 @@ mod tests {
         ] {
             assert_eq!(config.validate(), Err("invalid_admission_bounds"));
         }
+    }
+}
+
+/// `native_text`: absent or null (none), one object, or a list.
+mod native_list {
+    use crate::native_text::Config;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Form {
+        One(Box<Config>),
+        Many(Vec<Config>),
+    }
+    pub fn serialize<S: Serializer>(v: &[Config], s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            [] => s.serialize_none(),
+            [one] => one.serialize(s),
+            many => many.serialize(s),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Config>, D::Error> {
+        Ok(match Option::<Form>::deserialize(d)? {
+            None => Vec::new(),
+            Some(Form::One(c)) => vec![*c],
+            Some(Form::Many(v)) => v,
+        })
     }
 }

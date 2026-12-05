@@ -93,7 +93,8 @@ pub struct Gateway {
     audio: crate::audio::AudioRuntime,
     image_readiness: Arc<crate::image_access::ImageReadiness>,
     image_fast_attention: bool,
-    native_runtime: crate::native_text::Runtime,
+    /// A worker for each `native_text` model, in order.
+    native_runtimes: Vec<crate::native_text::Runtime>,
     glm_runtime: crate::native_text::Runtime,
     /// Models served in Ollama's place, each with its worker.
     takeover: Vec<(crate::ollama_models::Model, crate::native_text::Runtime)>,
@@ -104,10 +105,11 @@ pub struct Gateway {
     vectorize_loaded: std::sync::Mutex<Option<String>>,
 }
 
-/// The native text models: the configured `native_text` one and GLM.
+/// The native text models: the configured `native_text` ones and GLM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Native {
-    Qwen,
+    /// A `native_text` model (its index).
+    Text(usize),
     Glm,
     /// A model taken over from Ollama (its index in `takeover`).
     Ollama(usize),
@@ -187,6 +189,7 @@ impl Gateway {
         let image_fast_attention = crate::image_engine::EMBEDDED_ENGINE;
         let image_readiness =
             crate::image_access::ImageReadiness::new(config.image.as_ref(), image_fast_attention);
+        let native_runtimes = config.native_text.iter().map(|_| Default::default()).collect();
         Ok(Arc::new(Self {
             config,
             client,
@@ -200,7 +203,7 @@ impl Gateway {
             audio: crate::audio::AudioRuntime::default(),
             image_readiness,
             image_fast_attention,
-            native_runtime: Default::default(),
+            native_runtimes,
             glm_runtime: Default::default(),
             takeover,
             image_runtime: Default::default(),
@@ -224,7 +227,9 @@ impl Gateway {
         self.image_shutdown.send_replace(true);
     }
     pub async fn evict_native_text(&self) -> Result<(), &'static str> {
-        self.native_runtime.evict().await?;
+        for r in &self.native_runtimes {
+            r.evict().await?;
+        }
         self.glm_runtime.evict().await?;
         for (_, r) in &self.takeover {
             r.evict().await?;
@@ -234,7 +239,11 @@ impl Gateway {
     }
     /// Every native model's worker but `keep`'s off the GPU.
     async fn evict_natives_except(&self, keep: Native) -> Result<(), &'static str> {
-        for n in [Native::Qwen, Native::Glm, Native::Vectorize].into_iter().chain((0..self.takeover.len()).map(Native::Ollama)) {
+        for n in [Native::Glm, Native::Vectorize]
+            .into_iter()
+            .chain((0..self.native_runtimes.len()).map(Native::Text))
+            .chain((0..self.takeover.len()).map(Native::Ollama))
+        {
             if n != keep {
                 self.native(n).evict().await?;
             }
@@ -243,7 +252,7 @@ impl Gateway {
     }
     fn native(&self, native: Native) -> &crate::native_text::Runtime {
         match native {
-            Native::Qwen => &self.native_runtime,
+            Native::Text(i) => &self.native_runtimes[i],
             Native::Glm => &self.glm_runtime,
             Native::Ollama(i) => &self.takeover[i].1,
             Native::Vectorize => &self.vectorize_runtime,
@@ -251,13 +260,8 @@ impl Gateway {
     }
     /// The native model a request names, if any.
     fn native_named(&self, name: &str) -> Option<Native> {
-        if self
-            .config
-            .native_text
-            .as_ref()
-            .is_some_and(|c| c.model == name)
-        {
-            Some(Native::Qwen)
+        if let Some(i) = self.config.native_text.iter().position(|c| c.model == name) {
+            Some(Native::Text(i))
         } else if self.config.glm.as_ref().is_some_and(|c| c.model == name) {
             Some(Native::Glm)
         } else {
@@ -267,7 +271,7 @@ impl Gateway {
     /// Catalog entries (`/api/tags` form) and names of the native models.
     fn native_catalog_entries(&self) -> Vec<(String, serde_json::Value)> {
         let mut v = Vec::new();
-        if let Some(c) = &self.config.native_text {
+        for c in &self.config.native_text {
             v.push((c.model.clone(), c.metadata()));
         }
         if let Some(c) = &self.config.glm {
@@ -1082,7 +1086,7 @@ async fn proxy(State(gateway): State<Arc<Gateway>>, request: Request) -> Respons
     if request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE) {
         return error(StatusCode::NOT_IMPLEMENTED, "protocol_upgrade_unsupported");
     }
-    if (gateway.config.native_text.is_some()
+    if (!gateway.config.native_text.is_empty()
         || gateway.config.glm.is_some()
         || !gateway.takeover.is_empty())
         && request.method() == Method::GET
@@ -1098,10 +1102,10 @@ async fn proxy(State(gateway): State<Arc<Gateway>>, request: Request) -> Respons
         return match pool.running().await {
             Ok(mut report) => {
                 if let Some(models) = report["models"].as_array_mut() {
-                    if gateway.native_runtime.resident()
-                        && let Some(config) = &gateway.config.native_text
-                    {
-                        models.push(config.metadata());
+                    for (config, r) in gateway.config.native_text.iter().zip(&gateway.native_runtimes) {
+                        if r.resident() {
+                            models.push(config.metadata());
+                        }
                     }
                     if gateway.glm_runtime.resident()
                         && let Some(config) = &gateway.config.glm
@@ -1144,7 +1148,7 @@ async fn forward(
 ) -> Response {
     let (mut parts, mut body) = request.into_parts();
     // (Any native model: Kuno's own, or one taken over from Ollama.)
-    if gateway.config.native_text.is_some()
+    if !gateway.config.native_text.is_empty()
         || gateway.config.glm.is_some()
         || !gateway.takeover.is_empty()
     {
@@ -1204,7 +1208,7 @@ async fn forward(
                 if let Some(native) = named {
                     if parts.uri.path() == "/api/show" {
                         let show = match native {
-                            Native::Qwen => gateway.config.native_text.as_ref().map(|c| c.show()),
+                            Native::Text(i) => Some(gateway.config.native_text[i].show()),
                             Native::Glm => gateway.config.glm.as_ref().map(|c| c.show()),
                             Native::Ollama(i) => Some(gateway.takeover[i].0.show()),
                             Native::Vectorize => None,
@@ -1899,7 +1903,7 @@ async fn native_inference(
     let mut value = value;
     let format = match native {
         // (The enrolled model's format: Qwen3.8 Flash Next's or Qwen4's.)
-        Native::Qwen => gateway.config.native_text.as_ref().map_or(crate::native_chat::Format::Qwen, |c| c.format()),
+        Native::Text(i) => gateway.config.native_text[i].format(),
         Native::Ollama(_) => crate::native_chat::Format::Qwen,
         Native::Glm => crate::native_chat::Format::Glm,
         Native::Vectorize => return error(StatusCode::NOT_FOUND, "model_not_found"),
@@ -1931,10 +1935,10 @@ async fn native_inference(
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
     let (model, launch) = match native {
-        Native::Qwen => match &gateway.config.native_text {
-            Some(c) => (c.model.clone(), c.launch()),
-            None => return error(StatusCode::SERVICE_UNAVAILABLE, "native_text_unavailable"),
-        },
+        Native::Text(i) => {
+            let c = &gateway.config.native_text[i];
+            (c.model.clone(), c.launch())
+        }
         Native::Glm => match gateway
             .config
             .glm

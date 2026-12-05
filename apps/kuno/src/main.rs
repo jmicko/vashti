@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 use tokio::net::TcpListener;
 
 const HELP: &str = "Kuno — local inference gateway (development)\n\n\
-Usage:\n  kuno [--host URL] [--config FILE] run MODEL [PROMPT] [OLLAMA_OPTIONS]\n  kuno [--host URL] [--config FILE] COMMAND [ARGS]\n    Commands: list (ls), ps, show, pull, push, stop, cp, rm, create\n  kuno fetch-models COLLECTION --directory ABSOLUTE_DIRECTORY\n  kuno serve [--config FILE]\n  kuno resources [--config FILE]\n  kuno check [--config FILE]\n  kuno doctor [--service ollama.service]\n  kuno install [--yes] [--service ollama.service] [--cli-user USER]\n  kuno upgrade [--yes] [--cli-user USER]\n  kuno configure-cli [--user USER]\n  kuno configure-managed (--workers FILE | --disable) [--yes]\n  kuno configure-image (--settings FILE | --disable) [--yes]\n  kuno configure-audio (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] | --disable) [--yes]\n  kuno configure-glm (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] [--context TOKENS] [--mmproj FILE] | --disable) [--yes]\n  kuno configure-vectorize (--workflow ID (--model GGUF [--gpu PCI_ADDRESS] | --disable) | --disable) [--yes]\n  kuno configure-takeover (--models OLLAMA_MODELS_DIRECTORY --model NAME... [--gpu PCI_ADDRESS] [--context TOKENS] | --disable) [--yes]\n  kuno configure-native-text (--settings FILE | --disable) [--yes]\n  kuno configure-timeouts [--response-headers SECONDS] [--stream-idle SECONDS] [--yes]\n  kuno recover [--yes]\n  kuno takeover-restore [--yes]\n  kuno takeover-plan [--config FILE] [--service ollama.service]\n  kuno takeover-bundle --output NEW_DIRECTORY [--config FILE] [--service ollama.service]\n\n\
+Usage:\n  kuno [--host URL] [--config FILE] run MODEL [PROMPT] [OLLAMA_OPTIONS]\n  kuno [--host URL] [--config FILE] COMMAND [ARGS]\n    Commands: list (ls), ps, show, pull, push, stop, cp, rm, create\n  kuno fetch-models COLLECTION --directory ABSOLUTE_DIRECTORY\n  kuno serve [--config FILE]\n  kuno resources [--config FILE]\n  kuno check [--config FILE]\n  kuno doctor [--service ollama.service]\n  kuno install [--yes] [--service ollama.service] [--cli-user USER]\n  kuno upgrade [--yes] [--cli-user USER]\n  kuno configure-cli [--user USER]\n  kuno configure-managed (--workers FILE | --disable) [--yes]\n  kuno configure-image (--settings FILE | --disable) [--yes]\n  kuno configure-audio (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] | --disable) [--yes]\n  kuno configure-glm (--models ABSOLUTE_DIRECTORY [--gpu PCI_ADDRESS] [--context TOKENS] [--mmproj FILE] | --disable) [--yes]\n  kuno configure-vectorize (--workflow ID (--model GGUF [--gpu PCI_ADDRESS] | --disable) | --disable) [--yes]\n  kuno configure-takeover (--models OLLAMA_MODELS_DIRECTORY --model NAME... [--gpu PCI_ADDRESS] [--context TOKENS] | --disable) [--yes]\n  kuno configure-native-text (--settings FILE | --remove MODEL | --disable) [--yes]\n  kuno configure-timeouts [--response-headers SECONDS] [--stream-idle SECONDS] [--yes]\n  kuno recover [--yes]\n  kuno takeover-restore [--yes]\n  kuno takeover-plan [--config FILE] [--service ollama.service]\n  kuno takeover-bundle --output NEW_DIRECTORY [--config FILE] [--service ollama.service]\n\n\
 Inference CLI endpoint: --host, KUNO_HOST, selected/installed config.listen, then 127.0.0.1:11434.\n\
 The original Ollama client is required on PATH; its readline history starts disabled.\n\
 OLLAMA_HOST never selects Kuno's CLI endpoint.\n\
@@ -154,11 +154,14 @@ async fn run() -> Result<(), &'static str> {
     if command == "configure-native-text" {
         let action = args.next().ok_or("missing_native_configuration")?;
         let native = match action.as_str() {
-            "--disable" => None,
+            // (Every native text model.)
+            "--disable" => systemd::NativeChange::Disable,
+            "--remove" => systemd::NativeChange::Remove(args.next().ok_or("missing_native_configuration")?),
+            // Adds the model, or replaces the one of its name.
             "--settings" => {
                 let path = args.next().ok_or("missing_native_configuration")?;
                 let bytes = std::fs::read(path).map_err(|_| "native_configuration_read_failed")?;
-                Some(serde_json::from_slice(&bytes).map_err(|_| "native_configuration_invalid")?)
+                systemd::NativeChange::Set(serde_json::from_slice(&bytes).map_err(|_| "native_configuration_invalid")?)
             }
             _ => return Err("unknown_argument"),
         };

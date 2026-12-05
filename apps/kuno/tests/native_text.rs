@@ -74,12 +74,20 @@ impl Fixture {
                     context_length: 4096,
                 }],
             }),
-            native_text: Some(native_text::Config {
-                model: "kuno-test:iq3_s".into(),
-                executable: "/bin/false".into(),
-                settings: "/nonexistent/native-settings.json".into(),
-                pci_address: "0000:2d:00.0".into(),
-            }),
+            native_text: vec![
+                native_text::Config {
+                    model: "kuno-test:iq3_s".into(),
+                    executable: "/bin/false".into(),
+                    settings: "/nonexistent/native-settings.json".into(),
+                    pci_address: "0000:2d:00.0".into(),
+                },
+                native_text::Config {
+                    model: "kuno-second:bf16".into(),
+                    executable: "/bin/false".into(),
+                    settings: "/nonexistent/native-settings-second.json".into(),
+                    pci_address: "0000:2d:00.0".into(),
+                },
+            ],
             ..Config::default()
         };
         let base = format!("http://{}", config.listen);
@@ -119,6 +127,7 @@ async fn native_metadata_extends_catalog_without_discarding_upstream_fields() {
     assert_eq!(tags["future_metadata"], true);
     assert_eq!(tags["query_seen"], "future=kept");
     assert_eq!(tags["models"][1]["name"], "kuno-test:iq3_s");
+    assert_eq!(tags["models"][2]["name"], "kuno-second:bf16");
     let models: serde_json::Value = c
         .get(format!("{}/v1/models", f.base))
         .send()
@@ -142,6 +151,16 @@ async fn native_metadata_extends_catalog_without_discarding_upstream_fields() {
         show["capabilities"],
         json!(["completion", "thinking", "tools", "continuation"])
     );
+    let show: serde_json::Value = c
+        .post(format!("{}/api/show", f.base))
+        .json(&json!({"model":"kuno-second:bf16"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(show["capabilities"][0], "completion");
     assert_eq!(f.forwards.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
