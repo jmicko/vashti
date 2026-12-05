@@ -442,12 +442,18 @@ pub(crate) fn ollama_drop_in(upstream: SocketAddr) -> String {
 }
 
 fn artifacts(installation: &Installation, executable: Vec<u8>) -> Result<Vec<Artifact>> {
+    let mut artifacts = core_artifacts(installation, executable)?;
+    artifacts.extend(native_text_artifacts(&installation.config.native_text)?);
+    Ok(artifacts)
+}
+
+/// The base files and Kuno's own Intel driver (from inside the executable): every deployment
+/// owns these, or replacing the deployment removes them.
+fn core_artifacts(installation: &Installation, executable: Vec<u8>) -> Result<Vec<Artifact>> {
     let mut artifacts = base_artifacts(installation, executable)?;
-    // Kuno's own Intel driver, from inside the executable.
     for (path, bytes, mode) in crate::gpu_driver::artifacts()? {
         artifacts.push(Artifact { path: path.into(), bytes, mode });
     }
-    artifacts.extend(native_text_artifacts(&installation.config.native_text)?);
     Ok(artifacts)
 }
 
@@ -1130,7 +1136,8 @@ pub fn configure_native_text(change: NativeChange) -> Result<()> {
     require_image_engine(&installation.config)?;
     let executable = fs::read(std::env::current_exe().map_err(|_| "executable_unavailable")?)
         .map_err(|_| "executable_unavailable")?;
-    let mut artifacts = base_artifacts(&installation, executable)?;
+    // (With the driver: a deployment without it would remove it.)
+    let mut artifacts = core_artifacts(&installation, executable)?;
     artifacts.extend(native_assets);
     transaction.replace(&artifacts, &mut SystemdHost { installation })
 }
