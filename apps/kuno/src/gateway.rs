@@ -1045,20 +1045,30 @@ async fn benchmark(State(gateway): State<Arc<Gateway>>, body: Bytes) -> Response
     };
     let mut targets = Vec::new();
     for c in &gateway.config.native_text {
-        targets.push(crate::benchmark::Target { model: c.model.clone(), launch: c.launch() });
+        targets.push(crate::benchmark::Target { model: c.model.clone(), launch: c.launch(), probe: crate::benchmark::Probe::Count });
     }
     if let Some(c) = &gateway.config.glm
         && let Ok(launch) = c.launch()
     {
-        targets.push(crate::benchmark::Target { model: c.model.clone(), launch });
+        targets.push(crate::benchmark::Target { model: c.model.clone(), launch, probe: crate::benchmark::Probe::Count });
     }
     for (m, _) in &gateway.takeover {
         if let Ok(launch) = m.launch() {
-            targets.push(crate::benchmark::Target { model: m.name.clone(), launch });
+            targets.push(crate::benchmark::Target { model: m.name.clone(), launch, probe: crate::benchmark::Probe::Count });
+        }
+    }
+    // Vectorize workflows, named by workflow id.
+    if let Some(v) = &gateway.config.vectorize {
+        for (id, model) in &v.workflows {
+            if let Some(w) = crate::vectorize::workflow(id)
+                && let Ok(launch) = model.launch(w)
+            {
+                targets.push(crate::benchmark::Target { model: id.clone(), launch, probe: crate::benchmark::Probe::Picture { prompt: w.prompt, context: w.context } });
+            }
         }
     }
     if !request.models.is_empty() {
-        if let Some(_) = request.models.iter().find(|m| !targets.iter().any(|t| &t.model == *m)) {
+        if request.models.iter().any(|m| !targets.iter().any(|t| &t.model == m) && m != kuno_protocol::QWEN_RECIPE && m != kuno_protocol::QWEN21_RECIPE && m != kuno_protocol::AUDIO_COLLECTION) {
             return error(StatusCode::NOT_FOUND, "model_not_found");
         }
         targets.retain(|t| request.models.contains(&t.model));
@@ -1085,8 +1095,22 @@ async fn benchmark(State(gateway): State<Arc<Gateway>>, body: Bytes) -> Response
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     }
+    // Image workflows whose collections are enabled, named by workflow (unless models were
+    // named and none of them is one).
+    let image_workflows: Vec<&'static str> = match &gateway.config.image {
+        Some(c) => [kuno_protocol::QWEN_RECIPE, kuno_protocol::QWEN21_RECIPE]
+            .into_iter()
+            .filter(|w| {
+                let ids: &[&str] = if *w == kuno_protocol::QWEN_RECIPE { &["qwen-image-2512-int8", "qwen-image-2512-fp8"] } else { &["qwen-image-2.1-int8"] };
+                c.collections.iter().any(|id| ids.contains(&id.as_str()))
+            })
+            .filter(|w| request.models.is_empty() || request.models.iter().any(|m| m == w))
+            .collect(),
+        None => Vec::new(),
+    };
     let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(4);
     let state_dir = gateway.config.state_dir.clone();
+    let gateway = gateway.clone();
     tokio::spawn(async move {
         let mut store = crate::benchmark::Store::load(&state_dir);
         for d in &devices {
@@ -1107,6 +1131,37 @@ async fn benchmark(State(gateway): State<Arc<Gateway>>, body: Bytes) -> Response
                     if run.expert_mib == Some(0) && run.outcome == "ok" {
                         fixed = run.vram_bytes;
                     }
+                    let mut line = serde_json::to_vec(&run).unwrap_or_default();
+                    line.push(b'\n');
+                    store.record(run);
+                    let _ = store.save(&state_dir);
+                    let _ = sender.send(Bytes::from(line)).await;
+                }
+            }
+        }
+        if let Some(config) = &gateway.config.image {
+            for workflow in &image_workflows {
+                let mut reference = None;
+                for device in &devices {
+                    let (run, pixels) = crate::benchmark::measure_image(&gateway.image_runtime, config, workflow, &device.pci_address, reference.as_ref()).await;
+                    if reference.is_none() {
+                        reference = pixels;
+                    }
+                    let mut line = serde_json::to_vec(&run).unwrap_or_default();
+                    line.push(b'\n');
+                    store.record(run);
+                    let _ = store.save(&state_dir);
+                    let _ = sender.send(Bytes::from(line)).await;
+                }
+            }
+        }
+        // The audio model (named by its collection), unless models were named without it.
+        if let Some(models) = audio_models(&gateway)
+            && gateway.config.audio.is_some()
+            && (request.models.is_empty() || request.models.iter().any(|m| m == kuno_protocol::AUDIO_COLLECTION))
+        {
+            for device in &devices {
+                for run in crate::benchmark::measure_audio(&models, &device.pci_address).await {
                     let mut line = serde_json::to_vec(&run).unwrap_or_default();
                     line.push(b'\n');
                     store.record(run);

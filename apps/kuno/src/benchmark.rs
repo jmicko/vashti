@@ -29,6 +29,85 @@ const CONTEXT: u32 = 4096;
 pub struct Target {
     pub model: String,
     pub launch: Launch,
+    pub probe: Probe,
+}
+
+/// What a run asks the model.
+#[derive(Clone, Debug)]
+pub enum Probe {
+    /// A language model continues a counting sequence (the check: the next numbers).
+    Count,
+    /// A picture model (vectorize) gets a synthetic picture with its workflow's prompt (the
+    /// check: the reply is SVG).
+    Picture { prompt: &'static str, context: u32 },
+}
+
+impl Probe {
+    /// The short request that shows the model is loaded, and the measured one.
+    fn requests(&self) -> (Request, Request) {
+        match self {
+            Probe::Count => (
+                Request { prompt: counting(3), outputs: 4, context: CONTEXT, picture: None },
+                Request { prompt: counting(COUNT_TO), outputs: OUTPUTS, context: CONTEXT, picture: None },
+            ),
+            Probe::Picture { prompt, context } => (
+                Request { prompt: (*prompt).into(), outputs: 4, context: *context, picture: Some(picture()) },
+                Request { prompt: (*prompt).into(), outputs: OUTPUTS, context: *context, picture: Some(picture()) },
+            ),
+        }
+    }
+    fn correct(&self, text: &str) -> bool {
+        match self {
+            Probe::Count => continues_count(text, COUNT_TO),
+            Probe::Picture { .. } => text.contains("<path") || text.contains("<circle") || text.contains("<ellipse") || text.contains("<svg"),
+        }
+    }
+}
+
+struct Request {
+    prompt: String,
+    outputs: u32,
+    context: u32,
+    picture: Option<Vec<u8>>,
+}
+
+/// A 256 x 256 PNG: a red disc on white (synthetic, so runs stay content-free).
+fn picture() -> Vec<u8> {
+    let side = 256u32;
+    let mut raw = Vec::with_capacity((side * (side * 3 + 1)) as usize);
+    for y in 0..side {
+        raw.push(0);
+        for x in 0..side {
+            let (dx, dy) = (x as i32 - 128, y as i32 - 128);
+            let inside = dx * dx + dy * dy < 80 * 80;
+            raw.extend_from_slice(if inside { &[220, 30, 30] } else { &[255, 255, 255] });
+        }
+    }
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in bytes {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&crc(&body).to_be_bytes());
+    };
+    let mut header = side.to_be_bytes().to_vec();
+    header.extend_from_slice(&side.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    chunk(b"IEND", &[]);
+    png
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -68,6 +147,12 @@ pub struct Run {
     pub prefill_tok_s: Option<f64>,
     pub decode_tokens: Option<u32>,
     pub decode_tok_s: Option<f64>,
+    /// Picture models: what one generation was (e.g. "512x512, 8 steps") and its time with
+    /// the model loaded.
+    #[serde(default)]
+    pub work: Option<String>,
+    #[serde(default)]
+    pub generate_s: Option<f64>,
     /// Whether the model continued the count correctly (a wrong result on a device means
     /// its output there cannot be trusted).
     pub output_correct: Option<bool>,
@@ -147,6 +232,8 @@ pub fn too_large(target: &Target, device: &Device, expert_mib: Option<u64>, fixe
         prefill_tok_s: None,
         decode_tokens: None,
         decode_tok_s: None,
+        work: None,
+        generate_s: None,
         output_correct: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
     }
@@ -236,18 +323,18 @@ struct Reply {
     eval_ns: u64,
 }
 
-async fn generate(worker: &mut Worker, prompt: &str, outputs: u32) -> Result<Reply, &'static str> {
+async fn generate(worker: &mut Worker, r: &Request) -> Result<Reply, &'static str> {
     let request = wire::Generate {
-        prompt: Zeroizing::new(prompt.as_bytes().to_vec()),
-        outputs,
-        context: CONTEXT,
+        prompt: Zeroizing::new(r.prompt.as_bytes().to_vec()),
+        outputs: r.outputs,
+        context: r.context,
         seed: 0,
         temperature: 0.,
         top_p: 1.,
         min_p: 0.,
         top_k: 1,
         continuation: false,
-        images: Vec::new(),
+        images: r.picture.iter().map(|p| Zeroizing::new(p.clone())).collect(),
     };
     let mut frame = Vec::new();
     wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;
@@ -314,6 +401,8 @@ pub async fn measure(target: &Target, device: &str, expert_mib: Option<u64>, col
         prefill_tok_s: None,
         decode_tokens: None,
         decode_tok_s: None,
+        work: None,
+        generate_s: None,
         output_correct: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
     };
@@ -331,24 +420,25 @@ async fn measure_into(run: &mut Run, target: &Target, files: &[PathBuf], device:
     if cold {
         uncache(files);
     }
+    let (first, measured) = target.probe.requests();
     let started = Instant::now();
     let mut worker = crate::native_text::start(&launch, &env).await?;
     let result = async {
         // Loaded means able to answer: a short request first, since some engines load
         // parts on first use (GLM's experts) or compile; the measured request follows.
-        generate(&mut worker, &counting(3), 4).await?;
+        generate(&mut worker, &first).await?;
         let loaded = started.elapsed().as_secs_f64();
         if cold {
             run.load_cold_s = Some(loaded);
         } else {
             run.load_warm_s = Some(loaded);
         }
-        let reply = generate(&mut worker, &counting(COUNT_TO), OUTPUTS).await?;
+        let reply = generate(&mut worker, &measured).await?;
         run.prefill_tokens = Some(reply.prompt_tokens);
         run.prefill_tok_s = rate(reply.prompt_tokens, reply.prompt_ns);
         run.decode_tokens = Some(reply.outputs);
         run.decode_tok_s = rate(reply.outputs, reply.eval_ns);
-        run.output_correct = Some(continues_count(&reply.text, COUNT_TO));
+        run.output_correct = Some(target.probe.correct(&reply.text));
         run.ram_bytes = match (available, available_bytes()) {
             (Some(before), Some(now)) => Some(before.saturating_sub(now)),
             _ => None,
@@ -365,12 +455,204 @@ async fn measure_into(run: &mut Run, target: &Target, files: &[PathBuf], device:
     if cold {
         let started = Instant::now();
         let mut worker = crate::native_text::start(&launch, &env).await?;
-        let answered = generate(&mut worker, &counting(3), 4).await;
+        let answered = generate(&mut worker, &first).await;
         run.load_warm_s = Some(started.elapsed().as_secs_f64());
         stop(worker).await;
         answered?;
     }
     Ok(())
+}
+
+/// An image workflow's run on `device`: two generations of a fixed synthetic prompt and seed,
+/// the first loading the model (its time less the second's is the load), the second with it
+/// resident. `reference`: the same picture from the first card measured; a card whose
+/// picture differs from it (PSNR under 30 dB) has its output marked wrong. Returns the
+/// picture for later cards to compare with.
+pub async fn measure_image(
+    runtime: &crate::image_residency::ImageRuntime,
+    config: &crate::image_runtime::ImageConfig,
+    workflow: &str,
+    device: &str,
+    reference: Option<&kuno_image::references::Pixels>,
+) -> (Run, Option<kuno_image::references::Pixels>) {
+    let (width, height, steps) = (512u32, 512u32, 8u32);
+    let mut run = Run {
+        model: workflow.to_owned(),
+        model_fingerprint: fingerprint(&[config.models.clone()]),
+        device: device.to_owned(),
+        kuno_version: env!("CARGO_PKG_VERSION").to_owned(),
+        expert_mib: None,
+        outcome: "ok".into(),
+        load_cold_s: None,
+        load_warm_s: None,
+        vram_bytes: None,
+        ram_bytes: None,
+        prefill_tokens: None,
+        prefill_tok_s: None,
+        decode_tokens: None,
+        decode_tok_s: None,
+        work: Some(format!("{width}x{height}, {steps} steps")),
+        generate_s: None,
+        output_correct: None,
+        measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+    };
+    let mut config = config.clone();
+    config.pci_address = device.to_owned();
+    let recipe = || kuno_protocol::ImageRecipe {
+        workflow: workflow.to_owned(),
+        prompt: "A red apple on a white table, studio light".into(),
+        negative_prompt: String::new(),
+        seed: "42".into(),
+        width,
+        height,
+        steps,
+        cfg: 4.0,
+        attention: Default::default(),
+        flow_shift: (workflow == kuno_protocol::QWEN_RECIPE).then_some(3.0),
+        reference_images: Vec::new(),
+    };
+    let Ok(executable) = std::env::current_exe() else {
+        run.outcome = "executable_unavailable".into();
+        return (run, None);
+    };
+    let baseline = used_bytes(device).await;
+    let available = available_bytes();
+    let generate = || async {
+        let (mut send, _receive) = tokio::sync::oneshot::channel();
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (previews, _) = tokio::sync::watch::channel(None);
+        let started = Instant::now();
+        let finished = runtime.run(&executable, &config, recipe(), &mut send, shutdown, previews).await;
+        (finished.output, started.elapsed().as_secs_f64())
+    };
+    let result = async {
+        let (first, loading) = generate().await;
+        first?;
+        run.ram_bytes = match (available, available_bytes()) {
+            (Some(before), Some(now)) => Some(before.saturating_sub(now)),
+            _ => None,
+        };
+        run.vram_bytes = match (used_bytes(device).await, baseline) {
+            (Some(now), Some(before)) => Some(now.saturating_sub(before)),
+            _ => None,
+        };
+        let (second, resident) = generate().await;
+        let picture = second?;
+        run.generate_s = Some(resident);
+        run.load_warm_s = Some((loading - resident).max(0.0));
+        use base64::Engine;
+        let pixels = kuno_image::references::decode(&[base64::engine::general_purpose::STANDARD.encode(&picture)])
+            .ok()
+            .and_then(|mut v| v.pop())
+            .ok_or("benchmark_image_unreadable")?;
+        run.output_correct = Some(reference.is_none_or(|r| psnr(r, &pixels) >= 30.0));
+        Ok::<_, &'static str>(pixels)
+    }
+    .await;
+    let _ = runtime.evict().await;
+    match result {
+        Ok(pixels) => (run, Some(pixels)),
+        Err(code) => {
+            run.outcome = code.into();
+            (run, None)
+        }
+    }
+}
+
+/// The audio model on `device`: speech of a fixed sentence twice (the first loads the
+/// model: its time less the second's is the load), then a transcription of that speech (the
+/// check: it gives the sentence back). Two runs: `<collection>/speak` and `/transcribe`.
+pub async fn measure_audio(models: &Path, device: &str) -> Vec<Run> {
+    const SENTENCE: &str = "The quick brown fox jumps over the lazy dog.";
+    let blank = |name: &str| Run {
+        model: format!("{}/{name}", kuno_protocol::AUDIO_COLLECTION),
+        model_fingerprint: fingerprint(&[models.to_path_buf()]),
+        device: device.to_owned(),
+        kuno_version: env!("CARGO_PKG_VERSION").to_owned(),
+        expert_mib: None,
+        outcome: "ok".into(),
+        load_cold_s: None,
+        load_warm_s: None,
+        vram_bytes: None,
+        ram_bytes: None,
+        prefill_tokens: None,
+        prefill_tok_s: None,
+        decode_tokens: None,
+        decode_tok_s: None,
+        work: None,
+        generate_s: None,
+        output_correct: None,
+        measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+    };
+    let (mut speak, mut listen) = (blank("speak"), blank("transcribe"));
+    speak.work = Some(format!("speech of a {}-character sentence", SENTENCE.len()));
+    let Ok(executable) = std::env::current_exe() else {
+        speak.outcome = "executable_unavailable".into();
+        return vec![speak];
+    };
+    let runtime = crate::audio::AudioRuntime::default();
+    let baseline = used_bytes(device).await;
+    let run = |job: crate::audio::Job| {
+        let runtime = &runtime;
+        let executable = &executable;
+        async move {
+            let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = chunks.clone();
+            let started = Instant::now();
+            let body = runtime
+                .run(executable, models, Some(device), job, std::future::pending(), move |b| {
+                    sink.lock().map(|mut c| c.extend(b)).is_ok()
+                })
+                .await?;
+            let pcm = std::mem::take(&mut *chunks.lock().map_err(|_| "audio_worker_failed")?);
+            Ok::<_, &'static str>((body, pcm, started.elapsed().as_secs_f64()))
+        }
+    };
+    let speech = || crate::audio::Job::Speak { text: SENTENCE.into(), language: Some("en".into()), voice: None, seed: 7 };
+    let result = async {
+        let (_, _, loading) = run(speech()).await?;
+        speak.vram_bytes = match (used_bytes(device).await, baseline) {
+            (Some(now), Some(before)) => Some(now.saturating_sub(before)),
+            _ => None,
+        };
+        let (_, pcm, resident) = run(speech()).await?;
+        speak.generate_s = Some(resident);
+        speak.load_warm_s = Some((loading - resident).max(0.0));
+        let seconds = pcm.len() as f64 / 2.0 / kuno_audio::SAMPLE_RATE as f64;
+        listen.work = Some(format!("transcription of {seconds:.1} s of speech"));
+        let mut wav = kuno_audio::wav::header(kuno_audio::SAMPLE_RATE, pcm.len() as u32);
+        wav.extend(pcm);
+        let (text, _, took) = run(crate::audio::Job::Transcribe { wav, language: Some("en".into()) }).await?;
+        listen.generate_s = Some(took);
+        let text = String::from_utf8_lossy(&text).to_lowercase();
+        let heard = text.contains("fox") && text.contains("dog");
+        speak.output_correct = Some(heard);
+        listen.output_correct = Some(heard);
+        Ok::<_, &'static str>(())
+    }
+    .await;
+    runtime.evict().await;
+    if let Err(code) = result {
+        speak.outcome = code.into();
+        listen.outcome = code.into();
+    }
+    vec![speak, listen]
+}
+
+/// Peak signal-to-noise ratio of two pictures' RGB (0 for different sizes).
+fn psnr(a: &kuno_image::references::Pixels, b: &kuno_image::references::Pixels) -> f64 {
+    if (a.width, a.height) != (b.width, b.height) || a.rgba.len() != b.rgba.len() {
+        return 0.0;
+    }
+    let (mut sum, mut n) = (0f64, 0f64);
+    for (x, y) in a.rgba.chunks(4).zip(b.rgba.chunks(4)) {
+        for c in 0..3 {
+            let d = x[c] as f64 - y[c] as f64;
+            sum += d * d;
+            n += 1.0;
+        }
+    }
+    if sum == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / (sum / n)).log10() }
 }
 
 #[cfg(test)]
@@ -385,6 +667,12 @@ mod tests {
         assert!(!continues_count(" 401, 402", 400));
         assert!(!continues_count(" garbage", 400));
         assert_eq!(counting(3), "1, 2, 3,");
+    }
+
+    #[test]
+    fn the_synthetic_picture_is_a_png() {
+        let png = picture();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.ends_with(&[0xae, 0x42, 0x60, 0x82]));
     }
 
     #[test]
@@ -405,6 +693,8 @@ mod tests {
             prefill_tok_s: None,
             decode_tokens: None,
             decode_tok_s: None,
+            work: None,
+            generate_s: None,
             output_correct: None,
             measured_unix: 0,
         };

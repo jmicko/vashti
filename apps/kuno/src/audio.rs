@@ -332,6 +332,11 @@ impl AudioRuntime {
         result
     }
 
+    /// Stops the worker now (the benchmark, between devices).
+    pub async fn evict(&self) {
+        *self.worker.lock().await = None;
+    }
+
     /// The device the last worker loaded onto.
     pub fn device(&self) -> Option<String> {
         self.device.lock().ok().and_then(|d| d.clone())

@@ -92,9 +92,24 @@ reload.
 | GLM 5.3 Flash IQ3_XXS | B70 | default | 71 s (to first reply) | 30.8 GB | 92 GB | 177 | 13.8-14.4 | correct |
 | GLM 5.3 Flash IQ3_XXS | B70 | none | fails to load (engine needs a minimum bank) | | | | | |
 | Llama 3.1 8B Q8_0 | B70 | — | 17 s | 8.3 GB | ~0 | 2532 | 62.0 | correct |
-| Llama 3.1 8B Q8_0 | 3060 | — | 25 s | 8.8 GB | ~0 | 26 | 35.5 | **wrong** |
+| Llama 3.1 8B Q8_0 | 3060 | — | 25 s | 8.8 GB | ~0 | 26 | 35.5 | **wrong** (fixed: below) |
 | Crimson Cafe 12B Q4_K_M | B70 | — | 15 s | 7.6 GB | ~0 | 1548 | 62.7 | correct |
-| Crimson Cafe 12B Q4_K_M | 3060 | — | 25 s | 8.3 GB | ~0 | 16 | 30.8 | **wrong** |
+| Crimson Cafe 12B Q4_K_M | 3060 | — | 25 s | 8.3 GB | ~0 | 16 | 30.8 | **wrong** (fixed: below) |
+
+After the NVIDIA kernel fix (cd3e1c2a) and with images, vectorize and audio added:
+
+| Model | Card | Load | VRAM | Speed | Output |
+|---|---|---|---|---|---|
+| Llama 3.1 8B Q8_0 | 3060 | 26 s | 8.8 GB | prefill 349 tok/s, decode 35.7 | correct |
+| Crimson Cafe 12B Q4_K_M | 3060 | 25 s | 8.3 GB | prefill 117, decode 31.7 | correct |
+| Unlimited-SVG | B70 | 19 s | 8.0 GB | prefill 1567, decode 275 | correct (SVG) |
+| Unlimited-SVG | 3060 | fails to start (its vision encoder; to look at) | | | |
+| Qwen Image 2512 | B70 / 3060 | 14 s / 19 s | 19.6 / 7.3 GB | 512x512, 8 steps: 3.7 s / 29.5 s | 3060 matches the B70 |
+| Qwen Image 2.1 | B70 / 3060 | 5.5 s / 12.9 s | 8.9 / 8.5 GB | 512x512, 8 steps: 3.4 s / 13.8 s | 3060 matches the B70 |
+| LFM3 audio | B70 / 3060 | 5.4 s / 6.1 s | 2.6 / 2.5 GB | a 3 s sentence: speak 0.2 / 0.4 s, transcribe 0.1 / 0.2 s | heard back right |
+
+(Image load is the first generation's time less the second's; the check compares the 3060's
+picture with the B70's, PSNR >= 30 dB.)
 
 Qwen3.8 and Qwen4 need more than the 3060's 12 GB even without experts (recorded as
 `model_too_large`, not loaded). Kuno's text engine runs on the 3060 but its output is
@@ -309,6 +324,31 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
 
 Each phase is installed only after on-host acceptance (switch times, companion cases,
 images, video, audio), as with earlier versions.
+
+## Later: quantize on load (one file, several sizes)
+
+The user's idea (2026-12-05): keep one high-precision copy of a model (e.g. Qwen4 BF16) and
+make smaller quantizations from it when loading, so one download gives several sizes: a
+small one for speed or a small card, the full one for quality.
+
+- **How:** Kuno reads the BF16 tensors and quantizes while loading: on the GPU for the
+  weights the GPU holds (fast; the upload is the same), on the CPU in parallel for experts
+  kept in RAM. Formats with a simple recipe come first (Q8_0, Q6_K, Q5_K, Q4_K); i-quants
+  (IQ3_S, IQ2) need a search per block and an importance matrix, so they come later if at all.
+- **Cost:** a load reads the full BF16 file (Qwen4: 111 GB, the same read as today), plus
+  the quantization (seconds on the GPU; tens of seconds on 16 CPU cores for RAM experts).
+  The benchmark measures each.
+- **Gain:** RAM and VRAM drop with the size (Qwen4's RAM experts: ~64 GB at BF16, ~18 GB at
+  Q4_K), and decode, bound by memory bandwidth, speeds up roughly in proportion. A Q4 model
+  might leave room for a second model in RAM, or fit a smaller card.
+- **Quality:** the same as the usual quantization of that type without an importance
+  matrix; an importance matrix (small, computed once per model) can be added for the K-quants.
+- **Scheduler:** each size is another placement of the model (its own memory, load time and
+  speed from the benchmark); a request may name a size, else the scheduler picks the best
+  that fits. Optionally a size used often can be cached on disk, if the user wants the
+  space traded for load time.
+- **Limit:** it needs a high-precision source; Qwen3.8 IQ3_S and GLM IQ3_XXS cannot be
+  made larger.
 
 ## Later: other hosts (a mesh)
 
