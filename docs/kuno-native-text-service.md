@@ -45,7 +45,15 @@ specifies its contract; installation and live acceptance are recorded separately
 ## Enrollment and model identity
 
 `Config.native_text` is optional and defaults to absent. When absent, ordinary
-Ollama forwarding is unchanged. Enrollment supplies a unique `kuno-` model name,
+Ollama forwarding is unchanged. It holds one model (written as one object, the form
+earlier versions read) or several (a list); each has its own worker and settings file,
+and they evict each other on the GPU. `kuno configure-native-text --settings FILE` adds
+a model or replaces the one of its name, `--remove MODEL` drops one and `--disable` drops
+all. The first model's settings are installed at `/etc/kuno/native-text-settings.json`,
+later ones at `/etc/kuno/native-text-settings-<name>.json`. Enrollment records the
+model's details (chat format, family, quantization, size) from its first shard; the chat
+format picks the prompt encoder (`qwen35`: Qwen3.8's, `qwen4`: Qwen4's).
+Enrollment supplies a unique `kuno-` model name,
 an absolute frozen worker executable, an absolute settings JSON path, and its
 physical PCI address. The first local name is
 `kuno-qwen3.8-flash-next:iq3_s`. It refers to the original two DASLab IQ3_S shards
