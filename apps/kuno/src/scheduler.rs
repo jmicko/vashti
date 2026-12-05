@@ -1,0 +1,267 @@
+//! Which loaded models to stop so a model can load (docs/kuno-scheduler.md, phase 2).
+//!
+//! A pure decision over what is loaded now (residents), the live free memory of each GPU and
+//! of the host, and the memory the model about to load needs, as the benchmark measured it on
+//! that GPU (`benchmarks.json`). Nothing about any card or model is assumed: a model never
+//! measured on the card (or whose files changed since) is treated as needing everything,
+//! which is what Kuno did before the scheduler, and so is a resident whose use of memory is
+//! unknown.
+//!
+//! The gateway applies a plan, then asks again with fresh numbers, until the model is
+//! resident or fits (each round stops at least one resident, so this ends).
+
+/// Memory a model holds when loaded with the engine's defaults, and how long it takes to load.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Footprint {
+    pub vram: u64,
+    pub ram: u64,
+    /// Seconds from start to a first reply, with its files in the page cache.
+    pub load_s: f64,
+}
+
+/// Something loaded: a worker on a GPU (or Ollama's own loaded models: `device` None, any GPU).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resident {
+    /// The gateway's name for it (e.g. `text:<model>`, `image`, `ollama:<pci>`).
+    pub unit: String,
+    pub device: Option<String>,
+    /// `None`: unknown (not measured, or not measurable, like an image worker whose memory
+    /// grows with the picture): stopped whenever its GPU, or the host's RAM, is needed.
+    pub footprint: Option<Footprint>,
+    /// Running a request now: never stopped (the model waits for it instead).
+    pub busy: bool,
+    /// Seconds since its last request.
+    pub idle_s: f64,
+    /// Holds memory only on its own GPU (not host RAM), so a model of unknown needs on
+    /// another GPU leaves it (Ollama's workers: as Kuno did before the scheduler).
+    pub gpu_only: bool,
+}
+
+/// The model about to run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Need {
+    pub unit: String,
+    pub device: String,
+    /// `None`: never measured here: every other resident is stopped (but `gpu_only` ones on
+    /// other GPUs).
+    pub footprint: Option<Footprint>,
+}
+
+/// Free memory now: per GPU (PCI address, free bytes) and the host's available RAM.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Free {
+    pub vram: Vec<(String, u64)>,
+    pub ram: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Plan {
+    /// Loaded already.
+    Ready,
+    /// Load it now (it fits, or nothing more can be stopped: the engine then decides, as
+    /// before; the language engines size their expert cache from what is free).
+    Load,
+    /// Stop these, then ask again.
+    Evict(Vec<String>),
+    /// Only busy residents are in the way: ask again when one finishes.
+    Wait,
+}
+
+/// Room kept free beyond a measured footprint (allocations vary a little between loads).
+pub const VRAM_MARGIN: u64 = 1 << 30;
+pub const RAM_MARGIN: u64 = 2 << 30;
+
+pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
+    if residents.iter().any(|r| r.unit == need.unit) {
+        return Plan::Ready;
+    }
+    let same_device = |r: &Resident| r.device.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&need.device));
+    let Some(want) = need.footprint else {
+        // Unknown needs: everything else goes.
+        let in_way: Vec<&Resident> = residents.iter().filter(|r| same_device(r) || !r.gpu_only).collect();
+        return settle(in_way.iter().filter(|r| !r.busy).map(|r| r.unit.clone()).collect(), in_way.iter().any(|r| r.busy));
+    };
+    let free_vram = free.vram.iter().find(|(d, _)| d.eq_ignore_ascii_case(&need.device)).map_or(0, |(_, f)| *f);
+    let mut vram_short = (want.vram + VRAM_MARGIN).saturating_sub(free_vram);
+    let mut ram_short = if want.ram > 0 { (want.ram + RAM_MARGIN).saturating_sub(free.ram) } else { 0 };
+    // Residents of unknown needs on this GPU always go (they may grow into the new model's
+    // memory); elsewhere, when RAM is short.
+    let mut evict: Vec<String> = Vec::new();
+    let mut busy_in_way = false;
+    for r in residents.iter().filter(|r| r.footprint.is_none()) {
+        if same_device(r) || (ram_short > 0 && !r.gpu_only) {
+            if r.busy {
+                busy_in_way = true;
+            } else {
+                evict.push(r.unit.clone());
+            }
+        }
+    }
+    if !evict.is_empty() || busy_in_way {
+        // What they free is unknown: ask again with fresh numbers.
+        return settle(evict, busy_in_way);
+    }
+    if vram_short == 0 && ram_short == 0 {
+        return Plan::Load;
+    }
+    // The cheapest to lose first: long idle and quick to load again.
+    let mut candidates: Vec<&Resident> = residents
+        .iter()
+        .filter(|r| (vram_short > 0 && same_device(r)) || (ram_short > 0 && r.footprint.is_some_and(|f| f.ram > 0)))
+        .collect();
+    candidates.sort_by(|a, b| value(a).total_cmp(&value(b)));
+    for r in candidates {
+        if vram_short == 0 && ram_short == 0 {
+            break;
+        }
+        let f = r.footprint.expect("unknown footprints handled above");
+        let frees_vram = same_device(r) && vram_short > 0;
+        let frees_ram = ram_short > 0 && f.ram > 0;
+        if !frees_vram && !frees_ram {
+            continue;
+        }
+        if r.busy {
+            busy_in_way = true;
+            continue;
+        }
+        if same_device(r) {
+            vram_short = vram_short.saturating_sub(f.vram);
+        }
+        ram_short = ram_short.saturating_sub(f.ram);
+        evict.push(r.unit.clone());
+    }
+    if vram_short > 0 || ram_short > 0 {
+        // Not enough even then: wait for busy ones, else stop what helps and load anyway.
+        if busy_in_way {
+            return Plan::Wait;
+        }
+    }
+    settle(evict, false)
+}
+
+fn settle(evict: Vec<String>, busy: bool) -> Plan {
+    if !evict.is_empty() {
+        Plan::Evict(evict)
+    } else if busy {
+        Plan::Wait
+    } else {
+        Plan::Load
+    }
+}
+
+/// How much keeping a resident is worth: its reload time, less the longer it sits unused.
+fn value(r: &Resident) -> f64 {
+    let load = r.footprint.map_or(0.0, |f| f.load_s);
+    (load + 1.0) / (r.idle_s / 60.0 + 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const GB: u64 = 1 << 30;
+    const B70: &str = "0000:2d:00.0";
+    const RTX: &str = "0000:04:00.0";
+
+    fn fp(vram_gb: f64, ram_gb: f64, load_s: f64) -> Option<Footprint> {
+        Some(Footprint { vram: (vram_gb * GB as f64) as u64, ram: (ram_gb * GB as f64) as u64, load_s })
+    }
+    fn res(unit: &str, device: &str, footprint: Option<Footprint>, idle_s: f64) -> Resident {
+        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false }
+    }
+    fn need(unit: &str, device: &str, footprint: Option<Footprint>) -> Need {
+        Need { unit: unit.into(), device: device.into(), footprint }
+    }
+    fn free(b70: f64, rtx: f64, ram: f64) -> Free {
+        Free { vram: vec![(B70.into(), (b70 * GB as f64) as u64), (RTX.into(), (rtx * GB as f64) as u64)], ram: (ram * GB as f64) as u64 }
+    }
+
+    #[test]
+    fn resident_model_is_ready() {
+        let r = [res("text:llama", B70, fp(8.3, 0.4, 13.0), 5.0)];
+        assert_eq!(plan(&need("text:llama", B70, fp(8.3, 0.4, 13.0)), &r, &free(0.0, 0.0, 0.0)), Plan::Ready);
+    }
+
+    #[test]
+    fn measured_models_share_a_card_when_they_fit() {
+        let r = [res("text:llama", B70, fp(8.3, 0.4, 13.0), 5.0)];
+        assert_eq!(plan(&need("vectorize:svg", B70, fp(8.0, 4.9, 18.0)), &r, &free(23.0, 11.0, 100.0)), Plan::Load);
+    }
+
+    #[test]
+    fn a_whole_card_model_evicts_what_is_on_its_card_only() {
+        // Qwen4 takes what the card holds (its expert cache): Llama on the B70 goes, audio on
+        // the 3060 stays.
+        let r = [res("text:llama", B70, fp(8.3, 0.4, 13.0), 5.0), res("text:small", RTX, fp(2.5, 0.0, 6.0), 1.0)];
+        assert_eq!(plan(&need("text:qwen4", B70, fp(30.4, 61.0, 63.0)), &r, &free(23.0, 9.0, 100.0)), Plan::Evict(vec!["text:llama".into()]));
+    }
+
+    #[test]
+    fn cheapest_to_lose_goes_first() {
+        // 10 GB short: the quick-to-reload, long-idle model goes, not the slow one.
+        let r = [res("text:glm", B70, fp(12.0, 0.0, 70.0), 30.0), res("text:llama", B70, fp(8.3, 0.0, 13.0), 600.0), res("text:crimson", B70, fp(7.6, 0.0, 12.0), 900.0)];
+        let p = plan(&need("text:big", B70, fp(13.0, 0.0, 20.0)), &r, &free(3.5, 11.0, 100.0));
+        assert_eq!(p, Plan::Evict(vec!["text:crimson".into(), "text:llama".into()]));
+    }
+
+    #[test]
+    fn host_ram_decides_between_large_moe_models() {
+        // GLM's 92 GB of experts in RAM leave no room for Qwen4's 61 GB, whatever the cards hold.
+        let r = [res("text:glm", B70, fp(30.8, 92.0, 71.0), 10.0)];
+        let p = plan(&need("text:qwen4", RTX, fp(10.0, 61.0, 63.0)), &r, &free(1.0, 11.0, 25.0));
+        assert_eq!(p, Plan::Evict(vec!["text:glm".into()]));
+    }
+
+    #[test]
+    fn unmeasured_model_clears_everything_as_before() {
+        let mut ollama = res("ollama:rtx", RTX, None, 1.0);
+        ollama.gpu_only = true;
+        let r = [res("text:llama", B70, fp(8.3, 0.4, 13.0), 5.0), res("image", RTX, None, 1.0), ollama.clone()];
+        assert_eq!(plan(&need("text:new", B70, None), &r, &free(23.0, 0.0, 100.0)), Plan::Evict(vec!["text:llama".into(), "image".into()]));
+        // On its own card, Ollama's worker goes too.
+        let p = plan(&need("text:new", RTX, None), &r, &free(23.0, 0.0, 100.0));
+        assert_eq!(p, Plan::Evict(vec!["text:llama".into(), "image".into(), "ollama:rtx".into()]));
+    }
+
+    #[test]
+    fn unknown_resident_on_the_card_always_goes() {
+        // An image worker's memory grows with the picture: it never shares a card with a load.
+        let r = [res("image", B70, None, 1.0), res("text:llama", RTX, fp(8.8, 0.0, 26.0), 1.0)];
+        assert_eq!(plan(&need("text:svg", B70, fp(8.0, 4.9, 18.0)), &r, &free(12.0, 3.0, 100.0)), Plan::Evict(vec!["image".into()]));
+        // On the other card, with RAM to spare, it stays.
+        assert_eq!(plan(&need("text:svg", RTX, fp(5.0, 4.9, 18.0)), &r, &free(12.0, 3.0, 100.0)), Plan::Evict(vec!["text:llama".into()]));
+    }
+
+    #[test]
+    fn busy_residents_are_waited_for() {
+        let mut r = res("text:llama", B70, fp(8.3, 0.0, 13.0), 0.0);
+        r.busy = true;
+        assert_eq!(plan(&need("text:qwen4", B70, fp(30.4, 61.0, 63.0)), &[r.clone()], &free(23.0, 11.0, 100.0)), Plan::Wait);
+        assert_eq!(plan(&need("text:new", B70, None), &[r], &free(23.0, 11.0, 100.0)), Plan::Wait);
+    }
+
+    #[test]
+    fn nothing_left_to_stop_loads_anyway() {
+        // Memory held outside Kuno (the display): the engine decides, as before.
+        assert_eq!(plan(&need("text:qwen4", B70, fp(30.4, 61.0, 63.0)), &[], &free(29.0, 11.0, 100.0)), Plan::Load);
+    }
+
+    #[test]
+    fn rounds_end() {
+        // Applying each plan (dropping what it evicts) reaches Load or Ready.
+        let mut r = vec![
+            res("a", B70, fp(5.0, 10.0, 5.0), 1.0),
+            res("b", B70, None, 2.0),
+            res("c", RTX, fp(5.0, 50.0, 50.0), 3.0),
+            res("d", RTX, None, 4.0),
+        ];
+        let n = need("e", B70, fp(30.0, 60.0, 60.0));
+        for _ in 0..=r.len() {
+            match plan(&n, &r, &free(1.0, 1.0, 10.0)) {
+                Plan::Evict(units) => r.retain(|x| !units.contains(&x.unit)),
+                Plan::Load => return,
+                other => panic!("{other:?}"),
+            }
+        }
+        panic!("did not settle");
+    }
+}

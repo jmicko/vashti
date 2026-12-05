@@ -96,6 +96,10 @@ fn settings(path: &str) -> Result<(Vec<PathBuf>, Option<PathBuf>), &'static str>
 
 /// The settings' vision encoder (mmproj), if it names one.
 pub(crate) fn vision_source(path: &str) -> Option<PathBuf> {
+    // A settings file is small JSON; a model file (GGUF, gigabytes) is never read for it.
+    if std::fs::metadata(path).ok()?.len() > 1 << 20 {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     v["mmproj"]["path"].as_str().map(PathBuf::from)

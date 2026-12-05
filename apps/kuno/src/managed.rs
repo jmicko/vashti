@@ -586,6 +586,10 @@ impl ManagedWorker {
 
     /// Stops only this owned worker after all jobs release their reservation.
     /// The reservation completes only after the process group is proven empty.
+    /// Whether its Ollama process is running (it may hold models on its GPU).
+    pub fn running(&self) -> bool {
+        self.pid.load(Ordering::Acquire) != 0
+    }
     pub async fn stop(&self) -> Result<()> {
         let mut lease = self.reservations.acquire(self.scope()).await?;
         let mut state = self.state.lock().await;

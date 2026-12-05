@@ -1,6 +1,7 @@
 # Kuno scheduler: one residency manager for every model and GPU
 
-Status: **design, for the user's review (2026-12-04). Nothing here is built yet.**
+Status (2026-12-05): phase 1 (benchmark) and phase 2 (scheduler core) built on
+`claude/scheduler`, not installed. Phases 3 onward are design.
 
 ## Why
 
@@ -310,6 +311,27 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    eviction only (steps 1-3, 6); replace `evict_natives_except` and the pool's
    stop-everything calls. Behaviour on one card matches today; tests drive it with
    synthetic devices.
+   *Built (2026-12-05):* `apps/kuno/src/scheduler.rs` (the decision, pure, with tests on
+   synthetic devices) and `Gateway::make_room`, which replaces the stop-everything calls
+   for native text models, vectorize and pictures. What it does now:
+   - a model measured on its GPU (`benchmarks.json`, the engine's defaults, same files)
+     loads beside what is there when the GPU's free memory, less a 1 GiB margin, and the
+     host's available RAM, less 2 GiB, hold it; else the residents cheapest to lose (quick
+     to reload, long idle) are stopped until it fits. On the B70, Llama 8B, Crimson Cafe
+     12B and Unlimited-SVG stay loaded together (~24 GB); Qwen4 stops all three; Llama
+     after Qwen4 stops Qwen4;
+   - a model never measured on its GPU (or whose files changed), and every picture (its
+     memory grows with the size; not measured yet), stops every other resident, except
+     Ollama's workers on other GPUs: Kuno's behaviour before the scheduler;
+   - a resident of unknown memory (the image worker, Ollama's workers) is stopped whenever
+     a load needs its GPU, or RAM;
+   - Ollama's own loaded models (outside Kuno's workers) are unloaded before any load, as
+     before.
+   Requests forwarded to Ollama keep their old path (every native model stopped; the pool
+   places them), and the global admission lease still runs one request at a time, so
+   waiting on busy residents (step 6) only matters once lanes exist (phase 3).
+   Known limit: footprints are what a model holds after a short reply, not its peak (an
+   SVG job's picture encoding, a long context), hence the margin.
 3. **Second card and protection:** placements on the 3060, the tool-call window,
    `keep_loaded`, `release` and priority ordering (steps 5 and the companion examples);
    per-device lanes.

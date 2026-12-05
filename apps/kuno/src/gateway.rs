@@ -117,6 +117,48 @@ enum Native {
     Vectorize,
 }
 
+/// How the scheduler stops a resident.
+enum Stop {
+    Native(Native),
+    Image,
+    /// Ollama's workers on a GPU.
+    Ollama(String),
+}
+
+/// What the benchmark measured for `model` on `device` with the engine's defaults, if the
+/// run was good and (given the launch) the model's files are the ones measured.
+fn measured(store: &crate::benchmark::Store, model: &str, device: &str, launch: Option<&crate::native_text::Launch>) -> Option<crate::scheduler::Footprint> {
+    let fingerprint = launch.map(|l| crate::benchmark::fingerprint(&crate::benchmark::files(l)));
+    let run = store.runs.iter().find(|r| {
+        r.model == model
+            && r.device.eq_ignore_ascii_case(device)
+            && r.expert_mib.is_none()
+            && r.outcome == "ok"
+            && r.output_correct != Some(false)
+            && fingerprint.as_ref().is_none_or(|f| *f == r.model_fingerprint)
+    })?;
+    Some(crate::scheduler::Footprint {
+        vram: run.vram_bytes?,
+        ram: run.ram_bytes.unwrap_or(0),
+        load_s: run.load_warm_s.or(run.load_cold_s).unwrap_or(30.0),
+    })
+}
+
+/// Free memory now: each GPU's (as its driver reports it) and the host's available RAM.
+async fn live_free() -> crate::scheduler::Free {
+    let vram = crate::resources::hardware()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|g| {
+            let m = g.memory?;
+            let free = m.free_bytes.or_else(|| m.used_bytes.map(|u| m.total_bytes.saturating_sub(u)))?;
+            Some((g.pci_address, free))
+        })
+        .collect();
+    crate::scheduler::Free { vram, ram: crate::benchmark::available_bytes().unwrap_or(0) }
+}
+
 impl Gateway {
     pub fn new(config: Config, token: &str) -> Result<Arc<Self>, &'static str> {
         let admission = Admission::new(
@@ -237,19 +279,6 @@ impl Gateway {
         self.vectorize_runtime.evict().await?;
         Ok(())
     }
-    /// Every native model's worker but `keep`'s off the GPU.
-    async fn evict_natives_except(&self, keep: Native) -> Result<(), &'static str> {
-        for n in [Native::Glm, Native::Vectorize]
-            .into_iter()
-            .chain((0..self.native_runtimes.len()).map(Native::Text))
-            .chain((0..self.takeover.len()).map(Native::Ollama))
-        {
-            if n != keep {
-                self.native(n).evict().await?;
-            }
-        }
-        Ok(())
-    }
     fn native(&self, native: Native) -> &crate::native_text::Runtime {
         match native {
             Native::Text(i) => &self.native_runtimes[i],
@@ -281,6 +310,132 @@ impl Gateway {
     }
     pub async fn evict_images(&self) -> Result<(), &'static str> {
         self.image_runtime.evict().await
+    }
+
+    /// A native model's name for the scheduler, its name in the benchmarks, its GPU and its
+    /// launch (`workflow`: the vectorize workflow).
+    fn native_identity(&self, native: Native, workflow: Option<&str>) -> Option<(String, String, String, crate::native_text::Launch)> {
+        match native {
+            Native::Text(i) => {
+                let c = &self.config.native_text[i];
+                Some((format!("text:{}", c.model), c.model.clone(), c.pci_address.clone(), c.launch()))
+            }
+            Native::Glm => {
+                let c = self.config.glm.as_ref()?;
+                Some((format!("text:{}", c.model), c.model.clone(), c.pci_address.clone(), c.launch().ok()?))
+            }
+            Native::Ollama(i) => {
+                let m = &self.takeover[i].0;
+                Some((format!("text:{}", m.name), m.name.clone(), m.pci_address.clone(), m.launch().ok()?))
+            }
+            Native::Vectorize => {
+                let id = match workflow {
+                    Some(id) => id.to_owned(),
+                    None => self.vectorize_loaded.lock().ok()?.clone()?,
+                };
+                let model = self.config.vectorize.as_ref()?.workflows.get(&id)?;
+                let launch = model.launch(crate::vectorize::workflow(&id)?).ok()?;
+                Some((format!("vectorize:{id}"), id, model.pci_address.clone(), launch))
+            }
+        }
+    }
+
+    /// What the loaded models are (for the scheduler), each with how to stop it.
+    async fn residents(&self, store: &crate::benchmark::Store) -> Vec<(crate::scheduler::Resident, Stop)> {
+        let mut out = Vec::new();
+        let natives = [Native::Glm, Native::Vectorize]
+            .into_iter()
+            .chain((0..self.native_runtimes.len()).map(Native::Text))
+            .chain((0..self.takeover.len()).map(Native::Ollama));
+        for n in natives {
+            let runtime = self.native(n);
+            let busy = runtime.busy();
+            if !runtime.resident() && !busy {
+                continue;
+            }
+            let Some((unit, model, device, launch)) = self.native_identity(n, None) else {
+                continue;
+            };
+            out.push((
+                crate::scheduler::Resident {
+                    unit,
+                    footprint: measured(store, &model, &device, Some(&launch)),
+                    device: Some(device),
+                    busy,
+                    idle_s: runtime.idle_s(),
+                    gpu_only: false,
+                },
+                Stop::Native(n),
+            ));
+        }
+        if let Some(device) = self.image_runtime.resident_device().await {
+            out.push((
+                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false },
+                Stop::Image,
+            ));
+        }
+        if let Some(pool) = &self.managed {
+            for device in pool.running_devices() {
+                out.push((
+                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true },
+                    Stop::Ollama(device),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Stops what is in the way of `need` (docs/kuno-scheduler.md): a model measured on its GPU
+    /// shares the GPU when it fits, else the cheapest residents to lose are stopped; a model
+    /// never measured there stops every other (as Kuno did before the scheduler). `own`: a
+    /// resident the caller manages itself (the image worker for a picture), left out.
+    /// Called under the admission lease.
+    async fn make_room(&self, need: crate::scheduler::Need, own: Option<&str>) -> Result<(), &'static str> {
+        if let Some(pool) = &self.managed {
+            if pool.recovery_required() {
+                return Err("resource_recovery_required");
+            }
+            pool.release_catalog().await?;
+        }
+        let store = crate::benchmark::Store::load(&self.config.state_dir);
+        let deadline = std::time::Instant::now() + Duration::from_secs(self.config.queue_timeout_seconds);
+        loop {
+            let mut residents = self.residents(&store).await;
+            residents.retain(|(r, _)| Some(r.unit.as_str()) != own);
+            let list: Vec<_> = residents.iter().map(|(r, _)| r.clone()).collect();
+            match crate::scheduler::plan(&need, &list, &live_free().await) {
+                crate::scheduler::Plan::Ready | crate::scheduler::Plan::Load => return Ok(()),
+                crate::scheduler::Plan::Evict(units) => {
+                    for (r, stop) in &residents {
+                        if !units.contains(&r.unit) {
+                            continue;
+                        }
+                        match stop {
+                            Stop::Native(n) => self.native(*n).evict().await?,
+                            Stop::Image => self.image_runtime.evict().await?,
+                            Stop::Ollama(device) => {
+                                if let Some(pool) = &self.managed {
+                                    pool.stop_device(device).await?;
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::scheduler::Plan::Wait => {
+                    if std::time::Instant::now() > deadline {
+                        return Err("scheduler_wait_timeout");
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+
+    /// The scheduler's view of a native model about to run.
+    fn native_need(&self, native: Native, workflow: Option<&str>) -> Option<crate::scheduler::Need> {
+        let (unit, model, device, launch) = self.native_identity(native, workflow)?;
+        let store = crate::benchmark::Store::load(&self.config.state_dir);
+        Some(crate::scheduler::Need { unit, footprint: measured(&store, &model, &device, Some(&launch)), device })
     }
 
     pub fn compatibility(self: &Arc<Self>) -> Router {
@@ -838,12 +993,14 @@ async fn generate_image(State(gateway): State<Arc<Gateway>>, request: Request) -
                 return Err("image_cancelled");
             }
             lease.dispatched()?;
-            let pool = gateway
+            gateway
                 .managed
                 .as_ref()
                 .ok_or("image_requires_managed_pool")?;
-            gateway.evict_native_text().await?;
-            pool.prepare_image(&config.pci_address).await?;
+            // Every other model off the GPUs but Ollama's workers on other GPUs (a picture's
+            // memory is not measured yet: as before the scheduler).
+            let need = crate::scheduler::Need { unit: "image:load".into(), device: config.pci_address.clone(), footprint: None };
+            gateway.make_room(need, Some("image")).await?;
             let executable = std::env::current_exe().map_err(|_| "executable_unavailable")?;
             let finished = gateway
                 .image_runtime
@@ -983,12 +1140,14 @@ async fn generate_video(State(gateway): State<Arc<Gateway>>, request: Request) -
                 return Err("image_cancelled");
             }
             lease.dispatched()?;
-            let pool = gateway
+            gateway
                 .managed
                 .as_ref()
                 .ok_or("image_requires_managed_pool")?;
-            gateway.evict_native_text().await?;
-            pool.prepare_image(&config.pci_address).await?;
+            // Every other model off the GPUs but Ollama's workers on other GPUs (a picture's
+            // memory is not measured yet: as before the scheduler).
+            let need = crate::scheduler::Need { unit: "image:load".into(), device: config.pci_address.clone(), footprint: None };
+            gateway.make_room(need, Some("image")).await?;
             let executable = std::env::current_exe().map_err(|_| "executable_unavailable")?;
             let job = crate::image_residency::Job::Video(recipe, progress);
             let finished = gateway
@@ -1960,15 +2119,10 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
         Ok(lease) => lease,
         Err(code) => return error(StatusCode::SERVICE_UNAVAILABLE, code),
     };
-    if let Err(code) = gateway.evict_natives_except(Native::Vectorize).await {
-        return error(StatusCode::SERVICE_UNAVAILABLE, code);
-    }
-    if let Err(code) = gateway.evict_images().await {
-        return error(StatusCode::SERVICE_UNAVAILABLE, code);
-    }
-    if let Some(pool) = &gateway.managed
-        && let Err(code) = pool.prepare_native_text().await
-    {
+    let Some(need) = gateway.native_need(Native::Vectorize, Some(workflow.id)) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "vectorize_unavailable");
+    };
+    if let Err(code) = gateway.make_room(need, None).await {
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     }
     // A worker holding another workflow's model is replaced.
@@ -2119,16 +2273,11 @@ async fn native_inference(
     };
     let chat = prepared.chat;
     let stream = prepared.stream;
-    // The other native models off the GPU first.
-    if let Err(code) = gateway.evict_natives_except(native).await {
-        return error(StatusCode::SERVICE_UNAVAILABLE, code);
-    }
-    if let Err(code) = gateway.evict_images().await {
-        return error(StatusCode::SERVICE_UNAVAILABLE, code);
-    }
-    if let Some(pool) = &gateway.managed
-        && let Err(code) = pool.prepare_native_text().await
-    {
+    // Room for it: what is in the way stopped (the scheduler).
+    let Some(need) = gateway.native_need(native, None) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "native_text_unavailable");
+    };
+    if let Err(code) = gateway.make_room(need, None).await {
         return error(StatusCode::SERVICE_UNAVAILABLE, code);
     }
     if let Some(lease) = &mut lease

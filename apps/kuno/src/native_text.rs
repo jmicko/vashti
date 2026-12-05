@@ -558,8 +558,18 @@ pub struct Runtime {
     resident: AtomicBool,
     /// Requests run so far (for idle eviction).
     uses: AtomicU64,
+    /// When the last request ended (for the scheduler: what to stop first).
+    last: std::sync::Mutex<Option<Instant>>,
 }
 impl Runtime {
+    /// Seconds since the last request ended (0 before any).
+    pub fn idle_s(&self) -> f64 {
+        self.last.lock().ok().and_then(|l| *l).map_or(0.0, |t| t.elapsed().as_secs_f64())
+    }
+    /// Whether a request (or a stop) holds the worker now.
+    pub fn busy(&self) -> bool {
+        self.worker.try_lock().is_err()
+    }
     pub fn uses(&self) -> u64 {
         self.uses.load(Ordering::SeqCst)
     }
@@ -627,6 +637,15 @@ impl Runtime {
         let started = Instant::now();
         self.uses.fetch_add(1, Ordering::SeqCst);
         let mut state = self.worker.lock().await;
+        struct Ended<'a>(&'a std::sync::Mutex<Option<Instant>>);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut l) = self.0.lock() {
+                    *l = Some(Instant::now());
+                }
+            }
+        }
+        let _ended = Ended(&self.last);
         let result = async {
             if state.is_none() {
                 *state = Some(start(launch, &[]).await?);

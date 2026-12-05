@@ -268,24 +268,43 @@ impl Pool {
         Ok(())
     }
 
-    /// The native engine needs the complete Intel envelope. Clear owned workers
-    /// and original catalog residency (including idle direct-CLI loads).
-    pub async fn prepare_native_text(&self) -> Result<()> {
-        self.stop_all().await?;
-        self.release_catalog_residents().await
+    /// The GPUs (PCI addresses) of the workers whose Ollama is running.
+    pub fn running_devices(&self) -> Vec<String> {
+        self.workers
+            .iter()
+            .zip(&self.config.workers)
+            .filter(|(worker, _)| worker.running())
+            .map(|(_, config)| config.device.pci_address().to_owned())
+            .collect()
     }
 
-    /// The foreground lease prevents concurrent inference. Verified workers on
-    /// other physical GPUs may remain resident; only the image GPU is cleared.
-    pub async fn prepare_image(&self, pci_address: &str) -> Result<()> {
+    /// Stops the workers on one GPU (the scheduler needs its memory).
+    pub async fn stop_device(&self, pci_address: &str) -> Result<()> {
         if self.reservations.recovery_required() {
             return Err("resource_recovery_required");
         }
         for (worker, config) in self.workers.iter().zip(&self.config.workers) {
-            if config.device.pci_address() == pci_address {
-                worker.stop().await?;
+            if config.device.pci_address().eq_ignore_ascii_case(pci_address) {
+                match worker.stop().await {
+                    Ok(()) => {}
+                    Err("resource_recovery_required") => worker.recover().await?,
+                    Err(error) => return Err(error),
+                }
             }
         }
+        Ok(())
+    }
+
+    /// Unloads models Ollama itself holds (loaded outside Kuno's workers, e.g. by its CLI):
+    /// their memory is unknown, so any load Kuno starts clears them, as before.
+    pub async fn release_catalog(&self) -> Result<()> {
+        self.release_catalog_residents().await
+    }
+
+    /// The native engine needs the complete Intel envelope. Clear owned workers
+    /// and original catalog residency (including idle direct-CLI loads).
+    pub async fn prepare_native_text(&self) -> Result<()> {
+        self.stop_all().await?;
         self.release_catalog_residents().await
     }
 
