@@ -757,31 +757,7 @@ impl Runtime {
         let mut state = self.worker.lock().await;
         let result = async {
             let worker = state.as_mut().ok_or("native_worker_unavailable")?;
-            let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
-            let request = wire::Generate {
-                prompt: Zeroizing::new(Vec::new()),
-                outputs: 0,
-                context: wire::DEFAULT_CONTEXT,
-                seed: 0,
-                temperature: 0.0,
-                top_p: 1.0,
-                min_p: 0.0,
-                top_k: 1,
-                continuation: false,
-                images: Vec::new(),
-                free: Some(bytes),
-            };
-            let mut frame = Vec::new();
-            wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;
-            input.write_all(&frame).await.map_err(|_| "native_worker_pipe_failed")?;
-            input.flush().await.map_err(|_| "native_worker_pipe_failed")?;
-            let (kind, reply) = read_response(&mut worker.output).await?;
-            match kind {
-                wire::FREED if reply.len() == 8 => Ok(u64::from_le_bytes(reply[..8].try_into().unwrap())),
-                wire::REJECTED => Ok(0),
-                wire::ERROR => Err(worker_error(&reply)),
-                _ => Err("native_worker_protocol_failed"),
-            }
+            free_worker(worker, bytes).await
         }
         .await;
         match result {
@@ -1303,4 +1279,34 @@ mod tests {
         assert!(prepare_for("/api/chat", &bad, crate::native_chat::Format::Glm, None).is_err());
     }
 
+}
+
+/// Asks an idle worker to free `bytes` of GPU memory (its engine keeps the model loaded);
+/// returns the bytes freed (0: its engine cannot).
+pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64) -> Result<u64> {
+    let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
+    let request = wire::Generate {
+        prompt: Zeroizing::new(Vec::new()),
+        outputs: 0,
+        context: wire::DEFAULT_CONTEXT,
+        seed: 0,
+        temperature: 0.0,
+        top_p: 1.0,
+        min_p: 0.0,
+        top_k: 1,
+        continuation: false,
+        images: Vec::new(),
+        free: Some(bytes),
+    };
+    let mut frame = Vec::new();
+    wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;
+    input.write_all(&frame).await.map_err(|_| "native_worker_pipe_failed")?;
+    input.flush().await.map_err(|_| "native_worker_pipe_failed")?;
+    let (kind, reply) = read_response(&mut worker.output).await?;
+    match kind {
+        wire::FREED if reply.len() == 8 => Ok(u64::from_le_bytes(reply[..8].try_into().unwrap())),
+        wire::REJECTED => Ok(0),
+        wire::ERROR => Err(worker_error(&reply)),
+        _ => Err("native_worker_protocol_failed"),
+    }
 }

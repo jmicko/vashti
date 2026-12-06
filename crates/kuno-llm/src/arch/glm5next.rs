@@ -395,8 +395,36 @@ struct Host {
     ent: Mapped,
 }
 
+/// Experts dropped to the model file read back into free host slots on a thread of their own
+/// (nothing reads those slots until it is joined; joined before the banks change or drop).
+struct Restore {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<Vec<(usize, usize, u32)>>>,
+}
+
+impl Restore {
+    /// The records written: (bank, expert, host slot).
+    fn join(&mut self) -> Vec<(usize, usize, u32)> {
+        self.handle.take().and_then(|h| h.join().ok()).unwrap_or_default()
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.join();
+    }
+}
+
+/// A host slot's record, written by the restore thread.
+struct Dst(*mut u8);
+// SAFETY: the slot is free (nothing else reads or writes it) until the thread is joined.
+unsafe impl Send for Dst {}
+
 pub struct Glm<'g> {
-    /// (First: dropped first, its copies waited for while the buffers they use live.)
+    /// (First: dropped first, the thread writing into the arenas joined while they live.)
+    restore: Option<Restore>,
+    /// (Next: its copies waited for while the buffers they use live.)
     asy: std::sync::Mutex<Option<Async>>,
     g: &'g Gguf,
     pub dims: Dims,
@@ -451,6 +479,11 @@ pub struct Glm<'g> {
     /// With KUNO_LLM_PROFILE_OUT: every routed choice counted per (bank, expert), for
     /// `write_profile` (an expert popularity profile; counts only, nothing of the text).
     counts: Option<Vec<u64>>,
+    /// Per bank each expert's place in the expert profile (0: the most used), the order
+    /// resizes keep among experts equally used lately.
+    rank: Vec<Vec<u32>>,
+    /// The device memory the experts took as loaded (`regrow` takes it back).
+    pub loaded_bytes: u64,
 }
 
 impl<'g> Glm<'g> {
@@ -714,6 +747,10 @@ impl<'g> Glm<'g> {
             if place(mid).3 <= budget { lo = mid } else { hi = mid }
         }
         let (base, extra, sizes, total) = place(lo);
+        let mut rank = vec![vec![u32::MAX; dm.experts]; blocks_moe];
+        for (i, &(b, e)) in ranked.iter().enumerate() {
+            rank[b][e] = rank[b][e].min(i as u32);
+        }
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
             let res: usize = base.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum();
             let ex: usize = extra.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum();
@@ -818,7 +855,8 @@ impl<'g> Glm<'g> {
             Some(kuno_text::MetadataValue::Array(a)) => a.iter().position(|v| matches!(v, kuno_text::MetadataValue::String(t) if t == "<|image|>")).map(|i| i as u32),
             _ => None,
         };
-        Ok(Self {
+        let mut glm = Self {
+            restore: None,
             asy: std::sync::Mutex::new(asy),
             trade_stage,
             g,
@@ -859,7 +897,235 @@ impl<'g> Glm<'g> {
             written: vec![u32::MAX; max_positions],
             spec_stats: [0; 3],
             counts,
-        })
+            rank,
+            loaded_bytes: 0,
+        };
+        glm.loaded_bytes = glm.expert_bytes();
+        Ok(glm)
+    }
+
+    /// The device memory the routed experts take: the banks' own slots and the extras buffers.
+    pub fn expert_bytes(&self) -> u64 {
+        self.banks.iter().map(|b| b.device_bytes()).sum::<u64>() + self.pre.as_ref().map_or(0, |p| p.exts.iter().map(|e| e.bytes()).sum())
+    }
+
+    /// Whether some expert is held only in the model file.
+    fn any_dropped(&self) -> bool {
+        self.banks.iter().any(|b| b.disk.iter().any(|&d| d))
+    }
+
+    /// Every trade's copies done and its bookkeeping settled, the restore thread joined.
+    fn settle(&mut self) -> Result<()> {
+        self.drain_trades()?;
+        if !self.pending.is_empty() {
+            let mut p = Pass::new(&self.o);
+            crate::experts::record_trades(&mut p, &self.banks, &self.pending, self.trade_tmp.as_ref(), self.trade_words);
+            p.run(&self.gpu)?;
+            drop(p);
+            self.pending.clear();
+        }
+        if let Some(r) = self.restore.as_ref() {
+            r.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.poll_restore(true);
+        Ok(())
+    }
+
+    /// Waits for the experts being read back from the file; returns those still there only.
+    pub fn finish_restore(&mut self) -> usize {
+        self.poll_restore(true);
+        self.banks.iter().map(|b| b.disk.iter().filter(|&&d| d).count()).sum()
+    }
+
+    /// The banks pointed at the model file's mapping (once), for experts dropped to it.
+    fn map_file(&mut self) -> Result<()> {
+        if self.banks.iter().all(|b| b.file.is_some()) {
+            return Ok(());
+        }
+        // SAFETY: a model's files are not changed while it is loaded (Kuno's store writes new
+        // files, never in place; reads check the files' identity).
+        unsafe { self.g.file.enable_mapped_weights() }.map_err(|_| "model_read_failed")?;
+        let lead = self.dims.dense_lead;
+        for (i, b) in self.banks.iter_mut().enumerate() {
+            let l = lead + i;
+            let n = Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") };
+            b.map_file(self.g, &n)?;
+        }
+        Ok(())
+    }
+
+    /// Bank `b`'s expert `e` by recent use, then by the profile (larger: more used).
+    fn heat(&self, b: usize, e: usize) -> (f32, std::cmp::Reverse<u32>) {
+        (self.banks[b].uses[e], std::cmp::Reverse(self.rank[b][e]))
+    }
+
+    /// Frees `bytes` of device memory (at least; less when the banks' own slots run out):
+    /// the least used experts in the banks' own slots move to host memory, each into the host
+    /// slot of one of its bank's least used host experts, which is left in the model file
+    /// (the host computes it from there; `regrow` reads it back). Host memory stays as it is.
+    /// Returns the bytes freed. Between requests only.
+    pub fn shrink_experts(&mut self, bytes: u64) -> Result<u64> {
+        self.settle()?;
+        self.map_file()?;
+        let before = self.expert_bytes();
+        let nb = self.banks.len();
+        let mut on_device: Vec<(usize, usize)> = (0..nb).flat_map(|i| self.banks[i].resident[..self.banks[i].capacity].iter().map(move |&e| (i, e))).collect();
+        on_device.sort_by(|a, b| self.heat(a.0, a.1).partial_cmp(&self.heat(b.0, b.1)).unwrap_or(std::cmp::Ordering::Equal));
+        // Per bank its host experts that can be dropped, least used first.
+        let mut droppable: Vec<Vec<usize>> = (0..nb)
+            .map(|i| {
+                let b = &self.banks[i];
+                let mut d: Vec<usize> = (0..b.slot.len()).filter(|&e| b.slot[e] == u32::MAX && !b.disk[e] && b.hslot[e] != u32::MAX).collect();
+                d.sort_by(|&x, &y| self.heat(i, x).partial_cmp(&self.heat(i, y)).unwrap_or(std::cmp::Ordering::Equal));
+                d
+            })
+            .collect();
+        let mut left: Vec<usize> = self.banks.iter().map(|b| b.capacity).collect();
+        let mut victims: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        let mut freed = 0u64;
+        for (i, e) in on_device {
+            if freed >= bytes {
+                break;
+            }
+            let keep = usize::from(self.banks[i].extra > 0);
+            if victims[i].len() >= droppable[i].len() || left[i] <= keep {
+                continue;
+            }
+            victims[i].push(e);
+            left[i] -= 1;
+            freed += self.banks[i].record_bytes() as u64;
+        }
+        for i in 0..nb {
+            let drops: Vec<usize> = droppable[i].drain(..).take(victims[i].len()).collect();
+            self.banks[i].demote(&self.gpu, &victims[i], &drops)?;
+        }
+        Ok(before.saturating_sub(self.expert_bytes()))
+    }
+
+    /// After `shrink_experts`: the most used host experts back on the device as far as its
+    /// free memory allows (up to the size as loaded), then the experts dropped to the file
+    /// read back into the host slots that leaves free (and new ones for the rest, if host
+    /// memory allows), on a thread of their own (meanwhile the host computes them from the
+    /// file). Before a request.
+    pub fn regrow(&mut self) -> Result<bool> {
+        self.poll_restore(false);
+        let now = self.expert_bytes();
+        let mut grew = false;
+        if now < self.loaded_bytes {
+            // (A bank's slots are copied into a larger buffer while the old one lives.)
+            let largest = self.banks.iter().map(|b| b.device_bytes()).max().unwrap_or(0);
+            let free = crate::experts::device_free(&self.gpu).saturating_sub(RESERVE + largest);
+            let budget = free.min(self.loaded_bytes - now);
+            if budget >= (1u64 << 30).min(self.loaded_bytes - now) {
+                self.settle()?;
+                let nb = self.banks.len();
+                let mut on_host: Vec<(usize, usize)> = (0..nb)
+                    .flat_map(|i| {
+                        let b = &self.banks[i];
+                        (0..b.slot.len()).filter(move |&e| b.slot[e] == u32::MAX && !b.disk[e] && b.hslot[e] != u32::MAX).map(move |e| (i, e))
+                    })
+                    .collect();
+                on_host.sort_by(|a, b| self.heat(b.0, b.1).partial_cmp(&self.heat(a.0, a.1)).unwrap_or(std::cmp::Ordering::Equal));
+                // First as many per bank as it has in the file (their host slots then take
+                // those back), then the most used of the rest.
+                let mut promote: Vec<Vec<usize>> = vec![Vec::new(); nb];
+                let mut owed: Vec<usize> = self.banks.iter().map(|b| b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len())).collect();
+                let mut used = 0u64;
+                let mut rest = Vec::new();
+                for (i, e) in on_host {
+                    if owed[i] == 0 {
+                        rest.push((i, e));
+                        continue;
+                    }
+                    let rec = self.banks[i].record_bytes() as u64;
+                    if used + rec <= budget {
+                        used += rec;
+                        owed[i] -= 1;
+                        promote[i].push(e);
+                    }
+                }
+                for (i, e) in rest {
+                    let rec = self.banks[i].record_bytes() as u64;
+                    if used + rec > budget {
+                        break;
+                    }
+                    used += rec;
+                    promote[i].push(e);
+                }
+                for (i, p) in promote.iter().enumerate() {
+                    self.banks[i].promote(&self.gpu, p)?;
+                }
+                grew = used > 0;
+            }
+        }
+        // Experts the device's host slots do not cover (it took back less than it gave): new
+        // host memory for them, if the host has it (the device's share is in RAM instead).
+        if self.restore.is_none() {
+            let gpu = &self.gpu;
+            for b in self.banks.iter_mut() {
+                let short = b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len());
+                if short > 0 && b.add_host_slots(gpu, short).is_err() {
+                    break;
+                }
+            }
+        }
+        self.start_restore();
+        Ok(grew)
+    }
+
+    /// The restore thread's records taken into the banks (`wait`: joined, else only once it
+    /// has finished; `settle` stops it first).
+    fn poll_restore(&mut self, wait: bool) {
+        let Some(r) = self.restore.as_mut() else { return };
+        if !wait && !r.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            return;
+        }
+        for (b, e, hs) in r.join() {
+            self.banks[b].restored(e, hs);
+        }
+        self.restore = None;
+    }
+
+    /// Starts reading dropped experts (the most used first) into their banks' free host slots.
+    fn start_restore(&mut self) {
+        if self.restore.is_some() {
+            return;
+        }
+        let mut jobs = Vec::new();
+        for (i, b) in self.banks.iter().enumerate() {
+            let Some(file) = b.file else { continue };
+            let mut dropped: Vec<usize> = (0..b.disk.len()).filter(|&e| b.disk[e]).collect();
+            dropped.sort_by(|&x, &y| self.heat(i, y).partial_cmp(&self.heat(i, x)).unwrap_or(std::cmp::Ordering::Equal));
+            for (&e, &hs) in dropped.iter().zip(&b.free_hslots) {
+                let (chunk, at) = b.host_slot_at(hs as usize);
+                // SAFETY: the slot is free: no pass, copy or host computation touches it.
+                let dst = unsafe { b.arena[chunk].bytes_mut()[at * 4..].as_mut_ptr() };
+                jobs.push((i, e, hs, Dst(dst), file, b.record_bytes(), b.up_off, b.down_off));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::Builder::new().name("kuno-restore".into()).spawn(move || {
+            let mut done = Vec::new();
+            for (i, e, hs, dst, file, rec, up, down) in jobs {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                // SAFETY: as above; the slot's record is `rec` bytes inside its arena chunk.
+                let out = unsafe { std::slice::from_raw_parts_mut(dst.0, rec) };
+                if file.write(e, out, up, down).is_err() {
+                    break;
+                }
+                done.push((i, e, hs));
+            }
+            done
+        });
+        if let Ok(h) = handle {
+            self.restore = Some(Restore { stop, handle: Some(h) });
+        }
     }
 
     fn carried(&self, sub: usize) -> Carried<'_> {
@@ -973,7 +1239,8 @@ impl<'g> Glm<'g> {
 
     fn prompt_chunks(&mut self, tokens: &[u32]) -> Result<()> {
         for chunk in tokens.chunks(self.max_pass()) {
-            if self.pre.is_some() && chunk.len() >= PREFETCH_MIN && chunk.len() > self.hybrid_max() {
+            // (Streaming copies every host expert from host memory: none may be in the file only.)
+            if self.pre.is_some() && chunk.len() >= PREFETCH_MIN && chunk.len() > self.hybrid_max() && !self.any_dropped() {
                 self.forward_device(chunk)?;
             } else {
                 for c in chunk.chunks(MAX_BATCH) {
@@ -1353,6 +1620,10 @@ impl<'g> Glm<'g> {
             let c = count[e] as f64 + fixed;
             if streamed.len() >= hy.cap || copies + copy_cost > cpu - c {
                 break;
+            }
+            // (One in the model file only: the host computes it from there.)
+            if bank.disk[e] {
+                continue;
             }
             copies += copy_cost;
             cpu -= c;
@@ -2464,5 +2735,11 @@ impl crate::model::Model for Glm<'_> {
     }
     fn set_images(&mut self, images: Vec<crate::vision::Encoded>) -> Result<()> {
         Glm::set_images(self, images)
+    }
+    fn free_device(&mut self, bytes: u64) -> Result<u64> {
+        self.shrink_experts(bytes)
+    }
+    fn regrow(&mut self) -> Result<()> {
+        Glm::regrow(self).map(|_| ())
     }
 }

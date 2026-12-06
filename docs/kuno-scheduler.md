@@ -415,10 +415,27 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    were copied on the copy engine and only its fence waited for, which does not make the
    writes visible to later compute passes; replies after some prompts ran stale experts.
    Those restores now copy on the compute queue (`Gpu::copy_regions`).
-   Not yet: GLM (its device experts have no host copy: copy them to RAM when there is room,
-   else drop them and read them again from disk); the dense parts leaving the GPU while the
-   RAM copy stays (when the newcomer needs the whole GPU); giving up RAM a gigabyte at a
-   time; the benchmark measuring shrink and grow times.
+   GLM (2026-12-06): its device experts have no host copy, and host memory is full, so
+   shrinking moves the least used device experts into the host slots of the least used
+   host experts, which are left in the model file (`Glm::shrink_experts`; host memory stays
+   as it is). The host computes those from the file's mapping (the kernel reads their pages
+   as they are touched); prompts read hybrid instead of streamed meanwhile (streaming copies
+   from host memory). `regrow` brings the most used host experts back to the device (first
+   as many per block as it has in the file), then a thread reads the file's experts into
+   the host slots that frees; what the device did not take back (its reserve) gets new host
+   memory, if the host has it. Measured on the B70: 8 GiB freed in 0.9 s, everything the
+   banks' own slots hold (14.8 GiB) in 1.5 s; regrow 1-1.7 s, the file's experts back in
+   12-19 s in the background; decode 8.6 tok/s with 6 GiB of experts on the device; every
+   record checks against the file after each step (`glm_resize` example). GLM's greedy
+   replies vary from run to run anyway (host and device compute an expert with different
+   rounding, and trades move them), so text is compared against reruns without a resize.
+   The benchmark now measures what an engine frees when asked for everything
+   (`freeable_bytes`), how long that takes (`shrink_s`) and the next short reply
+   (`regrow_reply_s`, checked); the gateway prefers that figure (GLM cannot run without
+   experts on the device: too large for host memory). Dev gateway: idle GLM freed 8 GiB
+   for Llama on the B70, both stayed loaded, GLM grew back once Llama left.
+   Not yet: the dense parts leaving the GPU while the RAM copy stays (when the newcomer
+   needs the whole GPU); giving up RAM a gigabyte at a time.
 6. **Images on the 3060:** upload verification in the image engine first, then the
    streamed-weights placement; pausing images and video between steps.
 7. Coordination entry and Vashti integration (Codex), then install.

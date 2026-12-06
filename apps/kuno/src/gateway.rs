@@ -454,8 +454,9 @@ fn measured(store: &crate::benchmark::Store, model: &str, device: &str, launch: 
 }
 
 /// The device bytes a native model gives up without unloading, as its benchmark measured it:
-/// its memory with the engine's defaults less that with no experts on the device (both runs
-/// correct, of the same files). None: never measured so, or nothing to give.
+/// what its engine freed when asked for everything, else its memory with the engine's
+/// defaults less that with no experts on the device (runs correct, of the same files).
+/// None: never measured so, or nothing to give.
 fn shrink(store: &crate::benchmark::Store, model: &str, device: &str, launch: Option<&crate::native_text::Launch>) -> Option<u64> {
     let fingerprint = launch.map(|l| crate::benchmark::fingerprint(&crate::benchmark::files(l)));
     let run = |experts: Option<u64>| {
@@ -468,9 +469,14 @@ fn shrink(store: &crate::benchmark::Store, model: &str, device: &str, launch: Op
                 && fingerprint.as_ref().is_none_or(|f| *f == r.model_fingerprint)
         })
     };
-    let full = run(None)?.vram_bytes?;
+    let full = run(None)?;
+    // (Measured by asking the engine; else the default's GPU memory less the run without
+    // experts on the GPU.)
+    if let Some(b) = full.freeable_bytes {
+        return Some(b).filter(|&b| b > 0);
+    }
     let least = run(Some(0))?.vram_bytes?;
-    Some(full.saturating_sub(least)).filter(|&b| b > 0)
+    Some(full.vram_bytes?.saturating_sub(least)).filter(|&b| b > 0)
 }
 
 /// Free memory now: each GPU's (as its driver reports it) and the host's available RAM.
@@ -3304,5 +3310,27 @@ mod tests {
         let mut bare = json!({"template": "t"});
         super::with_continuation(&mut bare);
         assert_eq!(bare["capabilities"], json!(["completion", "continuation"]));
+    }
+
+    #[test]
+    fn what_a_model_gives_up_is_measured_or_derived() {
+        let run = |mib: Option<u64>, vram: u64, freeable: Option<u64>| {
+            serde_json::from_value::<crate::benchmark::Run>(json!({
+                "model": "m", "model_fingerprint": "", "device": "0000:2d:00.0", "kuno_version": "",
+                "expert_mib": mib, "outcome": "ok", "load_cold_s": null, "load_warm_s": null,
+                "vram_bytes": vram, "ram_bytes": null, "prefill_tokens": null, "prefill_tok_s": null,
+                "decode_tokens": null, "decode_tok_s": null, "output_correct": true,
+                "freeable_bytes": freeable, "measured_unix": 0
+            }))
+            .unwrap()
+        };
+        let mut store = crate::benchmark::Store::default();
+        // (A model too large for host memory without experts on the GPU: measured only.)
+        store.runs.push(run(None, 30 << 30, Some(15 << 30)));
+        assert_eq!(super::shrink(&store, "m", "0000:2d:00.0", None), Some(15 << 30));
+        store.runs[0].freeable_bytes = None;
+        assert_eq!(super::shrink(&store, "m", "0000:2d:00.0", None), None);
+        store.runs.push(run(Some(0), 13 << 30, None));
+        assert_eq!(super::shrink(&store, "m", "0000:2d:00.0", None), Some(17 << 30));
     }
 }

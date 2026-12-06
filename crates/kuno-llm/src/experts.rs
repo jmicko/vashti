@@ -90,6 +90,56 @@ pub struct Bank {
     /// Recent use per expert (a count decaying by half every HALF_LIFE tokens; in memory
     /// only: nothing about requests is kept).
     pub uses: Vec<f32>,
+    /// Experts held only in the model file (`demote` dropped them from host memory for
+    /// experts leaving the device): the host computes them from the file's mapping.
+    pub disk: Vec<bool>,
+    /// Host slots no expert holds (`promote` emptied them; `restored` fills them).
+    pub free_hslots: Vec<u32>,
+    pub file: Option<FileRecords>,
+}
+
+/// A bank's stacked expert tensors in the model file's mapping (read-only; the kernel reads
+/// their pages from disk as they are touched).
+#[derive(Clone, Copy)]
+pub struct FileRecords {
+    gate: *const u8,
+    up: *const u8,
+    down: *const u8,
+    gate_bytes: usize,
+    down_bytes: usize,
+    experts: usize,
+}
+
+// SAFETY: read-only views of an immutable file mapping that outlives the banks (`map_file`).
+unsafe impl Send for FileRecords {}
+unsafe impl Sync for FileRecords {}
+
+impl FileRecords {
+    /// Expert `e`'s gate, up and down rows in the mapping.
+    fn parts(&self, e: usize) -> Option<(&[u8], &[u8], &[u8])> {
+        if e >= self.experts {
+            return None;
+        }
+        // SAFETY: each tensor holds `experts` records of these sizes (checked in `map_file`);
+        // the mapping outlives the bank.
+        unsafe {
+            Some((
+                std::slice::from_raw_parts(self.gate.add(e * self.gate_bytes), self.gate_bytes),
+                std::slice::from_raw_parts(self.up.add(e * self.gate_bytes), self.gate_bytes),
+                std::slice::from_raw_parts(self.down.add(e * self.down_bytes), self.down_bytes),
+            ))
+        }
+    }
+
+    /// Expert `e`'s record (the device's layout: parts from words 0, `up_off`, `down_off`)
+    /// into `out`.
+    pub fn write(&self, e: usize, out: &mut [u8], up_off: usize, down_off: usize) -> Result<()> {
+        let (g, u, d) = self.parts(e).ok_or("model_read_failed")?;
+        out.get_mut(..g.len()).ok_or("model_read_failed")?.copy_from_slice(g);
+        out.get_mut(up_off * 4..up_off * 4 + u.len()).ok_or("model_read_failed")?.copy_from_slice(u);
+        out.get_mut(down_off * 4..down_off * 4 + d.len()).ok_or("model_read_failed")?.copy_from_slice(d);
+        Ok(())
+    }
 }
 
 /// silu(g) * u, clamped at c when c > 0 (GLM's SwiGLU).
@@ -313,6 +363,9 @@ impl Bank {
             xoff: x.map_or(0, |x| x.1),
             xbuf: x.map(|x| x.0.clone()),
             uses: vec![0.0; experts],
+            disk: vec![false; experts],
+            free_hslots: Vec::new(),
+            file: None,
             slot,
             arena,
             per_chunk,
@@ -386,18 +439,177 @@ impl Bank {
         (self.capacity * self.rec_words * 4) as u64
     }
 
-    /// Expert `e`'s weights in host memory (None for banks wholly on the device).
+    /// Points the bank at its tensors in the model file's mapping (`GgufFile::
+    /// enable_mapped_weights` first), so experts can be dropped from host memory. The bank
+    /// must not outlive `g`.
+    pub fn map_file(&mut self, g: &Gguf, n: &Names) -> Result<()> {
+        let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
+        let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
+        let experts = self.slot.len();
+        let gate_bytes = self.ff * self.gate_row_bytes;
+        let down_bytes = self.d * self.down_row_bytes;
+        let reader = g.file.positional_reader().map_err(|_| "model_read_failed")?;
+        let map = |v, len: usize| -> Result<*const u8> {
+            Ok(reader.mapped_range(v, 0, len).map_err(|_| "model_read_failed")?.ok_or("model_read_failed")?.as_ptr())
+        };
+        self.file = Some(FileRecords {
+            gate: map(gv, experts * gate_bytes)?,
+            up: map(uv, experts * gate_bytes)?,
+            down: map(dv, experts * down_bytes)?,
+            gate_bytes,
+            down_bytes,
+            experts,
+        });
+        Ok(())
+    }
+
+    /// host_only banks: the device's own residents `victims` move to host memory, into the
+    /// host slots of `drops` (host experts, not extras), which are left in the file only
+    /// (`map_file` first). Between requests only (no pass or trade may be using the bank).
+    pub fn demote(&mut self, gpu: &Gpu, victims: &[usize], drops: &[usize]) -> Result<()> {
+        if victims.is_empty() {
+            return Ok(());
+        }
+        let w = self.w.as_ref().ok_or("experts_not_resizable")?;
+        if !self.host_only || self.file.is_none() || victims.len() != drops.len() {
+            return Err("experts_not_resizable");
+        }
+        // (The kernels take a bank without slots for one wholly on the host, extras too.)
+        if victims.len() >= self.capacity && self.extra > 0 {
+            return Err("experts_not_resizable");
+        }
+        let rec = (self.rec_words * 4) as u64;
+        let mut lists = vec![Vec::new(); self.arena.len()];
+        for (&v, &d) in victims.iter().zip(drops) {
+            let s = self.slot[v] as usize;
+            if s >= self.capacity || self.slot[d] != u32::MAX || self.disk[d] {
+                return Err("experts_not_resizable");
+            }
+            let (chunk, at) = self.host_at(d).ok_or("experts_not_resizable")?;
+            lists[chunk].push((s as u64 * rec, at as u64 * 4, rec));
+        }
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = self.arena.iter().zip(&lists).filter(|(_, r)| !r.is_empty()).map(|(a, r)| (w, a.buffer(), r.as_slice())).collect();
+        gpu.copy_regions(&copies)?;
+        for (&v, &d) in victims.iter().zip(drops) {
+            self.hslot[v] = self.hslot[d];
+            self.hslot[d] = u32::MAX;
+            self.disk[d] = true;
+        }
+        let base: Vec<usize> = self.resident[..self.capacity].iter().copied().filter(|e| !victims.contains(e)).collect();
+        self.rebuild(gpu, &base)
+    }
+
+    /// host_only banks: host experts `promote` join the device's own residents; their host
+    /// slots are left empty (`free_hslots`). Between requests only.
+    pub fn promote(&mut self, gpu: &Gpu, promote: &[usize]) -> Result<()> {
+        if promote.is_empty() {
+            return Ok(());
+        }
+        if !self.host_only || promote.iter().any(|&e| self.slot[e] != u32::MAX || self.host_at(e).is_none()) {
+            return Err("experts_not_resizable");
+        }
+        let base: Vec<usize> = self.resident[..self.capacity].iter().chain(promote).copied().collect();
+        self.rebuild(gpu, &base)?;
+        for &e in promote {
+            self.free_hslots.push(self.hslot[e]);
+            self.hslot[e] = u32::MAX;
+        }
+        Ok(())
+    }
+
+    /// `n` more host slots, empty (`free_hslots`), in new arena chunks: for experts dropped to
+    /// the file whose host slots the device did not take back. Between requests only.
+    pub fn add_host_slots(&mut self, gpu: &Gpu, n: usize) -> Result<()> {
+        if self.arena.is_empty() || self.per_chunk == 0 {
+            return Err("experts_not_resizable");
+        }
+        let rec = self.rec_words * 4;
+        kuno_image::host_memory::take((n * rec) as u64)?;
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(self.per_chunk);
+            // (Slot numbers: chunk index * per_chunk on, whatever the last chunk holds.)
+            let first = self.arena.len() * self.per_chunk;
+            self.arena.push(gpu.mapped((k * rec) as u64)?);
+            self.free_hslots.extend((first..first + k).map(|h| h as u32));
+            left -= k;
+        }
+        Ok(())
+    }
+
+    /// Expert `e`, dropped to the file, is back in free host slot `hs` (its record written
+    /// there).
+    pub fn restored(&mut self, e: usize, hs: u32) {
+        if self.disk[e] && let Some(i) = self.free_hslots.iter().position(|&h| h == hs) {
+            self.free_hslots.swap_remove(i);
+            self.hslot[e] = hs;
+            self.disk[e] = false;
+        }
+    }
+
+    /// The device's own slots anew for `base`, each record from the old slots or its host
+    /// slot (the extras stay where they are, numbered after the new slots).
+    fn rebuild(&mut self, gpu: &Gpu, base: &[usize]) -> Result<()> {
+        let rec = (self.rec_words * 4) as u64;
+        let w = if base.is_empty() {
+            None
+        } else {
+            let w = gpu.buffer(base.len() as u64 * rec)?;
+            let mut moved = Vec::new();
+            let mut lists = vec![Vec::new(); self.arena.len()];
+            for (i, &e) in base.iter().enumerate() {
+                let s = self.slot[e] as usize;
+                if s < self.capacity {
+                    moved.push((s as u64 * rec, i as u64 * rec, rec));
+                } else {
+                    let (chunk, at) = self.host_at(e).ok_or("experts_not_resizable")?;
+                    lists[chunk].push((at as u64 * 4, i as u64 * rec, rec));
+                }
+            }
+            let mut copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = self.arena.iter().zip(&lists).filter(|(_, r)| !r.is_empty()).map(|(a, r)| (a.buffer(), &w, r.as_slice())).collect();
+            if let Some(old) = self.w.as_ref().filter(|_| !moved.is_empty()) {
+                copies.push((old, &w, &moved));
+            }
+            gpu.copy_regions(&copies)?;
+            Some(w)
+        };
+        let experts = self.slot.len();
+        let extras: Vec<usize> = self.resident[self.capacity..].to_vec();
+        let mut slot = vec![u32::MAX; experts];
+        for (i, &e) in base.iter().chain(&extras).enumerate() {
+            slot[e] = i as u32;
+        }
+        let all: Vec<usize> = base.iter().chain(&extras).copied().collect();
+        self.w = w;
+        self.capacity = base.len();
+        self.slots = upload(gpu, bytes_of(&slot))?;
+        self.slot = slot;
+        self.resident_buf = upload(gpu, bytes_of(&all.iter().map(|&e| e as u32).chain([u32::MAX]).collect::<Vec<u32>>()))?;
+        self.resident = all;
+        Ok(())
+    }
+
+    /// Expert `e`'s weights in host memory, or for one dropped to the file, in its mapping
+    /// (None for banks wholly on the device).
     pub fn host_expert(&self, e: usize) -> Option<HostExpert<'_>> {
-        let (chunk, at) = self.host_at(e)?;
-        // SAFETY: the arena is written at load and by trade passes the host waits for
-        // before it computes from the slots they touch.
-        let bytes = if self.plain.is_empty() { unsafe { self.arena[chunk].bytes() } } else { &self.plain[..] };
-        let r = &bytes[at * 4..][..self.rec_words * 4];
-        let rows = |dtype, rows: usize, cols, row_bytes: usize, at: usize| Rows { dtype, rows, cols, row_bytes, bytes: &r[at..at + rows * row_bytes] };
+        let (g, u, d) = match self.host_at(e) {
+            Some((chunk, at)) => {
+                // SAFETY: the arena is written at load and by trade passes the host waits for
+                // before it computes from the slots they touch.
+                let bytes = if self.plain.is_empty() { unsafe { self.arena[chunk].bytes() } } else { &self.plain[..] };
+                let r = &bytes[at * 4..][..self.rec_words * 4];
+                (r, &r[self.up_off * 4..], &r[self.down_off * 4..])
+            }
+            None if self.disk.get(e) == Some(&true) => self.file.as_ref()?.parts(e)?,
+            None => return None,
+        };
+        fn rows(dtype: TensorType, rows: usize, cols: usize, row_bytes: usize, r: &[u8]) -> Rows<'_> {
+            Rows { dtype, rows, cols, row_bytes, bytes: &r[..rows * row_bytes] }
+        }
         Some(HostExpert {
-            gate: rows(self.gkind, self.ff, self.d, self.gate_row_bytes, 0),
-            up: rows(self.gkind, self.ff, self.d, self.gate_row_bytes, self.up_off * 4),
-            down: rows(self.dkind, self.d, self.ff, self.down_row_bytes, self.down_off * 4),
+            gate: rows(self.gkind, self.ff, self.d, self.gate_row_bytes, g),
+            up: rows(self.gkind, self.ff, self.d, self.gate_row_bytes, u),
+            down: rows(self.dkind, self.d, self.ff, self.down_row_bytes, d),
         })
     }
 
@@ -506,7 +718,7 @@ impl Bank {
             return None;
         }
         let hot = (0..self.uses.len())
-            .filter(|e| self.slot[*e] == u32::MAX && !avoid.contains(e))
+            .filter(|e| self.slot[*e] == u32::MAX && !self.disk[*e] && !avoid.contains(e))
             .max_by(|a, b| self.uses[*a].total_cmp(&self.uses[*b]))?;
         let (s, cold) = self
             .resident
@@ -790,6 +1002,9 @@ impl Bank {
             xoff: 0,
             xbuf: None,
             uses: vec![0.0; experts],
+            disk: vec![false; experts],
+            free_hslots: Vec::new(),
+            file: None,
         })
     }
 }

@@ -56,6 +56,13 @@ impl Probe {
             ),
         }
     }
+    /// The short request's reply (4 tokens: the next number; pictures: too short to tell).
+    fn correct_start(&self, text: &str) -> bool {
+        match self {
+            Probe::Count => text.split(',').next().is_some_and(|n| n.trim() == "4"),
+            Probe::Picture { .. } => true,
+        }
+    }
     fn correct(&self, text: &str) -> bool {
         match self {
             Probe::Count => continues_count(text, COUNT_TO),
@@ -156,6 +163,16 @@ pub struct Run {
     /// Whether the model continued the count correctly (a wrong result on a device means
     /// its output there cannot be trusted).
     pub output_correct: Option<bool>,
+    /// MoE models at the default budget: the GPU memory the engine frees when asked for all
+    /// it can give up (the model stays loaded; the scheduler shrinks it instead of unloading),
+    /// the time that took, and the next short reply's (the engine takes the memory back
+    /// first). None: not measured, or the engine cannot.
+    #[serde(default)]
+    pub freeable_bytes: Option<u64>,
+    #[serde(default)]
+    pub shrink_s: Option<f64>,
+    #[serde(default)]
+    pub regrow_reply_s: Option<f64>,
     pub measured_unix: u64,
 }
 
@@ -235,6 +252,9 @@ pub fn too_large(target: &Target, device: &Device, expert_mib: Option<u64>, fixe
         work: None,
         generate_s: None,
         output_correct: None,
+        freeable_bytes: None,
+        shrink_s: None,
+        regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
     }
 }
@@ -405,6 +425,9 @@ pub async fn measure(target: &Target, device: &str, expert_mib: Option<u64>, col
         work: None,
         generate_s: None,
         output_correct: None,
+        freeable_bytes: None,
+        shrink_s: None,
+        regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
     };
     if let Err(code) = measure_into(&mut run, target, &files, device, expert_mib, cold).await {
@@ -448,6 +471,21 @@ async fn measure_into(run: &mut Run, target: &Target, files: &[PathBuf], device:
             (Some(now), Some(before)) => Some(now.saturating_sub(before)),
             _ => None,
         };
+        if expert_mib.is_none() {
+            let started = Instant::now();
+            let freed = crate::native_text::free_worker(&mut worker, u64::MAX).await?;
+            if freed > 0 {
+                run.freeable_bytes = Some(freed);
+                run.shrink_s = Some(started.elapsed().as_secs_f64());
+                let started = Instant::now();
+                let reply = generate(&mut worker, &first).await?;
+                run.regrow_reply_s = Some(started.elapsed().as_secs_f64());
+                // (A wrong reply after taking the memory back: its output cannot be trusted.)
+                if !target.probe.correct_start(&reply.text) {
+                    run.output_correct = Some(false);
+                }
+            }
+        }
         Ok::<_, &'static str>(())
     }
     .await;
@@ -495,6 +533,9 @@ pub async fn measure_image(
         work: Some(format!("{width}x{height}, {steps} steps")),
         generate_s: None,
         output_correct: None,
+        freeable_bytes: None,
+        shrink_s: None,
+        regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
     };
     let mut config = config.clone();
@@ -583,6 +624,9 @@ pub async fn measure_audio(models: &Path, device: &str) -> Vec<Run> {
         work: None,
         generate_s: None,
         output_correct: None,
+        freeable_bytes: None,
+        shrink_s: None,
+        regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
     };
     let (mut speak, mut listen) = (blank("speak"), blank("transcribe"));
@@ -661,6 +705,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_short_count_continues_with_the_next_number() {
+        assert!(Probe::Count.correct_start("4, 5,"));
+        assert!(Probe::Count.correct_start(" 4"));
+        assert!(!Probe::Count.correct_start("5, 6"));
+        assert!(!Probe::Count.correct_start(""));
+    }
+
+    #[test]
     fn the_count_check_wants_the_next_three_numbers() {
         assert!(continues_count(" 401, 402, 403, 404", 400));
         assert!(continues_count("401, 402, 403", 400));
@@ -697,6 +749,9 @@ mod tests {
             work: None,
             generate_s: None,
             output_correct: None,
+            freeable_bytes: None,
+            shrink_s: None,
+            regrow_reply_s: None,
             measured_unix: 0,
         };
         store.record(run("a", None, "x"));
