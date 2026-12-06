@@ -533,9 +533,9 @@ impl<'g> Llama<'g> {
                 }
                 let b = &mut self.blocks[l];
                 let old = if which == 0 { &mut b.kc } else { &mut b.vc };
-                // SAFETY: both buffers are the engine's; nothing else uses them meanwhile (the
-                // copy is waited for before either is read or freed).
-                unsafe { self.gpu.copy_regions_begin(&[(&*old, &fresh, &[(0, 0, kept)])], &[], &[]) }?.wait()?;
+                // On the compute queue: later passes read the copy (a copy-engine copy's fence
+                // does not make its writes visible to them).
+                self.gpu.copy_regions(&[(&*old, &fresh, &[(0, 0, kept)])])?;
                 *old = fresh;
             }
         }

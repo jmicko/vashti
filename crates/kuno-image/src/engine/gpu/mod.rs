@@ -1055,6 +1055,27 @@ impl Gpu {
             device.cmd_copy_buffer(commands, from.buffer, to.buffer, &region);
         })
     }
+    /// `copy_regions_begin`'s copies (from, to, regions of source offset, destination offset,
+    /// bytes) on the compute queue, waited for. Data later passes read must come this way:
+    /// waiting for a copy-engine copy's fence does not make its writes visible to them
+    /// (the compute side may keep stale cached lines of the destination).
+    pub fn copy_regions(&self, copies: &[(&Buffer, &Buffer, &[(u64, u64, u64)])]) -> Result<(), &'static str> {
+        for (from, to, regions) in copies {
+            if regions.iter().any(|&(a, b, n)| a + n > from.bytes || b + n > to.bytes) {
+                return Err("gpu_range");
+            }
+        }
+        self.run(|device, commands| unsafe {
+            for (from, to, regions) in copies {
+                if regions.is_empty() {
+                    continue;
+                }
+                let r: Vec<vk::BufferCopy> = regions.iter().map(|&(a, b, n)| vk::BufferCopy::default().src_offset(a).dst_offset(b).size(n)).collect();
+                // SAFETY: every range was checked against both buffers above.
+                device.cmd_copy_buffer(commands, from.buffer, to.buffer, &r);
+            }
+        })
+    }
     /// Starts copying host contents made by `staged` to byte `offset` of `to` on the copy
     /// queue, beside whatever compute runs; `Copying::wait` (or dropping it) waits for it.
     /// Without a copy queue the copy is done before this returns.

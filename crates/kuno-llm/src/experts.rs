@@ -321,6 +321,71 @@ impl Bank {
         })
     }
 
+    /// Places the bank's experts on the device anew: `base` in its own slots, `extra` in the
+    /// shared extras buffer `x` (from word `x.1`), the rest on the host only. Every record is
+    /// copied from the host arena (no file reads), so only banks holding every expert on the
+    /// host can be resized. The old device copies go first (their memory is free before the
+    /// new ones are made). Between requests only (no pass or trade may be using the bank).
+    pub fn reslot(&mut self, gpu: &Gpu, base: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>) -> Result<()> {
+        if self.host_only || self.arena.is_empty() || !self.plain.is_empty() {
+            return Err("experts_not_resizable");
+        }
+        self.w = None;
+        self.xbuf = None;
+        let rec = self.rec_words * 4;
+        let experts = self.slot.len();
+        let capacity = base.len();
+        let extra = if x.is_some() { extra } else { &[] };
+        let mut slot = vec![u32::MAX; experts];
+        // Each record straight from its host copy (the arena is device-visible): one
+        // submission per buffer, at the bus's speed.
+        // Per arena chunk the records (its offset, the destination's, bytes).
+        let lists = |experts: &[usize], at: &dyn Fn(usize) -> u64| -> Result<Vec<Vec<(u64, u64, u64)>>> {
+            let mut lists = vec![Vec::new(); self.arena.len()];
+            for (i, &e) in experts.iter().enumerate() {
+                let (chunk, w) = self.host_at(e).ok_or("experts_not_resizable")?;
+                lists[chunk].push((w as u64 * 4, at(i), rec as u64));
+            }
+            Ok(lists)
+        };
+        let copy = |to: &Buffer, lists: &[Vec<(u64, u64, u64)>]| {
+            let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = self.arena.iter().zip(lists).filter(|(_, r)| !r.is_empty()).map(|(a, r)| (a.buffer(), to, r.as_slice())).collect();
+            gpu.copy_regions(&copies)
+        };
+        if let Some((xb, xoff)) = x {
+            for (i, &e) in extra.iter().enumerate() {
+                slot[e] = (capacity + i) as u32;
+            }
+            copy(xb, &lists(extra, &|i| (xoff * 4 + i * rec) as u64)?)?;
+        }
+        let w = if capacity > 0 {
+            let w = gpu.buffer((capacity * rec) as u64)?;
+            for (i, &e) in base.iter().enumerate() {
+                slot[e] = i as u32;
+            }
+            copy(&w, &lists(base, &|i| (i * rec) as u64)?)?;
+            Some(w)
+        } else {
+            None
+        };
+        let all: Vec<usize> = base.iter().chain(extra).copied().collect();
+        self.capacity = capacity;
+        self.w = w;
+        self.slots = upload(gpu, bytes_of(&slot))?;
+        self.slot = slot;
+        self.resident_buf = upload(gpu, bytes_of(&all.iter().map(|&e| e as u32).chain([u32::MAX]).collect::<Vec<u32>>()))?;
+        self.resident = all;
+        self.extra = extra.len();
+        self.xoff = x.map_or(0, |x| x.1);
+        self.xbuf = x.map(|x| x.0.clone());
+        Ok(())
+    }
+
+    /// The device memory the bank's own slots take (its extras are in the shared buffer).
+    pub fn device_bytes(&self) -> u64 {
+        (self.capacity * self.rec_words * 4) as u64
+    }
+
     /// Expert `e`'s weights in host memory (None for banks wholly on the device).
     pub fn host_expert(&self, e: usize) -> Option<HostExpert<'_>> {
         let (chunk, at) = self.host_at(e)?;
@@ -351,6 +416,11 @@ impl Bank {
     /// Records that differ from the file's (a check of trades' copies and bookkeeping): every
     /// expert's on the device where its slot says, and in its host slot if it has one.
     pub fn check_records(&self, gpu: &Gpu, g: &Gguf, n: &Names) -> Result<usize> {
+        self.check_some(gpu, g, n, &(0..self.slot.len()).collect::<Vec<_>>(), true)
+    }
+
+    /// `check_records` for `experts` only (`host`: their host copies too).
+    pub fn check_some(&self, gpu: &Gpu, g: &Gguf, n: &Names, experts: &[usize], host: bool) -> Result<usize> {
         let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
         let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
         let gate_bytes = gv.info().row_bytes() as usize * dv.info().row_len() as usize;
@@ -360,27 +430,32 @@ impl Bank {
         let rec = self.record_bytes();
         let mut want = vec![0u8; rec];
         let mut bad = 0;
-        for e in 0..self.slot.len() {
+        for &e in experts {
             let fail = |_| "model_read_failed";
             reader.read_range_direct(gv, (e * gate_bytes) as u64, &mut want[..gate_bytes]).map_err(fail)?;
             reader.read_range_direct(uv, (e * gate_bytes) as u64, &mut want[gseg..gseg + gate_bytes]).map_err(fail)?;
             reader.read_range_direct(dv, (e * down_bytes) as u64, &mut want[2 * gseg..2 * gseg + down_bytes]).map_err(fail)?;
             let parts = |r: &[u8]| r[..gate_bytes] == want[..gate_bytes] && r[gseg..gseg + gate_bytes] == want[gseg..gseg + gate_bytes] && r[2 * gseg..2 * gseg + down_bytes] == want[2 * gseg..2 * gseg + down_bytes];
-            if self.slot[e] != u32::MAX
-                && let Some(w) = self.w.as_ref()
-            {
+            if self.slot[e] != u32::MAX {
                 let (in_x, word) = self.slot_word(self.slot[e] as usize);
-                let buf = if in_x { self.xbuf.as_deref().unwrap_or(w) } else { w };
-                if !parts(&gpu.download(buf, word as u64 * 4, rec)?) {
+                let buf = if in_x { self.xbuf.as_deref() } else { self.w.as_ref() };
+                if !buf.is_some_and(|buf| gpu.download(buf, word as u64 * 4, rec).is_ok_and(|r| parts(&r))) {
+                    if std::env::var_os("KUNO_LLM_CHECK_VERBOSE").is_some() {
+                        eprintln!("record wrong: expert {e} device slot {} (extras {in_x}, word {word}) of {}", self.slot[e], self.capacity);
+                    }
                     bad += 1;
                 }
             }
-            if let Some((chunk, at)) = self.host_at(e)
+            if host
+                && let Some((chunk, at)) = self.host_at(e)
                 && self.plain.is_empty()
             {
                 // SAFETY: no pass or copy writes the arena while the engine is idle.
                 let bytes = unsafe { self.arena[chunk].bytes() };
                 if !parts(&bytes[at * 4..at * 4 + rec]) {
+                    if std::env::var_os("KUNO_LLM_CHECK_VERBOSE").is_some() {
+                        eprintln!("record wrong: expert {e} host chunk {chunk} word {at}");
+                    }
                     bad += 1;
                 }
             }

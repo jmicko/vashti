@@ -1145,8 +1145,9 @@ impl<'g> Glm<'g> {
                 }
             }
             let list: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = lists.iter().map(|(&(i, c), r)| (self.banks[i].arena[c].buffer(), &*pf.exts[i % 2], r.as_slice())).collect();
-            // SAFETY: every pass is done; nothing reads the extras until this is waited for.
-            if let Err(e) = unsafe { self.gpu.copy_regions_begin(&list, &[], &[]) }.and_then(|x| x.wait()) {
+            // On the compute queue: the next passes must see them (a copy-engine copy's fence
+            // does not make its writes visible to them).
+            if let Err(e) = self.gpu.copy_regions(&list) {
                 result = Err(e);
             }
         }
@@ -1415,8 +1416,9 @@ impl<'g> Glm<'g> {
         if list.is_empty() {
             return Ok(());
         }
-        // SAFETY: every pass is done; nothing reads the extras until this is waited for.
-        unsafe { self.gpu.copy_regions_begin(&list, &[], &[]) }?.wait()
+        // On the compute queue: the next passes must see them (a copy-engine copy's fence
+        // does not make its writes visible to them).
+        self.gpu.copy_regions(&list)
     }
 
     fn record_experts(&self, bi: usize, t: usize) -> Pass<'_> {
