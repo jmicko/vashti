@@ -358,6 +358,17 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    `keep_loaded: [Qwen4]` ran on the 3060 while Qwen4 reloaded on the B70; after a tool
    call, `release` let Llama take the B70 at once.
    Not yet: a higher-priority request does not interrupt a running one (phase 4).
+   *Host memory safeguards (2026-12-05),* so Kuno is safe on any host, not just this one
+   (memory a GPU driver pins in RAM cannot be reclaimed: running short freezes the host):
+   `kuno_image::host_memory` gives one answer to engines and scheduler: available memory
+   less a reserve scaled to the host (a tenth, 4-12 GiB), within every cgroup limit
+   (clean page cache counted free). MoE engines check the whole model before loading,
+   then each bank and 1 GiB piece, and stop on memory stalls (PSI `full avg10` >= 10%).
+   A model larger than the host could ever hold fails fast with
+   `native_model_too_large_for_host` (benchmark outcome too). Tested: in a 48 GB cgroup,
+   Qwen4 and GLM were refused in ~15 s (peak 3-11 GiB) and Llama still ran; GLM's
+   benchmark at full size (113 GB cap) loaded with 18 GB still available and stalls under
+   4%, and its no-expert-cache run was refused cleanly.
 4. **Pause and resume** for Kuno's text engines: priority preemption, keep-alive output,
    the token buffer for requests without a priority.
 5. **Elastic shrink and grow** for the MoE engines (step 4).

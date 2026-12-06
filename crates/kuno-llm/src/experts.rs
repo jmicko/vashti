@@ -6,16 +6,6 @@ use kuno_text::TensorType;
 use crate::quant::{self, upload};
 use crate::{Gguf, Result};
 
-/// Memory left to the rest of the system when host experts are allocated.
-pub const HOST_FLOOR: u64 = 12 << 30;
-
-/// MemAvailable, in bytes.
-pub fn available_memory() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb * 1024)
-}
 
 /// Rows of a GGUF weight in place (host memory).
 pub struct Rows<'a> {
@@ -148,6 +138,15 @@ pub fn read_profile(bytes: &[u8], blocks: usize, experts: usize) -> Result<Vec<(
 }
 
 /// Bytes of one expert's record on the device.
+/// The host memory a block's bank takes: every expert (`host_only`: all but the `on_device`
+/// first ones in the device's slots). Checked for all blocks before a model loads.
+pub fn host_bytes(g: &Gguf, n: &Names, on_device: usize, host_only: bool) -> Result<u64> {
+    let gi = g.file.tensors().get(&n.gate).ok_or("model_tensor_missing")?;
+    let experts = gi.dimensions()[2] as usize;
+    let hosts = if host_only { experts - on_device.min(experts) } else { experts };
+    Ok((hosts * record_bytes(g, n)?) as u64)
+}
+
 pub fn record_bytes(g: &Gguf, n: &Names) -> Result<usize> {
     let t = g.file.tensors();
     let gi = t.get(&n.gate).ok_or("model_tensor_missing")?;
@@ -217,9 +216,7 @@ impl Bank {
             hslot[e] = k as u32;
         }
         let host_need = (hosts.len() * (2 * gate_bytes + down_bytes)) as u64;
-        if available_memory().is_some_and(|a| a < host_need + HOST_FLOOR) {
-            return Err("host_memory_low");
-        }
+        kuno_image::host_memory::take(host_need)?;
         // A record: gate rows, up rows, down rows (raw), each part starting on 16 bytes.
         let gseg = gate_bytes.next_multiple_of(16);
         let dseg = down_bytes.next_multiple_of(16);
@@ -246,6 +243,10 @@ impl Bank {
         }
         for c in 0..if plain { 0 } else { hosts.len().div_ceil(per_chunk) } {
             let n = per_chunk.min(hosts.len() - c * per_chunk);
+            // Again as it goes (other programs grow too; the host may start thrashing).
+            if c > 0 {
+                kuno_image::host_memory::take(((hosts.len() - c * per_chunk) * rec) as u64)?;
+            }
             let m = gpu.mapped((n * rec) as u64)?;
             // SAFETY: just made; no pass uses it yet.
             let bytes = unsafe { m.bytes_mut() };

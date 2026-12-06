@@ -738,6 +738,9 @@ impl<'g> Glm<'g> {
             xoffs[b] = at[b % 2] / 4;
             at[b % 2] += extra[b].len() * recs[b];
         }
+        // The whole model's host memory first (refused before anything loads).
+        let host: u64 = names.iter().enumerate().map(|(i, (_, nm))| crate::experts::host_bytes(g, nm, base[i].len(), true)).sum::<Result<u64>>()?;
+        kuno_image::host_memory::take(host)?;
         let banks = {
             use rayon::prelude::*;
             let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;

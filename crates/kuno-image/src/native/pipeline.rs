@@ -144,14 +144,6 @@ impl Picture {
     }
 }
 
-/// The host's available memory in bytes, when the worker may read it.
-fn available_memory() -> Option<usize> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kib: usize = line.split_whitespace().nth(1)?.parse().ok()?;
-    kib.checked_mul(1024)
-}
-
 fn cancelled() -> bool {
     // SAFETY: reads the shim's signal flag.
     unsafe { kuno_image_cancel_requested() }
@@ -265,9 +257,7 @@ pub(super) fn generate(
     // memory is refused now, before any GPU work (the decoder's float frames and ours,
     // with room to spare).
     let decoded_bytes = 3 * video_tiles::output_frames(t) * width * height * 4;
-    if let Some(available) = available_memory()
-        && 2 * decoded_bytes + (1 << 30) > available
-    {
+    if crate::host_memory::take(2 * decoded_bytes as u64).is_err() {
         return Err(Failure::Failed("image_host_memory_unavailable"));
     }
     let audio_length =

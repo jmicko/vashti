@@ -819,6 +819,9 @@ impl<'g> Qwen4Exp<'g> {
             None => None,
         };
         let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
+        // The whole model's host memory first (refused before anything loads).
+        let host: u64 = names.iter().map(|n| crate::experts::host_bytes(g, n, 0, false)).sum::<Result<u64>>()?;
+        kuno_image::host_memory::take(host)?;
         // Four banks at a time (their reads, page pinning and uploads overlap).
         let banks = {
             use rayon::prelude::*;

@@ -52,6 +52,10 @@ Ollama's as before):
     request is placed elsewhere if it can be.
   - `release: [model, ...]`: those windows end now (a courtesy).
   - Any other value of `priority` is `400 priority_invalid`.
+- **New error: `native_model_too_large_for_host` (HTTP 500)** when a model needs more RAM
+  than this host could hold even with nothing else loaded (not worth retrying; Vashti may
+  say so and offer another model). `native_memory_busy` (503) stays the retryable "not
+  now".
 - **`POST /kuno/v1/models/release {"models": [...]}`** (keyless, like inference): ends the
   windows of those models; it never interrupts or unloads anything. Answer:
   `{"released": [...]}`.

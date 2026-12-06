@@ -2,6 +2,7 @@
 //! nodes, follow URLs, open model paths, or infer settings from canvas notes.
 #[cfg(any(feature = "rust-image", test))]
 pub mod engine;
+pub mod host_memory;
 mod json;
 mod png;
 pub mod preview;

@@ -329,7 +329,8 @@ async fn live_free() -> crate::scheduler::Free {
             Some((g.pci_address, free))
         })
         .collect();
-    crate::scheduler::Free { vram, ram: crate::benchmark::available_bytes().unwrap_or(0) }
+    // (RAM: what a load may take, the host's reserve kept: kuno_image::host_memory.)
+    crate::scheduler::Free { vram, ram: kuno_image::host_memory::room().unwrap_or(0) }
 }
 
 impl Gateway {

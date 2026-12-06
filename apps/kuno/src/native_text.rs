@@ -805,6 +805,7 @@ pub(crate) fn worker_error(bytes: &[u8]) -> &'static str {
         b"native_load_failed" => "native_load_failed",
         b"native_gpu_memory_busy" => "native_gpu_memory_busy",
         b"native_memory_busy" => "native_memory_busy",
+        b"native_model_too_large_for_host" => "native_model_too_large_for_host",
         b"native_artifact_changed" => "native_artifact_changed",
         b"native_worker_requires_no_swap" => "native_worker_requires_no_swap",
         _ => "native_worker_failed",
@@ -813,6 +814,9 @@ pub(crate) fn worker_error(bytes: &[u8]) -> &'static str {
 pub fn error_status(code: &str) -> axum::http::StatusCode {
     if matches!(code, "native_request_invalid" | "native_context_exceeded" | "native_images_invalid") {
         axum::http::StatusCode::BAD_REQUEST
+    } else if code == "native_model_too_large_for_host" {
+        // (Not worth retrying: as Ollama answers a model larger than the host's memory.)
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
     } else {
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     }

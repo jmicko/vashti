@@ -76,7 +76,12 @@ fn respond(output: &mut impl Write, kind: u8, bytes: &[u8]) -> Result<(), &'stat
 }
 
 fn engine_error(code: &'static str, otherwise: &'static str) -> &'static str {
-    if code == "host_memory_low" { "native_memory_busy" } else { otherwise }
+    match code {
+        "host_memory_low" => "native_memory_busy",
+        // (More than this host could hold with nothing else loaded.)
+        "host_memory_too_small" => "native_model_too_large_for_host",
+        _ => otherwise,
+    }
 }
 
 /// The settings' model files: shards and the MTP sidecar (paths; their identities were

@@ -86,9 +86,15 @@ is the number of tokens read for the request (as Ollama counts a cached prefix).
 - **Seeds.** A seed fixes the sampler's random draws, but the experts move between the B70
   and the CPU as their use changes, and the two compute in slightly different precision,
   so the same seed can give slightly different text.
-- **Memory.** Before each block's experts are placed in RAM, the worker checks that at
-  least 12 GB would remain available; otherwise it stops with `native_memory_busy` (503,
-  retryable) instead of pushing the host into a thrash. The unit caps the service at 90%
+- **Memory** (`kuno_image::host_memory`, the same for every engine and the scheduler).
+  Before anything loads, the worker checks the whole model's RAM against what may be
+  taken: the kernel's available memory less a reserve for the rest of the system (a tenth
+  of its memory, 4 to 12 GiB), within every cgroup limit of the service. It checks again
+  before each block and each 1 GiB piece, and stops when the kernel reports processes
+  stalled on memory (`full avg10` of 10% or more). Short now: `native_memory_busy` (503,
+  retryable). More than this host could hold with nothing else loaded (its memory less
+  the reserve, or a cgroup limit): `native_model_too_large_for_host` (500, as Ollama
+  answers a model larger than memory), in seconds and before the big allocations. The unit caps the service at 90%
   of RAM (`MemoryMax`), so a shortage kills inside Kuno rather than freezing the desktop.
 - **Privacy.** Content never reaches argv, logs or disk; the worker runs with core dumps
   off, no swap, and no writable filesystem (as the other workers). Expert-use counts that
