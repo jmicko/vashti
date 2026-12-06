@@ -399,10 +399,20 @@ struct Host {
 /// (nothing reads those slots until it is joined; joined before the banks change or drop).
 struct Restore {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When the model last computed (ms after `base`): the thread waits while it does.
+    busy: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    base: std::time::Instant,
     handle: Option<std::thread::JoinHandle<Vec<(usize, usize, u32)>>>,
 }
 
+/// How long after the model's last computation the restore thread waits: replies' host
+/// experts (all cores, bound by memory) go first; it reads between replies.
+const RESTORE_QUIET: std::time::Duration = std::time::Duration::from_millis(300);
+
 impl Restore {
+    fn stamp(&self) {
+        self.busy.store(self.base.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     /// The records written: (bank, expert, host slot).
     fn join(&mut self) -> Vec<(usize, usize, u32)> {
         self.handle.take().and_then(|h| h.join().ok()).unwrap_or_default()
@@ -1179,14 +1189,25 @@ impl<'g> Glm<'g> {
         }
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
+        let base = std::time::Instant::now();
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last = busy.clone();
         let handle = std::thread::Builder::new().name("kuno-restore".into()).spawn(move || {
             use rayon::prelude::*;
             // A few threads (page faults on the file overlap), leaving the rest to replies.
             let run = |jobs: Vec<(usize, usize, u32, Dst, crate::experts::FileRecords, usize, usize, usize)>| {
                 jobs.into_par_iter()
                     .filter_map(|(i, e, hs, dst, file, rec, up, down)| {
-                        if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                            return None;
+                        use std::sync::atomic::Ordering::Relaxed;
+                        loop {
+                            if flag.load(Relaxed) {
+                                return None;
+                            }
+                            let at = last.load(Relaxed);
+                            if at == 0 || (base.elapsed().as_millis() as u64).saturating_sub(at) >= RESTORE_QUIET.as_millis() as u64 {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(20));
                         }
                         // SAFETY: as above; the slot's record is `rec` bytes inside its arena chunk.
                         let out = unsafe { std::slice::from_raw_parts_mut(dst.0, rec) };
@@ -1194,21 +1215,13 @@ impl<'g> Glm<'g> {
                     })
                     .collect::<Vec<_>>()
             };
-            // At idle priority: replies' host experts (all cores, bound by memory) go first.
-            let idle = |_| {
-                // SAFETY: changes only the calling thread's scheduling class.
-                unsafe {
-                    let p = libc::sched_param { sched_priority: 0 };
-                    libc::sched_setscheduler(0, libc::SCHED_IDLE, &p);
-                }
-            };
-            match rayon::ThreadPoolBuilder::new().num_threads(4).start_handler(idle).build() {
+            match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
                 Ok(pool) => pool.install(|| run(jobs)),
                 Err(_) => Vec::new(),
             }
         });
         if let Ok(h) = handle {
-            self.restore = Some(Restore { stop, handle: Some(h) });
+            self.restore = Some(Restore { stop, busy, base, handle: Some(h) });
         }
     }
 
@@ -1338,6 +1351,9 @@ impl<'g> Glm<'g> {
     /// A long batch entirely on the device, its host experts streamed on the copy engine:
     /// sub-batches of MAX_BATCH, block-major (a block's experts copied once for all).
     fn forward_device(&mut self, tokens: &[u32]) -> Result<()> {
+        if let Some(r) = &self.restore {
+            r.stamp();
+        }
         let r = self.forward_device_inner(tokens);
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
             eprintln!("vram after a long batch: {} MiB free", self.gpu.free_memory().unwrap_or(0) >> 20);
@@ -1905,6 +1921,9 @@ impl<'g> Glm<'g> {
     /// `forward`; with `all` every token's candidates (`candidates_at`, at most MAX_VERIFY
     /// tokens), with `snaps` KDA snapshots after each of the first `snaps` tokens (rollback).
     pub fn forward_snap(&mut self, tokens: &[u32], all: bool, snaps: u32) -> Result<()> {
+        if let Some(r) = &self.restore {
+            r.stamp();
+        }
         let t = tokens.len();
         if (all && t > MAX_VERIFY) || snaps as usize > DRAFTS {
             return Err("native_batch_too_large");

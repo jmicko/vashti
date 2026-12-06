@@ -2847,7 +2847,6 @@ dependencies = [
  "image",
  "kuno-image",
  "kuno-text",
- "libc",
  "rayon",
  "serde_json",
 ]

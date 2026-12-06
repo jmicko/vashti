@@ -443,8 +443,8 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    26 GB, 0.12 s, 10.0 s (55 s); Qwen3.8 26 GB, 0.14 s, 10.8 s (29 s). Service scenario:
    GLM shrank 8 GiB for Llama, parked for Crimson (all three loaded), and was back 23 s
    after its next request (Llama and Crimson stopped), decoding 12-17 tok/s while its
-   dropped experts were read back (the restore threads run at idle priority: at normal
-   priority they halved GLM's decode).
+   dropped experts were read back (the restore threads wait while GLM computes and read
+   between replies: running alongside, they halved GLM's decode).
    Not yet: giving up RAM a gigabyte at a time (a parked model still holds all its RAM).
 6. **Images on the 3060:** upload verification in the image engine first, then the
    streamed-weights placement; pausing images and video between steps.
