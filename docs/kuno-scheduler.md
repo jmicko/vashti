@@ -434,8 +434,18 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    (`regrow_reply_s`, checked); the gateway prefers that figure (GLM cannot run without
    experts on the device: too large for host memory). Dev gateway: idle GLM freed 8 GiB
    for Llama on the B70, both stayed loaded, GLM grew back once Llama left.
-   Not yet: the dense parts leaving the GPU while the RAM copy stays (when the newcomer
-   needs the whole GPU); giving up RAM a gigabyte at a time.
+   Parking (2026-12-06): asked for more than its experts hold, a GLM or Qwen worker parks:
+   its device experts move to host memory (GLM's into the slots of its coldest host
+   experts, which drop to the file), the engine goes, the banks stay; it answers PARKED.
+   Its next request is planned as a load on its GPU needing no new RAM; the worker rebuilds
+   the engine around the kept banks (dense weights from the file). Service benchmarks:
+   GLM parks 28 GB in 1.45 s, unpark plus a first reply 16.9 s (warm load 61 s); Qwen4
+   26 GB, 0.12 s, 10.0 s (55 s); Qwen3.8 26 GB, 0.14 s, 10.8 s (29 s). Service scenario:
+   GLM shrank 8 GiB for Llama, parked for Crimson (all three loaded), and was back 23 s
+   after its next request (Llama and Crimson stopped), decoding 12-17 tok/s while its
+   dropped experts were read back (the restore threads run at idle priority: at normal
+   priority they halved GLM's decode).
+   Not yet: giving up RAM a gigabyte at a time (a parked model still holds all its RAM).
 6. **Images on the 3060:** upload verification in the image engine first, then the
    streamed-weights placement; pausing images and video between steps.
 7. Coordination entry and Vashti integration (Codex), then install.

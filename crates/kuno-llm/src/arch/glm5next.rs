@@ -1194,7 +1194,15 @@ impl<'g> Glm<'g> {
                     })
                     .collect::<Vec<_>>()
             };
-            match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
+            // At idle priority: replies' host experts (all cores, bound by memory) go first.
+            let idle = |_| {
+                // SAFETY: changes only the calling thread's scheduling class.
+                unsafe {
+                    let p = libc::sched_param { sched_priority: 0 };
+                    libc::sched_setscheduler(0, libc::SCHED_IDLE, &p);
+                }
+            };
+            match rayon::ThreadPoolBuilder::new().num_threads(4).start_handler(idle).build() {
                 Ok(pool) => pool.install(|| run(jobs)),
                 Err(_) => Vec::new(),
             }
