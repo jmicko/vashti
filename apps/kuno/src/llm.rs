@@ -71,6 +71,14 @@ const SLACK: usize = 8;
 /// The context the worker is made for when the launch names none.
 pub const CONTEXT: usize = 32768;
 
+/// Set by SIGUSR1: the reply being written stops after its current token and ends as done
+/// (the gateway pauses it for a higher-priority request, and resumes it later).
+static PAUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_pause(_: libc::c_int) {
+    PAUSE.store(true, std::sync::atomic::Ordering::Release);
+}
+
 fn respond(output: &mut impl Write, kind: u8, bytes: &[u8]) -> Result<(), &'static str> {
     wire::write_response(output, kind, bytes).map_err(|_| "llm_worker_output_failed")
 }
@@ -258,11 +266,19 @@ pub fn run_worker() -> Result<(), &'static str> {
             stops.push(ids[0]);
         }
     }
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGUSR1, on_pause as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
     respond(&mut output, wire::READY, &[])?;
     let mut saved = Saved::default();
     loop {
         let request = match wire::read_request(&mut input) {
-            Ok(Some(r)) => r,
+            // (A pause asked for before this request is not for it.)
+            Ok(Some(r)) => {
+                PAUSE.store(false, std::sync::atomic::Ordering::Release);
+                r
+            }
             Ok(None) => return Ok(()),
             Err(_) => return Err("native_request_invalid"),
         };
@@ -479,6 +495,9 @@ fn serve(
     }
     let result = engine.decode(&feed, request.outputs as usize, drafts, &mut sampler, Some(slot), constraint, &mut |token| {
         first.get_or_insert_with(Instant::now);
+        if PAUSE.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         if stops.contains(&token) {
             eos = true;
             return false;

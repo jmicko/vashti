@@ -663,6 +663,8 @@ pub enum Event {
     Text(Zeroizing<Vec<u8>>),
     Done(Metrics),
     Failed(&'static str),
+    /// Paused for a higher-priority request: nothing to say yet (streams show they are alive).
+    Idle,
 }
 pub(crate) struct Worker {
     pub(crate) child: Child,
@@ -679,6 +681,8 @@ pub struct Runtime {
     last: std::sync::Mutex<Option<Instant>>,
     /// The GPU (PCI address) its worker was started on.
     device: std::sync::Mutex<Option<String>>,
+    /// Its worker's process (0: none).
+    pid: std::sync::atomic::AtomicU32,
 }
 impl Runtime {
     /// The GPU its worker runs on (when it has one).
@@ -688,6 +692,17 @@ impl Runtime {
     /// Seconds since the last request ended (0 before any).
     pub fn idle_s(&self) -> f64 {
         self.last.lock().ok().and_then(|l| *l).map_or(0.0, |t| t.elapsed().as_secs_f64())
+    }
+    /// Asks the worker to end the reply it is writing after the current token (a pause; the
+    /// reply ends as done, not at its end).
+    pub fn interrupt(&self) {
+        let pid = self.pid.load(Ordering::Acquire);
+        if pid > 0 {
+            // SAFETY: a signal to our own child (its disposition: pause, or ignored).
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGUSR1);
+            }
+        }
     }
     /// Whether a request (or a stop) holds the worker now.
     pub fn busy(&self) -> bool {
@@ -715,6 +730,7 @@ impl Runtime {
             let _ = tokio::time::timeout(Duration::from_secs(30), worker.child.wait()).await;
         }
         self.resident.store(false, Ordering::Release);
+        self.pid.store(0, Ordering::Release);
         Ok(())
     }
     pub fn resident(&self) -> bool {
@@ -732,10 +748,12 @@ impl Runtime {
                     .map_err(|_| "native_worker_reap_failed")?
                     .map_err(|_| "native_worker_reap_failed")?;
                 self.resident.store(false, Ordering::Release);
+        self.pid.store(0, Ordering::Release);
                 return Err("native_worker_close_failed");
             }
         }
         self.resident.store(false, Ordering::Release);
+        self.pid.store(0, Ordering::Release);
         Ok(())
     }
     /// Called only while the global admission lease is held. A disconnected
@@ -774,7 +792,9 @@ impl Runtime {
                 if let Ok(mut d) = self.device.lock() {
                     *d = launch.args.get(2).and_then(|a| a.to_str()).map(str::to_owned);
                 }
-                *state = Some(start(launch, &[]).await?);
+                let worker = start(launch, &[]).await?;
+                self.pid.store(worker.child.id().unwrap_or(0), Ordering::Release);
+                *state = Some(worker);
             }
             let worker = state.as_mut().ok_or("native_worker_unavailable")?;
             let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
@@ -842,6 +862,7 @@ impl Runtime {
                 );
             }
             self.resident.store(false, Ordering::Release);
+            self.pid.store(0, Ordering::Release);
             let _ = events.send(Event::Failed(code)).await;
             reaped
         } else {
@@ -874,10 +895,12 @@ pub(crate) async fn start(launch: &Launch, env: &[(&str, String)]) -> Result<Wor
             // systemd signals the whole cgroup on stop. The worker shuts down
             // when the gateway closes stdin (after draining), so a stop signal
             // must not kill it first and turn a clean stop into a close
-            // failure. The ignored disposition survives exec; the worker
-            // never installs its own handlers. PDEATHSIG and SIGKILL remain.
+            // failure. The ignored disposition survives exec. SIGUSR1 (pause the
+            // reply) is ignored until the worker is ready for it (the language
+            // worker installs its handler then). PDEATHSIG and SIGKILL remain.
             if libc::signal(libc::SIGTERM, libc::SIG_IGN) == libc::SIG_ERR
                 || libc::signal(libc::SIGINT, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::signal(libc::SIGUSR1, libc::SIG_IGN) == libc::SIG_ERR
                 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
                 || libc::getppid() as u32 != parent
             {

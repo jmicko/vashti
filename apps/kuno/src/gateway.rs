@@ -292,6 +292,139 @@ const NATIVE_PATHS: &[&str] = &[
     "/v1/messages",
 ];
 
+/// Runs `request` on `native`, pausing for higher-priority requests: when one asks for this
+/// request's GPU, the worker ends the reply after its current token, the GPU is given up, and
+/// once admitted again (at this request's priority, possibly on another GPU, its model
+/// reloaded) the reply continues from the prompt and the text so far, on the same response
+/// (kept alive meanwhile). Nothing of it leaves memory. `slot`: the request's admission (the
+/// current one when this returns; none if it could not be admitted again). Whether the
+/// worker settled cleanly.
+async fn run_resumable(
+    gateway: &Arc<Gateway>,
+    native: Native,
+    slot: &mut Option<Admitted>,
+    request: crate::native_protocol::Generate,
+    sender: tokio::sync::mpsc::Sender<crate::native_text::Event>,
+    keep: &[String],
+) -> bool {
+    use crate::native_text::Event;
+    let runtime = gateway.native(native);
+    let total = request.outputs;
+    let prompt = request.prompt.clone();
+    let images: Vec<zeroize::Zeroizing<Vec<u8>>> = request.images.clone();
+    let (context, seed, temperature, top_p, min_p, top_k) = (request.context, request.seed, request.temperature, request.top_p, request.min_p, request.top_k);
+    let mut text = zeroize::Zeroizing::new(Vec::new());
+    let mut produced = 0u32;
+    let mut sum: Option<crate::native_text::Metrics> = None;
+    let mut request = Some(request);
+    loop {
+        let Some(admitted) = slot.as_mut() else { return true };
+        let (yields, launch, priority) = (admitted.lease.yields(), admitted.placement.launch.clone(), admitted.priority);
+        let (inner, mut events) = tokio::sync::mpsc::channel(4);
+        let Some(this) = request.take() else { return true };
+        let relay = async {
+            let mut done = None;
+            while let Some(event) = events.recv().await {
+                match event {
+                    Event::Text(bytes) => {
+                        text.extend_from_slice(&bytes);
+                        let _ = sender.send(Event::Text(bytes)).await;
+                    }
+                    Event::Done(m) => done = Some(m),
+                    other => {
+                        let _ = sender.send(other).await;
+                    }
+                }
+            }
+            done
+        };
+        // Asked to make way: the worker is told (again every half second, as a load or a
+        // prompt may still be under way) until the reply ends.
+        let (settled, done) = {
+            let both = async { tokio::join!(runtime.run(&launch, this, inner), relay) };
+            tokio::pin!(both);
+            loop {
+                tokio::select! {
+                    r = &mut both => break r,
+                    () = yields.wait() => {
+                        runtime.interrupt();
+                        tokio::select! {
+                            r = &mut both => break r,
+                            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        }
+                    }
+                }
+            }
+        };
+        let Some(m) = done else { return settled };
+        produced += m.outputs;
+        sum = Some(match sum.take() {
+            None => m,
+            Some(s) => crate::native_text::Metrics {
+                prompt: s.prompt,
+                outputs: s.outputs + m.outputs,
+                load_ns: s.load_ns + m.load_ns,
+                prompt_ns: s.prompt_ns + m.prompt_ns,
+                eval_ns: s.eval_ns + m.eval_ns,
+                total_ns: s.total_ns + m.total_ns,
+                eos: m.eos,
+            },
+        });
+        let paused = settled && yields.asked() && !sum.as_ref().is_some_and(|s| s.eos) && produced < total;
+        if !paused {
+            if let Some(s) = sum {
+                let _ = sender.send(Event::Done(s)).await;
+            }
+            return settled;
+        }
+        // Paused: the GPU given up (cleanly), then this request waits its turn again.
+        if let Some(mut old) = slot.take() {
+            old.ended(gateway);
+            old.lease.complete();
+        }
+        let readmit = admit_native(gateway, native, None, priority, keep, &[]);
+        tokio::pin!(readmit);
+        let next = loop {
+            tokio::select! {
+                a = &mut readmit => break a,
+                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    // (A client gone: nothing to resume for.)
+                    if sender.send(Event::Idle).await.is_err() {
+                        return true;
+                    }
+                }
+            }
+        };
+        let mut next = match next {
+            Ok(a) => a,
+            Err(code) => {
+                let _ = sender.send(Event::Failed(code)).await;
+                return true;
+            }
+        };
+        if let Err(code) = next.lease.dispatched() {
+            next.ended(gateway);
+            let _ = sender.send(Event::Failed(code)).await;
+            return true;
+        }
+        *slot = Some(next);
+        let mut whole = zeroize::Zeroizing::new(prompt.to_vec());
+        whole.extend_from_slice(&text);
+        request = Some(crate::native_protocol::Generate {
+            prompt: whole,
+            outputs: total - produced,
+            context,
+            seed: seed.wrapping_add(u64::from(produced)),
+            temperature,
+            top_p,
+            min_p,
+            top_k,
+            continuation: true,
+            images: images.clone(),
+        });
+    }
+}
+
 /// How the scheduler stops a resident.
 enum Stop {
     Native(Native),
@@ -2666,6 +2799,8 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
                         let code = if code == "native_images_invalid" { "vectorize_image_invalid" } else { code };
                         serde_json::json!({"type":"error","code":code})
                     }
+                    // (Vectorize is never paused.)
+                    Some(crate::native_text::Event::Idle) => serde_json::json!({"type":"text","text":""}),
                     None => {
                         terminal = true;
                         serde_json::json!({"type":"error","code":"native_worker_response_incomplete"})
@@ -2820,9 +2955,13 @@ async fn native_inference(
     let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
     let task_gateway = gateway.clone();
     let task_ending = ending.clone();
+    let task_keep = keep.clone();
     tokio::spawn(async move {
         let runtime = task_gateway.native(native);
+        let mut slot = Some(admitted);
         let settled = match fallback {
+            // (A preload has nothing to pause.)
+            None if !preload => run_resumable(&task_gateway, native, &mut slot, request, sender, &task_keep).await,
             None => runtime.run(&launch, request, sender).await,
             Some((plain, tools)) => {
                 // The reply held while it may be a call; an invented one is dropped and the
@@ -2889,12 +3028,14 @@ async fn native_inference(
                 let _ = idle.glm_runtime.evict_if_idle(seen).await;
             });
         }
-        admitted.ended(&task_gateway);
+        if let Some(admitted) = &mut slot {
+            admitted.ended(&task_gateway);
+            if settled && closed != Err("native_worker_reap_failed") {
+                admitted.lease.complete();
+            }
+        }
         if prepared.keep_alive {
             task_ending.task_done(&task_gateway);
-        }
-        if settled && closed != Err("native_worker_reap_failed") {
-            admitted.lease.complete();
         }
     });
     if !stream {
@@ -2930,6 +3071,7 @@ async fn native_inference(
                 crate::native_text::Event::Failed(code) => {
                     return error(crate::native_text::error_status(code), code);
                 }
+                crate::native_text::Event::Idle => {}
             }
         }
         return error(StatusCode::BAD_GATEWAY, "native_worker_response_incomplete");
@@ -3003,6 +3145,8 @@ async fn native_inference(
                         terminal = true;
                         serde_json::json!({"error":code})
                     }
+                    // Paused: an empty chunk, so the stream does not look dead.
+                    crate::native_text::Event::Idle => crate::native_text::chunk(&model, chat, "", None),
                 };
             };
             let mut encoded = serde_json::to_vec(&value).unwrap();

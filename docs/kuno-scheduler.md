@@ -1,7 +1,8 @@
 # Kuno scheduler: one residency manager for every model and GPU
 
-Status (2026-12-05): phases 1 (benchmark), 2 (scheduler core) and 3 (second card,
-protection, lanes) built on `claude/scheduler`, not installed. Phases 4 onward are design.
+Status (2026-12-05): phases 1-3 (benchmark, scheduler core, second card, protection,
+lanes) installed as v22 and on `main`; phase 4 (pause and resume) built. Phases 5 onward
+are design.
 
 ## Why
 
@@ -371,6 +372,24 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    4%, and its no-expert-cache run was refused cleanly.
 4. **Pause and resume** for Kuno's text engines: priority preemption, keep-alive output,
    the token buffer for requests without a priority.
+   *Built (2026-12-05):* a request waiting for a GPU that a lower-priority request holds
+   asks it to yield (`admission::Yield`; same priorities never). A native text reply
+   (Kuno's engines and taken-over models without the tools fallback) pauses: the gateway
+   sends the worker SIGUSR1 (ignored until it is ready; resent every 0.5 s while a load or
+   prompt is under way) and the worker ends the reply after its current token, as done.
+   The gateway gives the GPU up cleanly, sends an empty chunk every 5 s on streams, waits
+   its turn again at the request's priority (another GPU or a reload as the scheduler
+   decides), then continues with the prompt plus the text so far as a continuation (the
+   worker's prompt cache makes that cheap when the model stayed loaded), with the
+   remaining `num_predict` and summed metrics. Text and state stay in memory only.
+   On host: a low Qwen4 story paused when a high Qwen3.8 request needed the B70, got
+   11-12 keep-alive chunks, resumed after Qwen4 reloaded and finished its 300 tokens; the
+   seam is seamless, and the resumed text matched an uninterrupted run as far as two
+   uninterrupted runs match each other.
+   Not yet: replies forwarded to Ollama and pictures finish first (cutting an Ollama stream
+   short would mark the upstream uncertain: that needs a clean cancel first); requests
+   with the taken-over tools fallback finish first; non-streaming requests get no
+   keep-alive bytes; no token buffer for requests without a priority.
 5. **Elastic shrink and grow** for the MoE engines (step 4).
 6. **Images on the 3060:** upload verification in the image engine first, then the
    streamed-weights placement; pausing images and video between steps.

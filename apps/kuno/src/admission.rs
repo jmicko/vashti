@@ -90,6 +90,44 @@ pub enum Attempt<T> {
     Fail(&'static str),
 }
 
+/// A running request asked to make way for a higher-priority one (it pauses, or an
+/// Ollama reply ends after a grace; pictures finish first and ignore it).
+#[derive(Default)]
+pub struct Yield {
+    asked: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Yield {
+    pub fn asked(&self) -> bool {
+        self.asked.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Until asked.
+    pub async fn wait(&self) {
+        loop {
+            let n = self.notify.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if self.asked() {
+                return;
+            }
+            n.await;
+        }
+    }
+    fn ask(&self) {
+        if !self.asked.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+struct Active {
+    id: u64,
+    lanes: Lanes,
+    priority: Priority,
+    yields: Arc<Yield>,
+}
+
 struct Waiter {
     id: u64,
     priority: Priority,
@@ -98,7 +136,7 @@ struct Waiter {
 
 #[derive(Default)]
 struct State {
-    active: Vec<(u64, Lanes)>,
+    active: Vec<Active>,
     /// In rank order: priority, then arrival.
     waiting: Vec<Waiter>,
     next_id: u64,
@@ -112,7 +150,7 @@ struct State {
 
 impl State {
     fn view(&self, id: u64) -> View {
-        let mut view = View { held: self.active.iter().map(|(_, l)| l.clone()).collect(), reserved: Vec::new() };
+        let mut view = View { held: self.active.iter().map(|a| a.lanes.clone()).collect(), reserved: Vec::new() };
         for w in &self.waiting {
             if w.id == id {
                 break;
@@ -256,10 +294,11 @@ impl Admission {
                     // Placed on a view that may have changed meanwhile: checked again.
                     if s.view(id).allows(&lanes) {
                         s.waiting.retain(|w| w.id != id);
-                        s.active.push((id, lanes));
+                        let yields = Arc::new(Yield::default());
+                        s.active.push(Active { id, lanes, priority, yields: yields.clone() });
                         drop(s);
                         drop(waiting);
-                        return Ok((Lease { admission: self.clone(), id, dispatched: false, complete: false }, value));
+                        return Ok((Lease { admission: self.clone(), id, yields, dispatched: false, complete: false }, value));
                     }
                     lanes
                 }
@@ -269,8 +308,15 @@ impl Admission {
                     return Err(code);
                 }
             };
-            if let Some(w) = self.state.lock().unwrap().waiting.iter_mut().find(|w| w.id == id) {
-                w.blocked = Some(blocked);
+            {
+                let mut s = self.state.lock().unwrap();
+                // Lower-priority requests in the way make room (same priorities never do).
+                for a in s.active.iter().filter(|a| a.priority < priority && a.lanes.meets(&blocked)) {
+                    a.yields.ask();
+                }
+                if let Some(w) = s.waiting.iter_mut().find(|w| w.id == id) {
+                    w.blocked = Some(blocked);
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 self.state.lock().unwrap().rejected += 1;
@@ -297,6 +343,7 @@ impl Drop for Waiting {
 pub struct Lease {
     admission: Arc<Admission>,
     id: u64,
+    yields: Arc<Yield>,
     dispatched: bool,
     complete: bool,
 }
@@ -304,6 +351,10 @@ pub struct Lease {
 impl Lease {
     pub fn id(&self) -> u64 {
         self.id
+    }
+    /// Asked to make way for a higher-priority request.
+    pub fn yields(&self) -> Arc<Yield> {
+        self.yields.clone()
     }
     pub fn dispatched(&mut self) -> Result<(), &'static str> {
         if self.dispatched {
@@ -333,7 +384,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut s = self.admission.state.lock().unwrap();
         let was_recovery_required = s.recovery_required;
-        s.active.retain(|(id, _)| *id != self.id);
+        s.active.retain(|a| a.id != self.id);
         if self.dispatched {
             s.in_flight -= 1;
             if !self.complete {
@@ -418,6 +469,29 @@ mod tests {
         high.await.unwrap();
         low.await.unwrap();
         assert_eq!(*order.lock().unwrap(), vec!["high", "low"]);
+    }
+
+    #[tokio::test]
+    async fn lower_priority_work_in_the_way_is_asked_to_yield() {
+        let a = Admission::new(8, Duration::from_secs(5));
+        let (low, ()) = a.acquire_placed(Priority::Low, |_| async { Attempt::Go(devices(&["b70"]), ()) }).await.unwrap();
+        let (same, ()) = a.acquire_placed(Priority::Normal, |_| async { Attempt::Go(devices(&["3060"]), ()) }).await.unwrap();
+        // A normal request waiting for both GPUs: only the low one is asked.
+        let waiter = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                a.acquire_placed(Priority::Normal, |v: View| async move {
+                    if v.free("b70") { Attempt::Go(devices(&["b70"]), ()) } else { Attempt::Wait(devices(&["b70", "3060"])) }
+                })
+                .await
+                .map(|(l, ())| l)
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(2), low.yields().wait()).await.unwrap();
+        assert!(!same.yields().asked());
+        drop(low);
+        let placed = tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap().unwrap();
+        assert!(!placed.yields().asked());
     }
 
     #[tokio::test]
