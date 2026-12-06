@@ -224,7 +224,7 @@ pub fn write_request(writer: &mut impl Write, request: &Generate) -> io::Result<
     writer.flush()
 }
 pub fn write_response(writer: &mut impl Write, kind: u8, bytes: &[u8]) -> io::Result<()> {
-    if !matches!(kind, TEXT | DONE | ERROR | CLOSED | READY | REJECTED | FREED)
+    if !matches!(kind, TEXT | DONE | ERROR | CLOSED | READY | REJECTED | FREED | PARKED)
         || bytes.len() > MAX_FRAME_BYTES
     {
         return Err(bad());
@@ -379,6 +379,12 @@ mod tests {
         let back = read_request(&mut bytes.as_slice()).unwrap().unwrap();
         assert_eq!(back.free, Some(5 << 30));
         assert!(back.prompt.is_empty());
+        // Both answers are written (a worker that parked tells so).
+        for kind in [FREED, PARKED] {
+            let mut out = Vec::new();
+            write_response(&mut out, kind, &(5u64 << 30).to_le_bytes()).unwrap();
+            assert_eq!(out[4], kind);
+        }
         // Never with a prompt.
         let mut bad = request();
         bad.free = Some(1);
