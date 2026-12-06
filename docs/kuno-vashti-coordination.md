@@ -19,6 +19,14 @@ Kuno, and the reverse. All releases so far were betas; this applies going forwar
 - Host install labels (`v19`, `v20`) only name installs on this host; they are not
   releases.
 
+**Kuno: text people write cannot forge prompt structure (2026-12-05). No Vashti change
+needed.** Kuno's native models (its own and those taken over from Ollama) now read a model's
+control-token literals (`<|im_start|>`, `<|eot_id|>`, `<|image_pad|>` and the like) as plain
+text wherever they appear in messages, system prompts, tool definitions, tool results or a
+non-`raw` prompt, so a message cannot start a fake system turn or tool result. Prompts without
+such literals tokenize exactly as before. `raw: true` prompts keep the client's own structure.
+Ollama itself parses them everywhere; this is a deliberate difference.
+
 **Kuno scheduler: models share GPUs; requests may name a priority, models to keep loaded,
 and models to release (2026-12-05). Built on branch `claude/scheduler` (design:
 `docs/kuno-scheduler.md`); not installed yet. Vashti handoff; everything here is optional

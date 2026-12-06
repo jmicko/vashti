@@ -23,6 +23,7 @@ kuno-protocol = { path = "../../crates/kuno-protocol" }
 kuno-audio = { path = "../../crates/kuno-audio" }
 kuno-llm = { path = "../../crates/kuno-llm" }
 kuno-text = { path = "../../crates/kuno-text" }
+aho-corasick = "1.1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

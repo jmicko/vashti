@@ -307,7 +307,8 @@ fn serve(
     let Ok(text) = std::str::from_utf8(&request.prompt) else {
         return respond(output, wire::REJECTED, b"native_request_invalid");
     };
-    let mut tokens = match tokenizer.encode(text, true) {
+    // (CONTROL literals in what people wrote come guarded: text, not structure.)
+    let mut tokens = match tokenizer.encode_guarded(text, true) {
         Ok(t) => Zeroizing::new(t),
         Err(_) => return respond(output, wire::REJECTED, b"native_request_invalid"),
     };

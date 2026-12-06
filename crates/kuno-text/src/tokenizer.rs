@@ -488,6 +488,66 @@ impl Qwen35Tokenizer {
         Ok(())
     }
 
+    /// The literals of CONTROL tokens (special only when parsed as such: the ones text a
+    /// person wrote must not become).
+    pub fn control_literals(&self) -> Vec<String> {
+        let Some(all) = &self.all_special else { return Vec::new() };
+        let always = self.always_special.as_ref().map(|m| &m.token_ids[..]).unwrap_or(&[]);
+        all.token_ids
+            .iter()
+            .filter(|id| !always.contains(id))
+            .filter_map(|&id| std::str::from_utf8(self.pieces.get(id as usize)?).ok().map(str::to_owned))
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    /// `encode`, but a CONTROL literal wrapped in `GUARD_OPEN` and `GUARD_CLOSE` (as the
+    /// gateway wraps those in what people wrote) is plain text; every guard character is
+    /// dropped. Text without guards encodes exactly as `encode`.
+    pub fn encode_guarded(&self, input: &str, parse_special: bool) -> Result<Vec<u32>> {
+        if !input.contains([GUARD_OPEN, GUARD_CLOSE]) {
+            return self.encode(input, parse_special);
+        }
+        if input.len() > self.limits.max_input_bytes {
+            return Err(Error::LimitExceeded("tokenizer input bytes"));
+        }
+        let mut output = Zeroizing::new(Vec::new());
+        output
+            .try_reserve_exact(input.len().min(self.limits.max_output_tokens))
+            .map_err(|_| Error::LimitExceeded("tokenizer output allocation"))?;
+        let matcher = if parse_special { &self.all_special } else { &self.always_special };
+        let always = self.always_special.as_ref().map(|m| &m.token_ids[..]).unwrap_or(&[]);
+        let (open, close) = (GUARD_OPEN.len_utf8(), GUARD_CLOSE.len_utf8());
+        let mut steps = 0_usize;
+        // Plain text so far (guards dropped), encoded at the next special token or the end.
+        let mut plain = Zeroizing::new(String::new());
+        let strip = |text: &str, plain: &mut String| plain.extend(text.chars().filter(|c| *c != GUARD_OPEN && *c != GUARD_CLOSE));
+        let mut start = 0;
+        if let Some(matcher) = matcher {
+            for matched in matcher.automaton.find_iter(input.as_bytes()) {
+                let id = matcher.token_ids[matched.pattern().as_usize()];
+                let guarded = !always.contains(&id)
+                    && input[..matched.start()].ends_with(GUARD_OPEN)
+                    && input[matched.end()..].starts_with(GUARD_CLOSE);
+                if guarded {
+                    strip(&input[start..matched.start() - open], &mut plain);
+                    plain.push_str(&input[matched.start()..matched.end()]);
+                    start = matched.end() + close;
+                    continue;
+                }
+                strip(&input[start..matched.start()], &mut plain);
+                self.encode_plain(&plain, &mut output, &mut steps)?;
+                zeroize::Zeroize::zeroize(&mut *plain);
+                plain.clear();
+                append_token(&mut output, id, &self.limits)?;
+                start = matched.end();
+            }
+        }
+        strip(&input[start..], &mut plain);
+        self.encode_plain(&plain, &mut output, &mut steps)?;
+        Ok(std::mem::take(&mut *output))
+    }
+
     /// Raw token bytes. Combine them before Unicode decoding: an individual
     /// token need not end on a UTF8 boundary. Special IDs return their literals.
     /// Whether `id` is a special (control or user-defined) token.
@@ -643,6 +703,11 @@ fn unmapped_bytes(text: &str, reverse: &[Option<u8>; 512]) -> Result<Vec<u8>> {
         })
         .collect()
 }
+/// Around a CONTROL literal in text a person wrote: it is plain text (`encode_guarded`).
+/// Unicode noncharacters (never in text interchanged); the gateway replaces any in requests.
+pub const GUARD_OPEN: char = '\u{FDD0}';
+pub const GUARD_CLOSE: char = '\u{FDD1}';
+
 fn append_token(output: &mut Vec<u32>, token: u32, limits: &TokenizerLimits) -> Result<()> {
     if output.len() >= limits.max_output_tokens {
         return Err(Error::LimitExceeded("tokenizer output tokens"));

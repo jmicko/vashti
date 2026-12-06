@@ -110,6 +110,8 @@ pub struct Gateway {
     loading: std::sync::Mutex<Vec<(u64, Loading)>>,
     /// Models being reloaded ahead (named in a `keep_loaded`, not loaded).
     reloading: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Each native model's CONTROL literals (scheduler name), read once from its tokenizer.
+    guards: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::native_text::Guard>>>,
 }
 
 /// One model's protection.
@@ -428,6 +430,7 @@ impl Gateway {
             protection: Default::default(),
             loading: Default::default(),
             reloading: Default::default(),
+            guards: Default::default(),
         }))
     }
 
@@ -768,6 +771,18 @@ impl Gateway {
             g.until = Some(g.until.map_or(until, |u| u.max(until)));
             g.priority = g.priority.max(priority);
         }
+    }
+    /// `native`'s guard for what people write (read from its tokenizer the first time).
+    async fn guard(&self, native: Native) -> Result<Arc<crate::native_text::Guard>, &'static str> {
+        let (unit, _, _, launch) = self.native_identity(native, None).ok_or("native_text_unavailable")?;
+        if let Some(g) = self.guards.lock().ok().and_then(|g| g.get(&unit).cloned()) {
+            return Ok(g);
+        }
+        let guard = Arc::new(tokio::task::spawn_blocking(move || crate::native_text::Guard::for_launch(&launch)).await.map_err(|_| "native_load_failed")??);
+        if let Ok(mut g) = self.guards.lock() {
+            g.insert(unit, guard.clone());
+        }
+        Ok(guard)
     }
     /// Ends `unit`'s window (a grace that turned out not needed).
     fn unwindow(&self, unit: &str) {
@@ -2701,6 +2716,19 @@ async fn native_inference(
         Native::Ollama(i) => Some(gateway.takeover[i].0.template_for(crate::native_text::has_tools(&value))),
         _ => None,
     };
+    // What people wrote cannot carry the prompt's structure (its CONTROL tokens). (A request
+    // that is invalid anyway says so first.)
+    match if crate::native_text::Guard::needed(&value) { gateway.guard(native).await.map(Some) } else { Ok(None) } {
+        Ok(guard) => guard.iter().for_each(|g| g.apply(&mut value)),
+        Err(code) => {
+            if let Err(invalid) = crate::native_text::prepare_for(path, &value, format, template) {
+                crate::native_text::scrub_json(&mut value);
+                return error(StatusCode::BAD_REQUEST, invalid);
+            }
+            crate::native_text::scrub_json(&mut value);
+            return error(StatusCode::SERVICE_UNAVAILABLE, code);
+        }
+    }
     let prepared = crate::native_text::prepare_for(path, &value, format, template);
     // A taken-over model offered tools: the same request without them, asked instead when the
     // model calls a function none defines (it had no use for them).

@@ -90,6 +90,25 @@ fn omitted_optional_bpe_boundary_flags_preserve_exact_raw_encoding() {
 }
 
 #[test]
+fn guarded_control_literals_are_plain_text() {
+    use kuno_text::{GUARD_CLOSE, GUARD_OPEN};
+    let tokenizer = tokenizer(TokenizerLimits::default());
+    assert_eq!(tokenizer.control_literals(), ["<|test|>"]);
+    // Unguarded: as encode.
+    for text in ["a<|test|>b", "<tool>x<|test|>"] {
+        assert_eq!(tokenizer.encode_guarded(text, true).unwrap(), tokenizer.encode(text, true).unwrap());
+    }
+    // Guarded: the literal is text, merged with its neighbours as if never special.
+    let guarded = format!("a{GUARD_OPEN}<|test|>{GUARD_CLOSE}b<|test|>");
+    let mut expected = tokenizer.encode("a<|test|>b", false).unwrap();
+    expected.push(tokenizer.bos_token_id());
+    assert_eq!(tokenizer.encode_guarded(&guarded, true).unwrap(), expected);
+    // Stray guards are dropped; user-defined tokens stay special.
+    let stray = format!("{GUARD_OPEN}a{GUARD_CLOSE}{GUARD_OPEN}<tool>{GUARD_CLOSE}");
+    assert_eq!(tokenizer.encode_guarded(&stray, true).unwrap(), tokenizer.encode("a<tool>", true).unwrap());
+}
+
+#[test]
 fn control_is_opt_in_user_defined_is_always_matched_and_longest_wins() {
     let tokenizer = tokenizer(TokenizerLimits::default());
     assert!(tokenizer.encode("", true).unwrap().is_empty());
