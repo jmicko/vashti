@@ -395,6 +395,30 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    with the taken-over tools fallback finish first; non-streaming requests get no
    keep-alive bytes; no token buffer for requests without a priority.
 5. **Elastic shrink and grow** for the MoE engines (step 4).
+   Built for Qwen4 and Qwen3.8 (2026-12-06): the engine re-places its routed experts on
+   the GPU in any budget from their copies in host RAM, most used lately first
+   (`Qwen4Exp::resize_experts`; shrinking takes 0.1-0.4 s, growing 24 GiB back 2.6 s against
+   a 56 s cold load). The gateway asks an idle worker to free N bytes (the worker protocol's
+   `FLAG_FREE` request; the worker answers `FREED` with what it freed). The scheduler plans
+   `Shrink` before `Evict`: when RAM is not short and the idle shrinkable residents on the
+   GPU cover its shortfall, the least valued give what is needed and stay loaded. What a
+   model can give is measured, not assumed: its benchmark's VRAM with the defaults less
+   that with no experts on the GPU (Qwen4 17 GiB, Qwen3.8 18 GiB). A worker that gives
+   less than asked, or refuses, is stopped instead in the next round. The worker takes
+   memory back at its next request when the GPU has room (at least 1 GiB, or a tenth of
+   its size at load), while that request holds the GPU, so no load races it.
+   Checked: after shrinking to 0 and growing back, every expert record matches the file and
+   greedy replies match the loaded model token for token (`expert_resize` example); on the
+   dev gateway, idle Qwen4 freed 8 GiB for Llama on the B70 (both stayed loaded, Qwen4's
+   reply beside Llama unchanged) and grew back once Llama left.
+   Found on the way, older than this: extras restored after hybrid or prefetched batches
+   were copied on the copy engine and only its fence waited for, which does not make the
+   writes visible to later compute passes; replies after some prompts ran stale experts.
+   Those restores now copy on the compute queue (`Gpu::copy_regions`).
+   Not yet: GLM (its device experts have no host copy: copy them to RAM when there is room,
+   else drop them and read them again from disk); the dense parts leaving the GPU while the
+   RAM copy stays (when the newcomer needs the whole GPU); giving up RAM a gigabyte at a
+   time; the benchmark measuring shrink and grow times.
 6. **Images on the 3060:** upload verification in the image engine first, then the
    streamed-weights placement; pausing images and video between steps.
 7. Coordination entry and Vashti integration (Codex), then install.

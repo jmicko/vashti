@@ -20,6 +20,17 @@ pub trait Model {
     /// Runs `x`, with up to `drafts` drafted tokens after it verified (none: one step); the
     /// tokens it settles, `sample` choosing each from its candidates, the last unread.
     fn speculate(&mut self, x: u32, drafts: usize, sample: &mut Choose) -> Result<Vec<u32>>;
+    /// Frees up to `bytes` of device memory without unloading (the least used experts leave
+    /// the device; replies run the same, slower). Returns the bytes freed. Engines that cannot
+    /// refuse (`experts_not_resizable`). Between requests only.
+    fn free_device(&mut self, bytes: u64) -> Result<u64> {
+        let _ = bytes;
+        Err("experts_not_resizable")
+    }
+    /// After `free_device`: takes back what the device has free now (before a request).
+    fn regrow(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// The share of drafts recently accepted under which a step drafts only one ahead (a
     /// rejected later draft costs more than it saves), or None: always all.
     fn draft_threshold(&self) -> Option<f32> {

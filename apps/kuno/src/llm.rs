@@ -282,6 +282,25 @@ pub fn run_worker() -> Result<(), &'static str> {
             Ok(None) => return Ok(()),
             Err(_) => return Err("native_request_invalid"),
         };
+        // Device memory asked back for another model (the gateway's scheduler): the least used
+        // experts leave the device; saved prompts and the rest stay.
+        if let Some(bytes) = request.free {
+            match engine.free_device(bytes) {
+                Ok(freed) => respond(&mut output, wire::FREED, &freed.to_le_bytes())?,
+                Err("experts_not_resizable") => respond(&mut output, wire::REJECTED, b"experts_not_resizable")?,
+                Err(code) => {
+                    let _ = respond(&mut output, wire::ERROR, code.as_bytes());
+                    return Err(code);
+                }
+            }
+            continue;
+        }
+        // What was given up comes back when the device has room again (this request holds
+        // the GPU: nothing else loads there meanwhile).
+        if let Err(code) = engine.regrow() {
+            let _ = respond(&mut output, wire::ERROR, code.as_bytes());
+            return Err(code);
+        }
         serve(&mut engine, &tokenizer, &stops, context, request, &mut saved, vision.as_ref(), &mut output)?;
     }
 }

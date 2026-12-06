@@ -35,6 +35,9 @@ pub struct Resident {
     /// Holds memory only on its own GPU (not host RAM), so a model of unknown needs on
     /// another GPU leaves it (Ollama's workers: as Kuno did before the scheduler).
     pub gpu_only: bool,
+    /// Device bytes it can give up without unloading (its experts leave the GPU, its replies
+    /// run slower), as the benchmark measured it; 0: none.
+    pub shrinkable: u64,
 }
 
 /// The model about to run.
@@ -63,6 +66,8 @@ pub enum Plan {
     Load,
     /// Stop these, then ask again.
     Evict(Vec<String>),
+    /// Ask these to give up this many device bytes each (staying loaded), then ask again.
+    Shrink(Vec<(String, u64)>),
     /// Only busy residents are in the way: ask again when one finishes.
     Wait,
 }
@@ -103,6 +108,25 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
     }
     if vram_short == 0 && ram_short == 0 {
         return Plan::Load;
+    }
+    // Residents that can give up GPU memory and stay loaded do, when that covers the GPU's
+    // shortfall (RAM is not short): nothing reloads from disk later. The least valued give
+    // first.
+    if ram_short == 0 {
+        let mut give: Vec<&Resident> = residents.iter().filter(|r| same_device(r) && !r.busy && r.shrinkable > 0).collect();
+        if give.iter().map(|r| r.shrinkable).sum::<u64>() >= vram_short {
+            give.sort_by(|a, b| value(a).total_cmp(&value(b)));
+            let mut asks = Vec::new();
+            for r in give {
+                if vram_short == 0 {
+                    break;
+                }
+                let n = r.shrinkable.min(vram_short);
+                asks.push((r.unit.clone(), n));
+                vram_short -= n;
+            }
+            return Plan::Shrink(asks);
+        }
     }
     // The cheapest to lose first: long idle and quick to load again.
     let mut candidates: Vec<&Resident> = residents
@@ -166,7 +190,7 @@ mod tests {
         Some(Footprint { vram: (vram_gb * GB as f64) as u64, ram: (ram_gb * GB as f64) as u64, load_s })
     }
     fn res(unit: &str, device: &str, footprint: Option<Footprint>, idle_s: f64) -> Resident {
-        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false }
+        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false, shrinkable: 0 }
     }
     fn need(unit: &str, device: &str, footprint: Option<Footprint>) -> Need {
         Need { unit: unit.into(), device: device.into(), footprint }
@@ -263,5 +287,25 @@ mod tests {
             }
         }
         panic!("did not settle");
+    }
+
+    #[test]
+    fn a_model_that_can_give_up_memory_shrinks_instead_of_unloading() {
+        // Qwen4 on the B70 (30 GB, 17 of them experts it can give up); Llama wants 9 and 2 are free.
+        let mut qwen = res("text:qwen4", B70, fp(30.0, 62.0, 60.0), 5.0);
+        qwen.shrinkable = 17 * GB;
+        let llama = need("text:llama", B70, fp(8.3, 0.2, 3.0));
+        let short = (fp(8.3, 0.0, 0.0).unwrap().vram + VRAM_MARGIN).saturating_sub(2 * GB);
+        assert_eq!(plan(&llama, &[qwen.clone()], &free(2.0, 12.0, 40.0)), Plan::Shrink(vec![("text:qwen4".into(), short)]));
+        // More than it can give: it unloads, as before.
+        let big = need("text:big", B70, fp(25.0, 0.0, 10.0));
+        assert_eq!(plan(&big, &[qwen.clone()], &free(2.0, 12.0, 40.0)), Plan::Evict(vec!["text:qwen4".into()]));
+        // Busy: it is not asked (the request waits).
+        qwen.busy = true;
+        assert_eq!(plan(&llama, &[qwen.clone()], &free(2.0, 12.0, 40.0)), Plan::Wait);
+        // RAM short too: shrinking frees none of it.
+        qwen.busy = false;
+        let hungry = need("text:hungry", B70, fp(8.3, 60.0, 10.0));
+        assert_eq!(plan(&hungry, &[qwen], &free(2.0, 12.0, 30.0)), Plan::Evict(vec!["text:qwen4".into()]));
     }
 }

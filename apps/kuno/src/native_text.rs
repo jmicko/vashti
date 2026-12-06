@@ -125,6 +125,7 @@ pub(crate) fn preload() -> wire::Generate {
         top_k: 1,
         continuation: false,
         images: Vec::new(),
+        free: None,
     }
 }
 /// The request's pictures in prompt order (each message's `images`, or /api/generate's),
@@ -629,6 +630,7 @@ pub fn prepare_for(
         top_k,
         continuation: open.is_some(),
         images: pictures(value, chat)?,
+        free: None,
     };
     if !request.images.is_empty() && (template.is_some() || value.get("raw").and_then(Value::as_bool) == Some(true)) {
         return Err(if template.is_some() { "native_forward" } else { "native_images_unsupported" });
@@ -683,6 +685,10 @@ pub struct Runtime {
     device: std::sync::Mutex<Option<String>>,
     /// Its worker's process (0: none).
     pid: std::sync::atomic::AtomicU32,
+    /// Device bytes its worker gave up since its last request (`free_device`; taken back at
+    /// the next one), and whether it can give up no more (refused, or freed less than asked).
+    shrunk: AtomicU64,
+    rigid: AtomicBool,
 }
 impl Runtime {
     /// The GPU its worker runs on (when it has one).
@@ -736,6 +742,69 @@ impl Runtime {
     pub fn resident(&self) -> bool {
         self.resident.load(Ordering::Acquire)
     }
+    /// How much of `measured` (the device bytes its benchmark saw it give up) it may still
+    /// give up now.
+    pub fn shrinkable(&self, measured: u64) -> u64 {
+        if self.rigid.load(Ordering::Acquire) || !self.resident() {
+            return 0;
+        }
+        measured.saturating_sub(self.shrunk.load(Ordering::Acquire))
+    }
+    /// Asks an idle worker to free `bytes` of device memory without unloading (the least
+    /// used experts leave the device). Returns the bytes freed; a worker that cannot (or
+    /// frees less) is marked rigid until its next request: the scheduler stops it instead.
+    pub async fn free_device(&self, bytes: u64) -> Result<u64> {
+        let mut state = self.worker.lock().await;
+        let result = async {
+            let worker = state.as_mut().ok_or("native_worker_unavailable")?;
+            let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
+            let request = wire::Generate {
+                prompt: Zeroizing::new(Vec::new()),
+                outputs: 0,
+                context: wire::DEFAULT_CONTEXT,
+                seed: 0,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                top_k: 1,
+                continuation: false,
+                images: Vec::new(),
+                free: Some(bytes),
+            };
+            let mut frame = Vec::new();
+            wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;
+            input.write_all(&frame).await.map_err(|_| "native_worker_pipe_failed")?;
+            input.flush().await.map_err(|_| "native_worker_pipe_failed")?;
+            let (kind, reply) = read_response(&mut worker.output).await?;
+            match kind {
+                wire::FREED if reply.len() == 8 => Ok(u64::from_le_bytes(reply[..8].try_into().unwrap())),
+                wire::REJECTED => Ok(0),
+                wire::ERROR => Err(worker_error(&reply)),
+                _ => Err("native_worker_protocol_failed"),
+            }
+        }
+        .await;
+        match result {
+            Ok(freed) => {
+                self.shrunk.fetch_add(freed, Ordering::AcqRel);
+                if freed < bytes {
+                    self.rigid.store(true, Ordering::Release);
+                }
+                Ok(freed)
+            }
+            Err(code) => {
+                // (Its state is unknown: the worker goes, as after a failed request.)
+                if let Some(mut worker) = state.take() {
+                    worker.input.take();
+                    let _ = worker.child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(30), worker.child.wait()).await;
+                }
+                self.resident.store(false, Ordering::Release);
+                self.pid.store(0, Ordering::Release);
+                Err(code)
+            }
+        }
+    }
     pub async fn evict(&self) -> Result<()> {
         let mut state = self.worker.lock().await;
         if let Some(mut worker) = state.take() {
@@ -778,6 +847,9 @@ impl Runtime {
         let started = Instant::now();
         self.uses.fetch_add(1, Ordering::SeqCst);
         let mut state = self.worker.lock().await;
+        // (The worker takes back what it gave up, as far as the device has room.)
+        self.shrunk.store(0, Ordering::Release);
+        self.rigid.store(false, Ordering::Release);
         struct Ended<'a>(&'a std::sync::Mutex<Option<Instant>>);
         impl Drop for Ended<'_> {
             fn drop(&mut self) {

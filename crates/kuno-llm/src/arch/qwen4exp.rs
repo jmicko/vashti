@@ -352,6 +352,8 @@ pub struct Qwen4Exp<'g> {
     ranked: Vec<(usize, usize)>,
     records: Vec<usize>,
     prefetch: bool,
+    /// The experts' device bytes at load (what `regrow` returns to).
+    loaded_bytes: u64,
 }
 
 struct LayerSnap {
@@ -979,6 +981,11 @@ impl<'g> Qwen4Exp<'g> {
             ranked,
             records,
             prefetch,
+            loaded_bytes: 0,
+        })
+        .map(|mut e: Self| {
+            e.loaded_bytes = e.expert_bytes();
+            e
         })
     }
 
@@ -996,6 +1003,16 @@ impl<'g> Qwen4Exp<'g> {
         if self.banks.iter().any(|b| b.host_only || b.arena.is_empty()) {
             return Err("experts_not_resizable");
         }
+        // A placement that fails part way (device memory taken meanwhile) leaves the fewest
+        // experts on the device instead (never a half-placed model).
+        match self.place_experts(budget) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) if budget > 0 => self.place_experts(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn place_experts(&mut self, budget: u64) -> Result<u64> {
         let blocks = self.banks.len();
         let experts = self.dm.experts;
         // (Trades waiting for their copy: the new placement replaces them.)
@@ -1047,6 +1064,23 @@ impl<'g> Qwen4Exp<'g> {
             bad += k;
         }
         Ok((n, bad))
+    }
+
+    /// After a shrink: the experts take back what the device has free (up to their size at
+    /// load), when that is worth a re-placement (1 GiB, or a tenth of that size). Returns
+    /// whether they grew.
+    pub fn regrow(&mut self) -> Result<bool> {
+        let now = self.expert_bytes();
+        if now >= self.loaded_bytes {
+            return Ok(false);
+        }
+        let room = now + crate::experts::device_free(&self.gpu).saturating_sub(RESERVE);
+        let target = room.min(self.loaded_bytes);
+        if target < now + (1u64 << 30).min(self.loaded_bytes / 10) {
+            return Ok(false);
+        }
+        self.resize_experts(target)?;
+        Ok(true)
     }
 
     /// Mismatched records over every bank (device slots and host copies against the file).
@@ -2977,6 +3011,13 @@ impl<'g> Qwen4Exp<'g> {
 impl crate::model::Model for Qwen4Exp<'_> {
     fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
         Qwen4Exp::prompt(self, tokens)
+    }
+    fn free_device(&mut self, bytes: u64) -> Result<u64> {
+        let now = self.expert_bytes();
+        Ok(now.saturating_sub(self.resize_experts(now.saturating_sub(bytes))?))
+    }
+    fn regrow(&mut self) -> Result<()> {
+        Qwen4Exp::regrow(self).map(|_| ())
     }
     fn candidates(&self) -> Result<Vec<(u32, f32)>> {
         Qwen4Exp::candidates(self)

@@ -13,6 +13,9 @@ pub const FLAG_CONTINUATION: u32 = 1;
 /// to the picture's rows).
 pub const FLAG_IMAGES: u32 = 2;
 pub const MAX_IMAGES: usize = 16;
+/// A request to free device memory without unloading (no prompt; a u64 of bytes follows the
+/// flags): the worker answers FREED with the bytes it freed, or REJECTED.
+pub const FLAG_FREE: u32 = 4;
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const RESPONSE_MAGIC: &[u8; 4] = b"KNR2";
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
@@ -24,6 +27,8 @@ pub const CLOSED: u8 = 4;
 pub const READY: u8 = 5;
 /// Rejected before model execution; the retained worker remains clean and usable.
 pub const REJECTED: u8 = 6;
+/// The bytes a FLAG_FREE request freed (u64).
+pub const FREED: u8 = 7;
 pub const CONTROL_BYTES: usize = 36;
 pub const DEFAULT_CONTEXT: u32 = 32768;
 /// The most positions a worker or request may ask for (engines with growing caches take
@@ -43,6 +48,8 @@ pub struct Generate {
     pub continuation: bool,
     /// Pictures, in prompt order (`FLAG_IMAGES`).
     pub images: Vec<Zeroizing<Vec<u8>>>,
+    /// Device bytes to free (`FLAG_FREE`; a preload's shape otherwise).
+    pub free: Option<u64>,
 }
 impl Drop for Generate {
     fn drop(&mut self) {
@@ -61,6 +68,9 @@ fn bad() -> io::Error {
 impl Generate {
     pub fn validate(&self) -> io::Result<()> {
         if !(512..=MAX_CONTEXT).contains(&self.context) {
+            return Err(bad());
+        }
+        if self.free.is_some() && (!self.prompt.is_empty() || self.continuation || !self.images.is_empty()) {
             return Err(bad());
         }
         if self.prompt.is_empty()
@@ -95,11 +105,14 @@ impl Generate {
     pub fn header(&self) -> io::Result<Zeroizing<Vec<u8>>> {
         let raw = self.controls()?;
         let mut out = Zeroizing::new(Vec::with_capacity(4 + CONTROL_BYTES + 4));
-        if self.continuation || !self.images.is_empty() {
-            let flags = if self.continuation { FLAG_CONTINUATION } else { 0 } | if self.images.is_empty() { 0 } else { FLAG_IMAGES };
+        if self.continuation || !self.images.is_empty() || self.free.is_some() {
+            let flags = if self.continuation { FLAG_CONTINUATION } else { 0 } | if self.images.is_empty() { 0 } else { FLAG_IMAGES } | if self.free.is_some() { FLAG_FREE } else { 0 };
             out.extend_from_slice(REQUEST_MAGIC_FLAGS);
             out.extend_from_slice(&*raw);
             out.extend_from_slice(&flags.to_le_bytes());
+            if let Some(bytes) = self.free {
+                out.extend_from_slice(&bytes.to_le_bytes());
+            }
             if !self.images.is_empty() {
                 out.extend_from_slice(&(self.images.len() as u32).to_le_bytes());
             }
@@ -158,15 +171,21 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
         top_k: i32::from_le_bytes(raw[28..32].try_into().unwrap()),
         continuation: false,
         images: Vec::new(),
+        free: None,
     };
     if flags {
         let mut word = [0u8; 4];
         reader.read_exact(&mut word)?;
         let bits = u32::from_le_bytes(word);
-        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES) != 0 {
+        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES | FLAG_FREE) != 0 {
             return Err(bad());
         }
         request.continuation = bits & FLAG_CONTINUATION != 0;
+        if bits & FLAG_FREE != 0 {
+            let mut long = [0u8; 8];
+            reader.read_exact(&mut long)?;
+            request.free = Some(u64::from_le_bytes(long));
+        }
         if bits & FLAG_IMAGES != 0 {
             reader.read_exact(&mut word)?;
             let count = u32::from_le_bytes(word) as usize;
@@ -202,7 +221,7 @@ pub fn write_request(writer: &mut impl Write, request: &Generate) -> io::Result<
     writer.flush()
 }
 pub fn write_response(writer: &mut impl Write, kind: u8, bytes: &[u8]) -> io::Result<()> {
-    if !matches!(kind, TEXT | DONE | ERROR | CLOSED | READY | REJECTED)
+    if !matches!(kind, TEXT | DONE | ERROR | CLOSED | READY | REJECTED | FREED)
         || bytes.len() > MAX_FRAME_BYTES
     {
         return Err(bad());
@@ -228,6 +247,7 @@ mod tests {
             top_k: 20,
             continuation: false,
             images: Vec::new(),
+            free: None,
         }
     }
     #[test]
@@ -338,5 +358,27 @@ mod tests {
         r.context = MAX_CONTEXT + 1;
         assert!(r.validate().is_err());
         assert!(write_response(&mut Vec::new(), REJECTED, b"native_context_exceeded").is_ok());
+    }
+
+    #[test]
+    fn a_request_to_free_device_memory_round_trips() {
+        let mut ask = request();
+        ask.prompt = Zeroizing::new(Vec::new());
+        ask.outputs = 0;
+        ask.seed = 0;
+        ask.temperature = 0.0;
+        ask.top_p = 1.0;
+        ask.min_p = 0.0;
+        ask.top_k = 1;
+        ask.free = Some(5 << 30);
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, &ask).unwrap();
+        let back = read_request(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(back.free, Some(5 << 30));
+        assert!(back.prompt.is_empty());
+        // Never with a prompt.
+        let mut bad = request();
+        bad.free = Some(1);
+        assert!(write_request(&mut Vec::new(), &bad).is_err());
     }
 }

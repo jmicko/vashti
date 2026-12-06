@@ -335,6 +335,7 @@ async fn generate(worker: &mut Worker, r: &Request) -> Result<Reply, &'static st
         top_k: 1,
         continuation: false,
         images: r.picture.iter().map(|p| Zeroizing::new(p.clone())).collect(),
+        free: None,
     };
     let mut frame = Vec::new();
     wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;
