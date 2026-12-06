@@ -56,8 +56,10 @@ Ollama's as before):
     that needs a GPU a lower native text reply holds **pauses** it (since 2026-12-05): the
     lower stream receives empty chunks (`"content": ""`, `done: false`) every 5 s, then
     continues where it stopped, ending with one `done` chunk and summed metrics; a
-    non-streaming lower request simply takes longer. Replies Kuno forwards to Ollama and
-    pictures are not paused (they finish first).
+    non-streaming lower request simply takes longer. A lower reply Kuno forwards to Ollama
+    cannot pause: it runs on for 10 s (`ollama_grace_seconds`), then ends with
+    `{"error":"kuno_preempted"}` (OpenAI streams: an SSE error), and the client may retry or
+    regenerate. Pictures finish first.
   - `keep_loaded: [model, ...]`: protected while this request runs and for the window
     after it. A named model that is not loaded is reloaded ahead on its own GPU, and this
     request is placed elsewhere if it can be.

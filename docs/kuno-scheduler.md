@@ -386,8 +386,12 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    11-12 keep-alive chunks, resumed after Qwen4 reloaded and finished its 300 tokens; the
    seam is seamless, and the resumed text matched an uninterrupted run as far as two
    uninterrupted runs match each other.
-   Not yet: replies forwarded to Ollama and pictures finish first (cutting an Ollama stream
-   short would mark the upstream uncertain: that needs a clean cancel first); requests
+   Replies forwarded to a managed Ollama worker get `ollama_grace_seconds` (10), then end
+   with the stream's own error line (`{"error":"kuno_preempted"}` on NDJSON, an SSE `data:`
+   error on OpenAI streams; other bodies just end) and the worker is stopped, as for an
+   interrupted reply: clean, no recovery. On the service a low LFM3 stream ended 10 s after
+   a high Qwen3.8 request asked, which then ran; LFM3 answered again afterwards.
+   Not yet: pictures finish first; an opaque (unmanaged) upstream finishes; requests
    with the taken-over tools fallback finish first; non-streaming requests get no
    keep-alive bytes; no token buffer for requests without a priority.
 5. **Elastic shrink and grow** for the MoE engines (step 4).
