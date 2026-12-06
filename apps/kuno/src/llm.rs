@@ -66,6 +66,15 @@ fn open_engine<'g>(model: &'g kuno_llm::Gguf, gpu: kuno_image::engine::gpu::Gpu,
     }
 }
 
+/// The engine again for a parked model (its experts from the banks it kept).
+fn unpark_engine<'g>(model: &'g kuno_llm::Gguf, gpu: kuno_image::engine::gpu::Gpu, positions: usize, mtp: Option<&kuno_llm::Gguf>, parked: kuno_llm::model::Parked) -> Result<Engine<'g>, &'static str> {
+    match model.arch.as_str() {
+        "qwen4exp" => Qwen4Exp::unpark(model, gpu, positions, mtp, parked).map(|e| Box::new(e) as Engine),
+        "glm5-next" => Glm::unpark(model, gpu, positions, parked).map(|e| Box::new(e) as Engine),
+        _ => Err("experts_not_resizable"),
+    }
+}
+
 /// Positions beyond the request's context the engine keeps (a verification's drafts).
 const SLACK: usize = 8;
 /// The context the worker is made for when the launch names none.
@@ -247,9 +256,11 @@ pub fn run_worker() -> Result<(), &'static str> {
         },
         _ => None,
     };
+    // (A handle kept for unparking: the engine takes its own.)
+    let device = gpu.as_ref().ok().cloned();
     let engine = gpu.and_then(|gpu| open_engine(&model, gpu, context + SLACK, mtp.as_ref()).map_err(|e| engine_error(e, "native_load_failed")));
     let mut engine = match engine {
-        Ok(e) => e,
+        Ok(e) => Some(e),
         Err(code) => {
             respond(&mut output, wire::ERROR, code.as_bytes())?;
             return Err(code);
@@ -272,6 +283,7 @@ pub fn run_worker() -> Result<(), &'static str> {
     }
     respond(&mut output, wire::READY, &[])?;
     let mut saved = Saved::default();
+    let mut parked: Option<kuno_llm::model::Parked> = None;
     loop {
         let request = match wire::read_request(&mut input) {
             // (A pause asked for before this request is not for it.)
@@ -283,25 +295,73 @@ pub fn run_worker() -> Result<(), &'static str> {
             Err(_) => return Err("native_request_invalid"),
         };
         // Device memory asked back for another model (the gateway's scheduler): the least used
-        // experts leave the device; saved prompts and the rest stay.
+        // experts leave the device; saved prompts and the rest stay. More than they give: the
+        // model parks (the whole device given up, its experts kept in host memory).
         if let Some(bytes) = request.free {
-            match engine.free_device(bytes) {
-                Ok(freed) => respond(&mut output, wire::FREED, &freed.to_le_bytes())?,
-                Err("experts_not_resizable") => respond(&mut output, wire::REJECTED, b"experts_not_resizable")?,
+            let Some(live) = engine.as_mut() else {
+                // (Parked already: nothing more to give.)
+                respond(&mut output, wire::FREED, &0u64.to_le_bytes())?;
+                continue;
+            };
+            let before = device.as_ref().and_then(|d| d.free_memory());
+            let freed = match live.free_device(bytes) {
+                Ok(freed) => Some(freed),
+                Err("experts_not_resizable") => None,
                 Err(code) => {
                     let _ = respond(&mut output, wire::ERROR, code.as_bytes());
                     return Err(code);
                 }
+            };
+            if freed.is_none_or(|f| f < bytes) && live.parkable() {
+                let Some(e) = engine.take() else { continue };
+                match e.park() {
+                    Ok(p) => {
+                        parked = Some(p);
+                        // (Its saved prompts went with the engine.)
+                        saved = Saved::default();
+                        let after = device.as_ref().and_then(|d| d.free_memory());
+                        let all = match (before, after) {
+                            (Some(b), Some(a)) => a.saturating_sub(b).max(freed.unwrap_or(0)),
+                            _ => freed.unwrap_or(0),
+                        };
+                        respond(&mut output, wire::PARKED, &all.to_le_bytes())?;
+                    }
+                    Err(code) => {
+                        let _ = respond(&mut output, wire::ERROR, code.as_bytes());
+                        return Err(code);
+                    }
+                }
+                continue;
+            }
+            match freed {
+                Some(f) => respond(&mut output, wire::FREED, &f.to_le_bytes())?,
+                None => respond(&mut output, wire::REJECTED, b"experts_not_resizable")?,
             }
             continue;
         }
+        // A parked model's engine again (this request holds the GPU).
+        if engine.is_none() {
+            let (Some(p), Some(gpu)) = (parked.take(), device.clone()) else {
+                let _ = respond(&mut output, wire::ERROR, b"native_worker_failed");
+                return Err("native_worker_failed");
+            };
+            match unpark_engine(&model, gpu, context + SLACK, mtp.as_ref(), p) {
+                Ok(e) => engine = Some(e),
+                Err(code) => {
+                    let code = engine_error(code, "native_load_failed");
+                    let _ = respond(&mut output, wire::ERROR, code.as_bytes());
+                    return Err(code);
+                }
+            }
+        }
+        let Some(live) = engine.as_mut() else { return Err("native_worker_failed") };
         // What was given up comes back when the device has room again (this request holds
         // the GPU: nothing else loads there meanwhile).
-        if let Err(code) = engine.regrow() {
+        if let Err(code) = live.regrow() {
             let _ = respond(&mut output, wire::ERROR, code.as_bytes());
             return Err(code);
         }
-        serve(&mut engine, &tokenizer, &stops, context, request, &mut saved, vision.as_ref(), &mut output)?;
+        serve(live, &tokenizer, &stops, context, request, &mut saved, vision.as_ref(), &mut output)?;
     }
 }
 

@@ -29,6 +29,9 @@ pub const READY: u8 = 5;
 pub const REJECTED: u8 = 6;
 /// The bytes a FLAG_FREE request freed (u64).
 pub const FREED: u8 = 7;
+/// As FREED, and the model parked: it gave up its whole device (asked for more than its
+/// experts hold) and keeps them in host memory; its next request takes the device again.
+pub const PARKED: u8 = 8;
 pub const CONTROL_BYTES: usize = 36;
 pub const DEFAULT_CONTEXT: u32 = 32768;
 /// The most positions a worker or request may ask for (engines with growing caches take

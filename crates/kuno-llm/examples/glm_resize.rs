@@ -24,6 +24,7 @@ fn main() {
     let probe = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
     let free = || probe.free_memory().unwrap_or(0) >> 20;
     let t0 = std::time::Instant::now();
+    let device = gpu.clone();
     let mut m = Glm::new(&g, gpu, 4096).expect("engine");
     eprintln!("loaded in {:.1}s: experts {} MiB, device free {} MiB", t0.elapsed().as_secs_f64(), m.expert_bytes() >> 20, free());
     let run = |m: &mut Glm, label: &str| -> Vec<u32> {
@@ -53,7 +54,13 @@ fn main() {
     for s in steps.split(',') {
         let t = std::time::Instant::now();
         let mut restore = 0.0;
-        if s == "same" {
+        if s == "park" {
+            let p = m.park().expect("park");
+            eprintln!("park: {:.2}s, device free {} MiB", t.elapsed().as_secs_f64(), free());
+            let t = std::time::Instant::now();
+            m = Glm::unpark(&g, device.clone(), 4096, p).expect("unpark");
+            eprintln!("unpark: {:.2}s, file only {}", t.elapsed().as_secs_f64(), m.finish_restore());
+        } else if s == "same" {
             eprintln!("same (no resize)");
         } else if s == "grow" {
             m.regrow().expect("regrow");

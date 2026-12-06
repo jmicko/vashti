@@ -164,9 +164,10 @@ pub struct Run {
     /// its output there cannot be trusted).
     pub output_correct: Option<bool>,
     /// MoE models at the default budget: the GPU memory the engine frees when asked for all
-    /// it can give up (the model stays loaded; the scheduler shrinks it instead of unloading),
-    /// the time that took, and the next short reply's (the engine takes the memory back
-    /// first). None: not measured, or the engine cannot.
+    /// it can give up (the model stays loaded, parked when its engine can give up the whole
+    /// device; the scheduler asks this of it instead of unloading), the time that took, and
+    /// the next short reply's (the engine takes the device back first). None: not measured,
+    /// or the engine cannot.
     #[serde(default)]
     pub freeable_bytes: Option<u64>,
     #[serde(default)]
@@ -473,7 +474,7 @@ async fn measure_into(run: &mut Run, target: &Target, files: &[PathBuf], device:
         };
         if expert_mib.is_none() {
             let started = Instant::now();
-            let freed = crate::native_text::free_worker(&mut worker, u64::MAX).await?;
+            let (freed, _) = crate::native_text::free_worker(&mut worker, u64::MAX).await?;
             if freed > 0 {
                 run.freeable_bytes = Some(freed);
                 run.shrink_s = Some(started.elapsed().as_secs_f64());

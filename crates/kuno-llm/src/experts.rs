@@ -537,6 +537,118 @@ impl Bank {
         Ok(())
     }
 
+    /// Forgets the extras' device copies (each has its host record): they are host experts
+    /// again. The device's tables follow at the next `rebuild`, `place_from_host` or `reslot`.
+    pub fn drop_extras(&mut self) -> Result<()> {
+        let extras: Vec<usize> = self.resident[self.capacity..].to_vec();
+        if extras.iter().any(|&e| self.host_at(e).is_none()) {
+            return Err("experts_not_resizable");
+        }
+        for &e in &extras {
+            self.slot[e] = u32::MAX;
+        }
+        self.resident.truncate(self.capacity);
+        self.extra = 0;
+        self.xbuf = None;
+        self.xoff = 0;
+        Ok(())
+    }
+
+    /// Lets go of every device copy (a parked model's bank: the experts are in host memory
+    /// or the file). Only after `drop_extras`, and for host_only banks `demote` of every
+    /// resident (else their records would be lost).
+    pub fn release_device(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.host_only && self.capacity > 0 || self.extra > 0 {
+            return Err("experts_not_resizable");
+        }
+        self.w = None;
+        self.capacity = 0;
+        self.resident.clear();
+        self.slot.iter_mut().for_each(|s| *s = u32::MAX);
+        self.slots = upload(gpu, bytes_of(&self.slot))?;
+        self.resident_buf = upload(gpu, bytes_of(&[u32::MAX]))?;
+        Ok(())
+    }
+
+    /// host_only banks without device copies (parked): `base` into the device's own slots,
+    /// each record from its host slot (then left free, `free_hslots`) or, dropped to the
+    /// file, from the file's mapping; `extra` (each with a host record) into the extras
+    /// buffer `x` from word `x.1`.
+    pub fn place_from_host(&mut self, gpu: &Gpu, base: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>) -> Result<()> {
+        if !self.host_only || self.capacity > 0 || self.extra > 0 || extra.iter().any(|&e| self.host_at(e).is_none()) {
+            return Err("experts_not_resizable");
+        }
+        let rec = self.rec_words * 4;
+        // Records only the file holds: through a host staging buffer.
+        let from_file: Vec<usize> = base.iter().copied().filter(|&e| self.host_at(e).is_none()).collect();
+        let stage = if from_file.is_empty() {
+            None
+        } else {
+            let file = self.file.ok_or("experts_not_resizable")?;
+            let m = gpu.mapped((from_file.len() * rec) as u64)?;
+            // SAFETY: just made; no pass uses it yet.
+            let bytes = unsafe { m.bytes_mut() };
+            for (i, &e) in from_file.iter().enumerate() {
+                file.write(e, &mut bytes[i * rec..(i + 1) * rec], self.up_off, self.down_off)?;
+            }
+            Some(m)
+        };
+        let lists = |experts: &[usize], at: &dyn Fn(usize) -> u64| {
+            let mut lists = vec![Vec::new(); self.arena.len()];
+            let mut staged = Vec::new();
+            for (i, &e) in experts.iter().enumerate() {
+                match self.host_at(e) {
+                    Some((chunk, w)) => lists[chunk].push((w as u64 * 4, at(i), rec as u64)),
+                    None => {
+                        let k = from_file.iter().position(|&f| f == e).unwrap_or(0);
+                        staged.push(((k * rec) as u64, at(i), rec as u64));
+                    }
+                }
+            }
+            (lists, staged)
+        };
+        let copy = |to: &Buffer, (lists, staged): (Vec<Vec<(u64, u64, u64)>>, Vec<(u64, u64, u64)>)| {
+            let mut copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = self.arena.iter().zip(&lists).filter(|(_, r)| !r.is_empty()).map(|(a, r)| (a.buffer(), to, r.as_slice())).collect();
+            if let Some(m) = stage.as_ref().filter(|_| !staged.is_empty()) {
+                copies.push((m.buffer(), to, &staged));
+            }
+            gpu.copy_regions(&copies)
+        };
+        let extra = if x.is_some() { extra } else { &[] };
+        if let Some((xb, xoff)) = x {
+            copy(xb, lists(extra, &|i| (xoff * 4 + i * rec) as u64))?;
+        }
+        let w = if base.is_empty() {
+            None
+        } else {
+            let w = gpu.buffer((base.len() * rec) as u64)?;
+            copy(&w, lists(base, &|i| (i * rec) as u64))?;
+            Some(w)
+        };
+        let mut slot = vec![u32::MAX; self.slot.len()];
+        for (i, &e) in base.iter().chain(extra).enumerate() {
+            slot[e] = i as u32;
+        }
+        for &e in base {
+            if self.hslot[e] != u32::MAX {
+                self.free_hslots.push(self.hslot[e]);
+                self.hslot[e] = u32::MAX;
+            }
+            self.disk[e] = false;
+        }
+        let all: Vec<usize> = base.iter().chain(extra).copied().collect();
+        self.w = w;
+        self.capacity = base.len();
+        self.slots = upload(gpu, bytes_of(&slot))?;
+        self.slot = slot;
+        self.resident_buf = upload(gpu, bytes_of(&all.iter().map(|&e| e as u32).chain([u32::MAX]).collect::<Vec<u32>>()))?;
+        self.resident = all;
+        self.extra = extra.len();
+        self.xoff = x.map_or(0, |x| x.1);
+        self.xbuf = x.map(|x| x.0.clone());
+        Ok(())
+    }
+
     /// Expert `e`, dropped to the file, is back in free host slot `hs` (its record written
     /// there).
     pub fn restored(&mut self, e: usize, hs: u32) {

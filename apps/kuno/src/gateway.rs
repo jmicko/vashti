@@ -712,20 +712,21 @@ impl Gateway {
                     idle_s: runtime.idle_s(),
                     gpu_only: false,
                     shrinkable,
+                    parked: runtime.parked(),
                 },
                 Stop::Native(n),
             ));
         }
         if let Some(device) = self.image_runtime.resident_device().await {
             out.push((
-                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false, shrinkable: 0 },
+                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false, shrinkable: 0, parked: false },
                 Stop::Image,
             ));
         }
         if let Some(pool) = &self.managed {
             for device in pool.running_devices() {
                 out.push((
-                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0 },
+                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0, parked: false },
                     Stop::Ollama(device),
                 ));
             }
@@ -772,6 +773,38 @@ impl Gateway {
         };
         let store = crate::benchmark::Store::load(&self.config.state_dir);
         let residents: Vec<_> = self.residents(&store, priority, &unit, Some(view)).await.into_iter().map(|(r, _)| r).collect();
+        // Parked: on its GPU again, room made there as for a load (its RAM it holds already).
+        if let Some(r) = residents.iter().find(|r| r.unit == unit && r.parked) {
+            let device = r.device.clone().unwrap_or(preferred);
+            let lanes = Lanes::Devices(vec![device.clone()]);
+            let (Ok(launch), Some(footprint)) = (crate::benchmark::on_device(&launch, &device), r.footprint) else {
+                return Attempt::Fail("native_text_unavailable");
+            };
+            if !view.free(&device) {
+                return Attempt::Wait(lanes);
+            }
+            let need = crate::scheduler::Need { unit, device: device.clone(), footprint: Some(crate::scheduler::Footprint { ram: 0, ..footprint }) };
+            return match crate::scheduler::plan(&need, &residents, &self.free_now().await) {
+                Plan::Wait => Attempt::Wait(lanes),
+                Plan::Evict(units) => {
+                    // What it stops elsewhere (for RAM) is its too.
+                    let mut held = vec![device.clone()];
+                    for r in residents.iter().filter(|r| units.contains(&r.unit)) {
+                        if let Some(d) = &r.device
+                            && !held.iter().any(|l| l.eq_ignore_ascii_case(d))
+                        {
+                            held.push(d.clone());
+                        }
+                    }
+                    if !held.iter().all(|d| view.free(d)) {
+                        return Attempt::Wait(Lanes::Devices(held));
+                    }
+                    let lanes = Lanes::Devices(held);
+                    Attempt::Go(lanes.clone(), Placement { lanes, launch, need, ready: false })
+                }
+                Plan::Ready | Plan::Load | Plan::Shrink(_) => Attempt::Go(lanes.clone(), Placement { lanes, launch, need, ready: false }),
+            };
+        }
         // Loaded: there (its GPU free of other requests).
         if let Some(r) = residents.iter().find(|r| r.unit == unit) {
             let device = r.device.clone().unwrap_or(preferred);

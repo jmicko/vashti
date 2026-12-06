@@ -31,6 +31,16 @@ pub trait Model {
     fn regrow(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Whether `park` can give up the whole device while keeping the model's experts.
+    fn parkable(&self) -> bool {
+        false
+    }
+    /// Gives up the device wholly: the engine goes, its experts' banks stay in host memory
+    /// (the least used, for host_only banks, left in the model file to make room for the
+    /// device's) for the next engine of the same model to start from. Between requests only.
+    fn park(self: Box<Self>) -> Result<Parked> {
+        Err("experts_not_resizable")
+    }
     /// The share of drafts recently accepted under which a step drafts only one ahead (a
     /// rejected later draft costs more than it saves), or None: always all.
     fn draft_threshold(&self) -> Option<f32> {
@@ -115,4 +125,13 @@ pub trait Model {
         }
         Ok(())
     }
+}
+
+/// A parked model's host part: its experts' banks (and a draft block's, if any), their recent
+/// use kept, and the device memory its experts took as loaded.
+pub struct Parked {
+    pub arch: String,
+    pub banks: Vec<crate::experts::Bank>,
+    pub draft: Option<crate::experts::Bank>,
+    pub loaded_bytes: u64,
 }

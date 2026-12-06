@@ -36,8 +36,11 @@ pub struct Resident {
     /// another GPU leaves it (Ollama's workers: as Kuno did before the scheduler).
     pub gpu_only: bool,
     /// Device bytes it can give up without unloading (its experts leave the GPU, its replies
-    /// run slower), as the benchmark measured it; 0: none.
+    /// run slower; asked for more than its experts hold, it parks: off the GPU, its experts
+    /// kept in RAM), as the benchmark measured it; 0: none.
     pub shrinkable: u64,
+    /// Parked: holds RAM but (almost) nothing on its GPU; it needs room there to run again.
+    pub parked: bool,
 }
 
 /// The model about to run.
@@ -77,9 +80,12 @@ pub const VRAM_MARGIN: u64 = 1 << 30;
 pub const RAM_MARGIN: u64 = 2 << 30;
 
 pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
-    if residents.iter().any(|r| r.unit == need.unit) {
+    if residents.iter().any(|r| r.unit == need.unit && !r.parked) {
         return Plan::Ready;
     }
+    // (A parked model's own memory is not in its way: the rest is planned as for a load.)
+    let residents: Vec<Resident> = residents.iter().filter(|r| r.unit != need.unit).cloned().collect();
+    let residents = &residents[..];
     let same_device = |r: &Resident| r.device.as_deref().is_none_or(|d| d.eq_ignore_ascii_case(&need.device));
     let Some(want) = need.footprint else {
         // Unknown needs: everything else goes.
@@ -139,7 +145,8 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
             break;
         }
         let f = r.footprint.expect("unknown footprints handled above");
-        let frees_vram = same_device(r) && vram_short > 0;
+        // (A parked one holds RAM only.)
+        let frees_vram = same_device(r) && vram_short > 0 && !r.parked;
         let frees_ram = ram_short > 0 && f.ram > 0;
         if !frees_vram && !frees_ram {
             continue;
@@ -148,7 +155,7 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
             busy_in_way = true;
             continue;
         }
-        if same_device(r) {
+        if same_device(r) && !r.parked {
             vram_short = vram_short.saturating_sub(f.vram);
         }
         ram_short = ram_short.saturating_sub(f.ram);
@@ -190,7 +197,7 @@ mod tests {
         Some(Footprint { vram: (vram_gb * GB as f64) as u64, ram: (ram_gb * GB as f64) as u64, load_s })
     }
     fn res(unit: &str, device: &str, footprint: Option<Footprint>, idle_s: f64) -> Resident {
-        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false, shrinkable: 0 }
+        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false, shrinkable: 0, parked: false }
     }
     fn need(unit: &str, device: &str, footprint: Option<Footprint>) -> Need {
         Need { unit: unit.into(), device: device.into(), footprint }
@@ -307,5 +314,23 @@ mod tests {
         qwen.busy = false;
         let hungry = need("text:hungry", B70, fp(8.3, 60.0, 10.0));
         assert_eq!(plan(&hungry, &[qwen], &free(2.0, 12.0, 30.0)), Plan::Evict(vec!["text:qwen4".into()]));
+    }
+
+    #[test]
+    fn a_parked_model_needs_its_gpu_again_but_not_its_ram() {
+        // GLM parked (its 92 GB of RAM held, its GPU given up) while a picture model runs on the B70.
+        let mut glm = res("text:glm", B70, fp(30.8, 92.0, 64.0), 30.0);
+        glm.parked = true;
+        let image = res("text:svg", B70, fp(8.0, 5.0, 10.0), 1.0);
+        let wants = need("text:glm", B70, Some(Footprint { ram: 0, ..fp(30.8, 92.0, 64.0).unwrap() }));
+        // Not ready: room on its GPU first (the other model goes), none of its RAM again.
+        assert_eq!(plan(&wants, &[glm.clone(), image.clone()], &free(24.0, 12.0, 20.0)), Plan::Evict(vec!["text:svg".into()]));
+        assert_eq!(plan(&wants, &[glm.clone()], &free(32.0, 12.0, 20.0)), Plan::Load);
+        // Another model wanting the B70: the parked one frees no GPU memory by going.
+        let llama = need("text:llama", B70, fp(8.3, 0.2, 3.0));
+        assert_eq!(plan(&llama, &[glm.clone(), image], &free(2.0, 12.0, 20.0)), Plan::Evict(vec!["text:svg".into()]));
+        // Short of RAM: it goes (its RAM is what it holds).
+        let hungry = need("text:hungry", RTX, fp(4.0, 40.0, 10.0));
+        assert_eq!(plan(&hungry, &[glm], &free(30.0, 12.0, 20.0)), Plan::Evict(vec!["text:glm".into()]));
     }
 }

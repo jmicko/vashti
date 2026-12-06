@@ -16,6 +16,7 @@ fn main() {
     let probe = Gpu::open(Select::Vendor(0x8086)).expect("gpu");
     let free = || probe.free_memory().unwrap_or(0) >> 20;
     let t0 = std::time::Instant::now();
+    let device = gpu.clone();
     let mut m = Qwen4Exp::new(&g, gpu, 4096).expect("engine");
     eprintln!("loaded in {:.1}s: experts {} MiB, device free {} MiB", t0.elapsed().as_secs_f64(), m.expert_bytes() >> 20, free());
     let run = |m: &mut Qwen4Exp, label: &str| -> Vec<u32> {
@@ -48,8 +49,19 @@ fn main() {
     eprintln!("records wrong: {}", m.check_experts().expect("check"));
     let sizes = std::env::var("SIZES").unwrap_or_else(|_| "4096,0,max".into());
     for s in sizes.split(',') {
-        let budget = if s == "max" || s == "same" { u64::MAX } else { s.parse::<u64>().expect("size") << 20 };
         let t = std::time::Instant::now();
+        if s == "park" {
+            let p = kuno_llm::model::Model::park(Box::new(m)).expect("park");
+            eprintln!("park: {:.2}s, device free {} MiB", t.elapsed().as_secs_f64(), free());
+            let t = std::time::Instant::now();
+            m = Qwen4Exp::unpark(&g, device.clone(), 4096, None, p).expect("unpark");
+            eprintln!("unpark: {:.2}s, experts {} MiB, records wrong {}", t.elapsed().as_secs_f64(), m.expert_bytes() >> 20, m.check_experts().expect("check"));
+            let out = run(&mut m, "  after park");
+            let same = first.iter().zip(&out).take_while(|(a, b)| a == b).count();
+            eprintln!("  same first tokens as loaded: {same}/{n}");
+            continue;
+        }
+        let budget = if s == "max" || s == "same" { u64::MAX } else { s.parse::<u64>().expect("size") << 20 };
         let bytes = if s == "same" { m.expert_bytes() } else { m.resize_experts(budget).expect("resize") };
         eprintln!("resize to {s} MiB: {:.2}s, experts {} MiB, device free {} MiB, records wrong {}", t.elapsed().as_secs_f64(), bytes >> 20, free(), m.check_experts().expect("check"));
         let out = run(&mut m, &format!("  at {s}"));

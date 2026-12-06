@@ -689,6 +689,9 @@ pub struct Runtime {
     /// the next one), and whether it can give up no more (refused, or freed less than asked).
     shrunk: AtomicU64,
     rigid: AtomicBool,
+    /// Its worker gave up the whole device (its experts kept in host memory): its next
+    /// request needs the device's room as a load would.
+    parked: AtomicBool,
 }
 impl Runtime {
     /// The GPU its worker runs on (when it has one).
@@ -742,10 +745,14 @@ impl Runtime {
     pub fn resident(&self) -> bool {
         self.resident.load(Ordering::Acquire)
     }
+    /// Resident, but off its device (`free_device` parked it).
+    pub fn parked(&self) -> bool {
+        self.resident() && self.parked.load(Ordering::Acquire)
+    }
     /// How much of `measured` (the device bytes its benchmark saw it give up) it may still
     /// give up now.
     pub fn shrinkable(&self, measured: u64) -> u64 {
-        if self.rigid.load(Ordering::Acquire) || !self.resident() {
+        if self.rigid.load(Ordering::Acquire) || self.parked() || !self.resident() {
             return 0;
         }
         measured.saturating_sub(self.shrunk.load(Ordering::Acquire))
@@ -761,7 +768,10 @@ impl Runtime {
         }
         .await;
         match result {
-            Ok(freed) => {
+            Ok((freed, parked)) => {
+                if parked {
+                    self.parked.store(true, Ordering::Release);
+                }
                 self.shrunk.fetch_add(freed, Ordering::AcqRel);
                 if freed < bytes {
                     self.rigid.store(true, Ordering::Release);
@@ -826,6 +836,7 @@ impl Runtime {
         // (The worker takes back what it gave up, as far as the device has room.)
         self.shrunk.store(0, Ordering::Release);
         self.rigid.store(false, Ordering::Release);
+        self.parked.store(false, Ordering::Release);
         struct Ended<'a>(&'a std::sync::Mutex<Option<Instant>>);
         impl Drop for Ended<'_> {
             fn drop(&mut self) {
@@ -1282,8 +1293,9 @@ mod tests {
 }
 
 /// Asks an idle worker to free `bytes` of GPU memory (its engine keeps the model loaded);
-/// returns the bytes freed (0: its engine cannot).
-pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64) -> Result<u64> {
+/// returns the bytes freed (0: its engine cannot) and whether it parked (gave up the whole
+/// device).
+pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64) -> Result<(u64, bool)> {
     let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
     let request = wire::Generate {
         prompt: Zeroizing::new(Vec::new()),
@@ -1304,8 +1316,8 @@ pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64) -> Result<u64> 
     input.flush().await.map_err(|_| "native_worker_pipe_failed")?;
     let (kind, reply) = read_response(&mut worker.output).await?;
     match kind {
-        wire::FREED if reply.len() == 8 => Ok(u64::from_le_bytes(reply[..8].try_into().unwrap())),
-        wire::REJECTED => Ok(0),
+        wire::FREED | wire::PARKED if reply.len() == 8 => Ok((u64::from_le_bytes(reply[..8].try_into().unwrap()), kind == wire::PARKED)),
+        wire::REJECTED => Ok((0, false)),
         wire::ERROR => Err(worker_error(&reply)),
         _ => Err("native_worker_protocol_failed"),
     }

@@ -418,8 +418,10 @@ impl Drop for Restore {
 
 /// A host slot's record, written by the restore thread.
 struct Dst(*mut u8);
-// SAFETY: the slot is free (nothing else reads or writes it) until the thread is joined.
+// SAFETY: the slot is free (nothing else reads or writes it) until the thread is joined; each
+// is written by one task.
 unsafe impl Send for Dst {}
+unsafe impl Sync for Dst {}
 
 pub struct Glm<'g> {
     /// (First: dropped first, the thread writing into the arenas joined while they live.)
@@ -488,6 +490,19 @@ pub struct Glm<'g> {
 
 impl<'g> Glm<'g> {
     pub fn new(g: &'g Gguf, gpu: Gpu, max_positions: usize) -> Result<Self> {
+        Self::build(g, gpu, max_positions, None)
+    }
+
+    /// The engine again for a model `park`ed on this device: its experts from the banks it
+    /// kept (host memory, or the file for those dropped there), the rest from the file.
+    pub fn unpark(g: &'g Gguf, gpu: Gpu, max_positions: usize, parked: crate::model::Parked) -> Result<Self> {
+        if parked.arch != "glm5-next" {
+            return Err("experts_not_resizable");
+        }
+        Self::build(g, gpu, max_positions, Some(parked))
+    }
+
+    fn build(g: &'g Gguf, gpu: Gpu, max_positions: usize, mut parked: Option<crate::model::Parked>) -> Result<Self> {
         if g.arch != "glm5-next" {
             return Err("model_architecture_unsupported");
         }
@@ -636,7 +651,10 @@ impl<'g> Glm<'g> {
         let mtp = if spec && g.has(&format!("blk.{il}.nextn.eh_proj.weight")) {
             let b = |s: &str| format!("blk.{il}.{s}");
             let nm = Names { gate: b("ffn_gate_exps.weight"), up: b("ffn_up_exps.weight"), down: b("ffn_down_exps.weight") };
-            let mut bank = Bank::load_host(&gpu, g, &nm)?;
+            let mut bank = match parked.as_mut().and_then(|p| p.draft.take()) {
+                Some(b) => b,
+                None => Bank::load_host(&gpu, g, &nm)?,
+            };
             bank.clamp = dm.clamp_expert.get(il).copied().unwrap_or(0.0);
             bank.used = used;
             Some(Mtp {
@@ -698,8 +716,20 @@ impl<'g> Glm<'g> {
         let recs: Vec<usize> = names.iter().map(|(_, n)| record_bytes(g, n)).collect::<Result<_>>()?;
         // (bank, expert) pairs most used first: the expert profile (counts over a mixed corpus,
         // data/glm5next-expert-profile.bin), else every bank's experts in order, round-robin.
-        let ranked: Vec<(usize, usize)> = crate::experts::read_profile(PROFILE, blocks_moe, dm.experts)
+        let mut ranked: Vec<(usize, usize)> = crate::experts::read_profile(PROFILE, blocks_moe, dm.experts)
             .unwrap_or_else(|_| (0..dm.experts).flat_map(|e| (0..blocks_moe).map(move |b| (b, e))).collect());
+        let mut rank = vec![vec![u32::MAX; dm.experts]; blocks_moe];
+        for (i, &(b, e)) in ranked.iter().enumerate() {
+            rank[b][e] = rank[b][e].min(i as u32);
+        }
+        // Parked: the most used lately first (the profile's order among equals).
+        if let Some(p) = parked.as_ref() {
+            if p.banks.len() != blocks_moe {
+                return Err("experts_not_resizable");
+            }
+            let uses = |&(b, e): &(usize, usize)| p.banks[b].uses.get(e).copied().unwrap_or(0.0);
+            ranked.sort_by(|x, y| uses(y).total_cmp(&uses(x)));
+        }
         // Residents in rank order while the budget lasts (busier blocks get more); with
         // streaming, the least used of them (each block keeping at least the fewest any block
         // has) move to the two extras buffers (banks by parity), which need room for a slot of
@@ -746,11 +776,7 @@ impl<'g> Glm<'g> {
             let mid = lo + (hi - lo) / 2;
             if place(mid).3 <= budget { lo = mid } else { hi = mid }
         }
-        let (base, extra, sizes, total) = place(lo);
-        let mut rank = vec![vec![u32::MAX; dm.experts]; blocks_moe];
-        for (i, &(b, e)) in ranked.iter().enumerate() {
-            rank[b][e] = rank[b][e].min(i as u32);
-        }
+        let (base, mut extra, sizes, total) = place(lo);
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
             let res: usize = base.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum();
             let ex: usize = extra.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum();
@@ -775,10 +801,25 @@ impl<'g> Glm<'g> {
             xoffs[b] = at[b % 2] / 4;
             at[b % 2] += extra[b].len() * recs[b];
         }
+        let loaded = parked.as_ref().map(|p| p.loaded_bytes);
+        let banks = if let Some(p) = parked.take() {
+            // Extras need host records (hybrid batches copy them back from there): one only
+            // in the file joins the device's own slots instead.
+            let mut base = base.clone();
+            let mut banks = p.banks;
+            for (i, b) in banks.iter_mut().enumerate() {
+                let (keep, own): (Vec<usize>, Vec<usize>) = extra[i].iter().partition(|&&e| b.host_at(e).is_some());
+                base[i].extend(own);
+                extra[i] = keep;
+                let xb = exts.as_ref().filter(|_| !extra[i].is_empty()).map(|e| (&e[i % 2], xoffs[i]));
+                b.place_from_host(&gpu, &base[i], &extra[i], xb)?;
+            }
+            banks
+        } else {
         // The whole model's host memory first (refused before anything loads).
         let host: u64 = names.iter().enumerate().map(|(i, (_, nm))| crate::experts::host_bytes(g, nm, base[i].len(), true)).sum::<Result<u64>>()?;
         kuno_image::host_memory::take(host)?;
-        let banks = {
+        {
             use rayon::prelude::*;
             let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
             pool.install(|| {
@@ -794,6 +835,7 @@ impl<'g> Glm<'g> {
                     })
                     .collect::<Result<Vec<_>>>()
             })?
+        }
         };
         let pre = match &exts {
             Some(e) => Some(Prefetch {
@@ -900,7 +942,7 @@ impl<'g> Glm<'g> {
             rank,
             loaded_bytes: 0,
         };
-        glm.loaded_bytes = glm.expert_bytes();
+        glm.loaded_bytes = loaded.unwrap_or_else(|| glm.expert_bytes());
         Ok(glm)
     }
 
@@ -1000,6 +1042,35 @@ impl<'g> Glm<'g> {
             self.banks[i].demote(&self.gpu, &victims[i], &drops)?;
         }
         Ok(before.saturating_sub(self.expert_bytes()))
+    }
+
+    /// `Model::park`: every device expert moves to host memory (into the host slots of its
+    /// bank's least used host experts, left in the file), the extras forget their device
+    /// copies; the engine goes, the banks (and the draft block's) stay.
+    pub fn park(mut self) -> Result<crate::model::Parked> {
+        self.settle()?;
+        self.map_file()?;
+        for i in 0..self.banks.len() {
+            let mut droppable: Vec<usize> = {
+                let b = &self.banks[i];
+                (0..b.slot.len()).filter(|&e| b.slot[e] == u32::MAX && !b.disk[e] && b.hslot[e] != u32::MAX).collect()
+            };
+            droppable.sort_by(|&x, &y| self.heat(i, x).partial_cmp(&self.heat(i, y)).unwrap_or(std::cmp::Ordering::Equal));
+            let b = &mut self.banks[i];
+            b.drop_extras()?;
+            let victims: Vec<usize> = b.resident[..b.capacity].to_vec();
+            if droppable.len() < victims.len() {
+                return Err("experts_not_resizable");
+            }
+            b.demote(&self.gpu, &victims, &droppable[..victims.len()])?;
+            b.release_device(&self.gpu)?;
+        }
+        Ok(crate::model::Parked {
+            arch: "glm5-next".into(),
+            banks: std::mem::take(&mut self.banks),
+            draft: self.mtp.take().map(|m| m.bank),
+            loaded_bytes: self.loaded_bytes,
+        })
     }
 
     /// After `shrink_experts`: the most used host experts back on the device as far as its
@@ -1109,19 +1180,24 @@ impl<'g> Glm<'g> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::Builder::new().name("kuno-restore".into()).spawn(move || {
-            let mut done = Vec::new();
-            for (i, e, hs, dst, file, rec, up, down) in jobs {
-                if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                // SAFETY: as above; the slot's record is `rec` bytes inside its arena chunk.
-                let out = unsafe { std::slice::from_raw_parts_mut(dst.0, rec) };
-                if file.write(e, out, up, down).is_err() {
-                    break;
-                }
-                done.push((i, e, hs));
+            use rayon::prelude::*;
+            // A few threads (page faults on the file overlap), leaving the rest to replies.
+            let run = |jobs: Vec<(usize, usize, u32, Dst, crate::experts::FileRecords, usize, usize, usize)>| {
+                jobs.into_par_iter()
+                    .filter_map(|(i, e, hs, dst, file, rec, up, down)| {
+                        if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            return None;
+                        }
+                        // SAFETY: as above; the slot's record is `rec` bytes inside its arena chunk.
+                        let out = unsafe { std::slice::from_raw_parts_mut(dst.0, rec) };
+                        file.write(e, out, up, down).ok().map(|_| (i, e, hs))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
+                Ok(pool) => pool.install(|| run(jobs)),
+                Err(_) => Vec::new(),
             }
-            done
         });
         if let Ok(h) = handle {
             self.restore = Some(Restore { stop, handle: Some(h) });
@@ -2741,5 +2817,11 @@ impl crate::model::Model for Glm<'_> {
     }
     fn regrow(&mut self) -> Result<()> {
         Glm::regrow(self).map(|_| ())
+    }
+    fn parkable(&self) -> bool {
+        true
+    }
+    fn park(self: Box<Self>) -> Result<crate::model::Parked> {
+        Glm::park(*self)
     }
 }

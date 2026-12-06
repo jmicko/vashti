@@ -593,6 +593,19 @@ impl<'g> Qwen4Exp<'g> {
     /// `new` with the draft block (Strata's `mtp-q2_0.gguf`) and a draft vocabulary (token
     /// ids its head scores; None: Strata's multilingual default), loaded before the banks.
     pub fn with_mtp(g: &'g Gguf, gpu: Gpu, max_positions: usize, mtp_file: Option<&Gguf>, draft_vocab: Option<Vec<u32>>) -> Result<Self> {
+        Self::build(g, gpu, max_positions, mtp_file, draft_vocab, None)
+    }
+
+    /// The engine again for a model `park`ed on this device: its experts from the banks it
+    /// kept in host memory, the rest from the files.
+    pub fn unpark(g: &'g Gguf, gpu: Gpu, max_positions: usize, mtp_file: Option<&Gguf>, parked: crate::model::Parked) -> Result<Self> {
+        if parked.arch != "qwen4exp" {
+            return Err("experts_not_resizable");
+        }
+        Self::build(g, gpu, max_positions, mtp_file, None, Some(parked))
+    }
+
+    fn build(g: &'g Gguf, gpu: Gpu, max_positions: usize, mtp_file: Option<&Gguf>, draft_vocab: Option<Vec<u32>>, parked: Option<crate::model::Parked>) -> Result<Self> {
         if g.arch != "qwen4exp" {
             return Err("model_architecture_unsupported");
         }
@@ -872,18 +885,35 @@ impl<'g> Qwen4Exp<'g> {
             .then(|| crate::experts::read_profile(PROFILE, blocks, EXPERTS).ok())
             .flatten()
             .unwrap_or_else(|| (0..EXPERTS).flat_map(|e| (0..blocks).map(move |l| (l, e))).collect());
-        let Placement { resident, base, extra, xoffs, ext_bytes, slot_words } = place(&records, &ranked, budget, prefetch, blocks, EXPERTS);
+        // Parked: the most used lately first (the profile's order among equals).
+        let mut order = ranked.clone();
+        if let Some(p) = parked.as_ref() {
+            if p.banks.len() != blocks {
+                return Err("experts_not_resizable");
+            }
+            let uses = |&(l, e): &(usize, usize)| p.banks[l].uses.get(e).copied().unwrap_or(0.0);
+            order.sort_by(|a, b| uses(b).total_cmp(&uses(a)));
+        }
+        let Placement { resident, base, extra, xoffs, ext_bytes, slot_words } = place(&records, &order, budget, prefetch, blocks, EXPERTS);
         let ext = if ext_bytes > 0 { Some(std::sync::Arc::new(gpu.buffer(ext_bytes as u64)?)) } else { None };
         let pre = match &ext {
             Some(e) => Some(Prefetch::new(&gpu, e.clone(), slot_words, blocks, EXPERTS)?),
             None => None,
         };
         let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
+        let loaded = parked.as_ref().map(|p| p.loaded_bytes);
+        let banks = if let Some(p) = parked {
+            let mut banks = p.banks;
+            for (l, b) in banks.iter_mut().enumerate() {
+                b.reslot(&gpu, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l])))?;
+            }
+            banks
+        } else {
         // The whole model's host memory first (refused before anything loads).
         let host: u64 = names.iter().map(|n| crate::experts::host_bytes(g, n, 0, false)).sum::<Result<u64>>()?;
         kuno_image::host_memory::take(host)?;
         // Four banks at a time (their reads, page pinning and uploads overlap).
-        let banks = {
+        {
             use rayon::prelude::*;
             let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
             pool.install(|| {
@@ -898,6 +928,7 @@ impl<'g> Qwen4Exp<'g> {
                     })
                     .collect::<Result<Vec<_>>>()
             })?
+        }
         };
         mark("banks");
         // The expert kernels of the banks' formats, made now (not mid-prompt).
@@ -984,7 +1015,7 @@ impl<'g> Qwen4Exp<'g> {
             loaded_bytes: 0,
         })
         .map(|mut e: Self| {
-            e.loaded_bytes = e.expert_bytes();
+            e.loaded_bytes = loaded.unwrap_or_else(|| e.expert_bytes());
             e
         })
     }
@@ -3018,6 +3049,26 @@ impl crate::model::Model for Qwen4Exp<'_> {
     }
     fn regrow(&mut self) -> Result<()> {
         Qwen4Exp::regrow(self).map(|_| ())
+    }
+    fn parkable(&self) -> bool {
+        self.banks.iter().all(|b| !b.host_only && !b.arena.is_empty())
+    }
+    fn park(self: Box<Self>) -> Result<crate::model::Parked> {
+        let mut m = *self;
+        if !crate::model::Model::parkable(&m) {
+            return Err("experts_not_resizable");
+        }
+        // (Trades waiting for their copy are dropped: every record is in host memory.)
+        m.pending.clear();
+        m.hy = None;
+        m.pre = None;
+        for b in &mut m.banks {
+            b.drop_extras()?;
+            b.capacity = 0;
+            b.resident.clear();
+            b.release_device(&m.gpu)?;
+        }
+        Ok(crate::model::Parked { arch: "qwen4exp".into(), banks: std::mem::take(&mut m.banks), draft: None, loaded_bytes: m.loaded_bytes })
     }
     fn candidates(&self) -> Result<Vec<(u32, f32)>> {
         Qwen4Exp::candidates(self)
