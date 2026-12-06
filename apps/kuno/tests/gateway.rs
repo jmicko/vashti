@@ -94,6 +94,7 @@ impl Fixture {
             response_header_timeout_seconds,
             queue_timeout_seconds: 1,
             tool_window_seconds: 5,
+            ollama_grace_seconds: 10,
             managed,
             image,
             native_text: Vec::new(),

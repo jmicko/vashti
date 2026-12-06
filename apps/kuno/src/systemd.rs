@@ -1758,6 +1758,7 @@ mod tests {
             max_waiting: 17,
             queue_timeout_seconds: 57,
             tool_window_seconds: 5,
+            ollama_grace_seconds: 10,
             response_header_timeout_seconds: 300,
             stream_idle_timeout_seconds: 600,
             managed: Some(crate::pool::PoolConfig {

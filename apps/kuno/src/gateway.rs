@@ -2333,7 +2333,30 @@ async fn forward(
     }
     strip_hop_headers(&mut parts.headers);
     let idle = response_deadline(gateway.config.stream_idle_timeout_seconds);
+    // A higher-priority request needing the GPU: the reply runs on for the grace, then ends
+    // (a managed worker can be stopped cleanly; an opaque upstream finishes).
+    let kind = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let notice = if kind.starts_with("application/x-ndjson") {
+        Some(Bytes::from_static(b"{\"error\":\"kuno_preempted\"}\n"))
+    } else if kind.starts_with("text/event-stream") {
+        Some(Bytes::from_static(b"data: {\"error\":{\"message\":\"kuno_preempted\",\"type\":\"kuno_preempted\"}}\n\n"))
+    } else {
+        None
+    };
+    let preempt: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = match (&lease, &managed_job) {
+        (Some(lease), Some(_)) => {
+            let (yields, grace) = (lease.yields(), Duration::from_secs(gateway.config.ollama_grace_seconds));
+            Some(Box::pin(async move {
+                yields.wait().await;
+                tokio::time::sleep(grace).await;
+            }))
+        }
+        _ => None,
+    };
     let body = LeasedBody {
+        preempt,
+        notice,
+        preempted: false,
         inner: Some(body),
         lease,
         managed_job,
@@ -2378,6 +2401,11 @@ impl HttpBody for ObservedBody {
 /// Ties admission to the upstream body's lifetime, not the response headers.
 /// Interrupted bodies mark the upstream uncertain before releasing the permit.
 struct LeasedBody {
+    /// Ready when the reply must make way (asked, and its grace over).
+    preempt: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+    /// The stream's own error line for that (none: the body just ends).
+    notice: Option<Bytes>,
+    preempted: bool,
     inner: Option<Incoming>,
     lease: Option<Lease>,
     managed_job: Option<crate::managed::Job>,
@@ -2418,6 +2446,18 @@ impl HttpBody for LeasedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.preempted {
+            return Poll::Ready(None);
+        }
+        // Made way: the client gets the stream's error line and the end; the managed worker
+        // is stopped (as for an interrupted reply), which frees the GPU and the lease.
+        if self.preempt.as_mut().is_some_and(|p| p.as_mut().poll(cx).is_ready()) {
+            self.preempt = None;
+            self.preempted = true;
+            self.uncertain = true;
+            self.observed(Outcome::Cancelled);
+            return Poll::Ready(self.notice.take().map(|n| Ok(Frame::data(n))));
+        }
         match Pin::new(self.inner.as_mut().expect("response body present")).poll_frame(cx) {
             Poll::Ready(None) => {
                 if !self.uncertain {
@@ -2461,7 +2501,7 @@ impl HttpBody for LeasedBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.as_ref().is_none_or(HttpBody::is_end_stream)
+        self.preempted || self.inner.as_ref().is_none_or(HttpBody::is_end_stream)
     }
     fn size_hint(&self) -> SizeHint {
         self.inner
