@@ -41,8 +41,8 @@ Ollama's as before):
   `scheduling: {"keep_loaded": true, "release": true, "release_path": "/kuno/v1/models/release", "priority": true, "tool_window_seconds": 5}`.
   Absent: an older Kuno. Send the fields below only when it is present: an older Kuno's
   vectorize route rejects unknown fields (`400 vectorize_request_invalid`).
-- **Request fields** on `/api/chat`, `/api/generate`, the OpenAI chat/completion routes and
-  `/kuno/v1/images/vectorize`:
+- **Request fields** on `/api/chat`, `/api/generate` and `/kuno/v1/images/vectorize` (Ollama
+  ignores them for models Kuno forwards to it, which then follow `priority` only):
   - `priority`: `"low" | "normal" | "high"` (absent: normal). Waiting requests go highest
     first; protection holds only against the same or lower priority. (Pausing a lower
     request for a higher one is the next phase; today a higher one does not wait for

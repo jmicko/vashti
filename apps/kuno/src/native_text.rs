@@ -295,6 +295,10 @@ pub fn prepare_for(
             "think",
             "tools",
             "format",
+            // The scheduler's (read by the gateway).
+            "priority",
+            "keep_loaded",
+            "release",
         ][..]
     } else {
         &[
@@ -311,6 +315,9 @@ pub fn prepare_for(
             "context",
             "format",
             "images",
+            "priority",
+            "keep_loaded",
+            "release",
         ][..]
     };
     if object.keys().any(|k| !allowed.contains(&k.as_str())) {
@@ -902,6 +909,13 @@ mod tests {
             .is_err()
         );
         assert!(prepare("/v1/chat/completions", &json!({})).is_err());
+        // The scheduler's fields are accepted (the gateway reads them).
+        for path in ["/api/chat", "/api/generate"] {
+            let body = json!({"model": "m", "messages": [], "prompt": "", "priority": "high", "keep_loaded": ["a"], "release": ["b"]});
+            let mut body = body;
+            body.as_object_mut().unwrap().remove(if path == "/api/chat" { "prompt" } else { "messages" });
+            assert_ne!(prepare(path, &body).err(), Some("native_request_feature_unsupported"), "{path}");
+        }
     }
     #[test]
     fn installed_ollama_cli_defaults_do_not_request_template_or_suffix_features() {
