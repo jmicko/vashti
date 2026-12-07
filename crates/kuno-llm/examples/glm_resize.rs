@@ -54,7 +54,28 @@ fn main() {
     for s in steps.split(',') {
         let t = std::time::Instant::now();
         let mut restore = 0.0;
-        if s == "park" {
+        if let Some(gib) = s.strip_prefix("parkram:") {
+            // Parked, then host memory given up: the least used experts to the file.
+            let mut p = m.park().expect("park");
+            eprintln!("park: {:.2}s, device free {} MiB, could give {} MiB of RAM", t.elapsed().as_secs_f64(), free(), p.ram_giveable() >> 20);
+            let (a0, t) = (avail(), std::time::Instant::now());
+            // (In two steps: a parked model may be asked again.)
+                let want = gib.parse::<u64>().expect("GiB") << 30;
+                let half = p.give_ram(want / 2).expect("give");
+                eprintln!("give half: {} MiB, could give {} MiB more", half >> 20, p.ram_giveable() >> 20);
+                let given = half + p.give_ram(want.saturating_sub(half)).expect("give");
+            eprintln!("give: {} MiB in {:.2}s; available {} -> {} MiB; could give {} MiB more", given >> 20, t.elapsed().as_secs_f64(), a0, avail(), p.ram_giveable() >> 20);
+            let t = std::time::Instant::now();
+            m = Glm::unpark(&g, device.clone(), 4096, p).expect("unpark");
+            eprintln!("unpark: {:.2}s, records wrong {}", t.elapsed().as_secs_f64(), m.check_records().expect("check"));
+            let out = run(&mut m, "  first reply (experts from the file)");
+            let same = first.iter().zip(&out).take_while(|(a, b)| a == b).count();
+            eprintln!("  same first tokens as loaded: {same}/{n}");
+            let t = std::time::Instant::now();
+            m.regrow().expect("regrow");
+            let left = m.finish_restore();
+            eprintln!("restore: {:.2}s ({left} left in the file), available {} MiB", t.elapsed().as_secs_f64(), avail());
+        } else if s == "park" {
             let p = m.park().expect("park");
             eprintln!("park: {:.2}s, device free {} MiB", t.elapsed().as_secs_f64(), free());
             let t = std::time::Instant::now();
@@ -80,4 +101,12 @@ fn main() {
         let same = first.iter().zip(&out).take_while(|(a, b)| a == b).count();
         eprintln!("  same first tokens as loaded: {same}/{n}; records wrong after the reply: {}", m.check_records().expect("check"));
     }
+}
+
+/// The host's available memory (MiB).
+fn avail() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or(0, |kb| kb >> 10)
 }

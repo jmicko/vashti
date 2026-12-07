@@ -126,6 +126,7 @@ pub(crate) fn preload() -> wire::Generate {
         continuation: false,
         images: Vec::new(),
         free: None,
+        free_ram: None,
     }
 }
 /// The request's pictures in prompt order (each message's `images`, or /api/generate's),
@@ -631,6 +632,7 @@ pub fn prepare_for(
         continuation: open.is_some(),
         images: pictures(value, chat)?,
         free: None,
+        free_ram: None,
     };
     if !request.images.is_empty() && (template.is_some() || value.get("raw").and_then(Value::as_bool) == Some(true)) {
         return Err(if template.is_some() { "native_forward" } else { "native_images_unsupported" });
@@ -692,6 +694,9 @@ pub struct Runtime {
     /// Its worker gave up the whole device (its experts kept in host memory): its next
     /// request needs the device's room as a load would.
     parked: AtomicBool,
+    /// Parked: host memory it gave up (it wants it back), and how much more it could.
+    ram_given: AtomicU64,
+    ram_left: AtomicU64,
 }
 impl Runtime {
     /// The GPU its worker runs on (when it has one).
@@ -757,23 +762,43 @@ impl Runtime {
         }
         measured.saturating_sub(self.shrunk.load(Ordering::Acquire))
     }
-    /// Asks an idle worker to free `bytes` of device memory without unloading (the least
-    /// used experts leave the device). Returns the bytes freed; a worker that cannot (or
-    /// frees less) is marked rigid until its next request: the scheduler stops it instead.
-    pub async fn free_device(&self, bytes: u64) -> Result<u64> {
+    /// How much host memory it may give up now: parked, what its worker said; else
+    /// `measured` (its benchmark's figure: it parks first), unless it gives up nothing now.
+    pub fn ram_shrinkable(&self, measured: u64) -> u64 {
+        if !self.resident() {
+            0
+        } else if self.parked() {
+            self.ram_left.load(Ordering::Acquire)
+        } else if self.rigid.load(Ordering::Acquire) {
+            0
+        } else {
+            measured
+        }
+    }
+    /// Parked: the host memory it gave up since (its next request wants it back).
+    pub fn ram_given(&self) -> u64 {
+        if self.parked() { self.ram_given.load(Ordering::Acquire) } else { 0 }
+    }
+    /// Asks an idle worker to free `bytes` of device memory and `ram` of host memory without
+    /// unloading (the least used experts leave the device; for host memory it parks and
+    /// drops its least used experts to the file). A worker that cannot (or frees less device
+    /// memory) is marked rigid until its next request: the scheduler stops it instead.
+    pub async fn free_device(&self, bytes: u64, ram: u64) -> Result<Freed> {
         let mut state = self.worker.lock().await;
         let result = async {
             let worker = state.as_mut().ok_or("native_worker_unavailable")?;
-            free_worker(worker, bytes).await
+            free_worker(worker, bytes, ram).await
         }
         .await;
         match result {
-            Ok((freed, parked)) => {
-                if parked {
+            Ok(freed) => {
+                if freed.parked {
                     self.parked.store(true, Ordering::Release);
+                    self.ram_given.fetch_add(freed.ram, Ordering::AcqRel);
+                    self.ram_left.store(freed.ram_left, Ordering::Release);
                 }
-                self.shrunk.fetch_add(freed, Ordering::AcqRel);
-                if freed < bytes {
+                self.shrunk.fetch_add(freed.vram, Ordering::AcqRel);
+                if freed.vram < bytes || (freed.ram < ram && !freed.parked) {
                     self.rigid.store(true, Ordering::Release);
                 }
                 Ok(freed)
@@ -837,6 +862,8 @@ impl Runtime {
         self.shrunk.store(0, Ordering::Release);
         self.rigid.store(false, Ordering::Release);
         self.parked.store(false, Ordering::Release);
+        self.ram_given.store(0, Ordering::Release);
+        self.ram_left.store(0, Ordering::Release);
         struct Ended<'a>(&'a std::sync::Mutex<Option<Instant>>);
         impl Drop for Ended<'_> {
             fn drop(&mut self) {
@@ -1292,10 +1319,20 @@ mod tests {
 
 }
 
-/// Asks an idle worker to free `bytes` of GPU memory (its engine keeps the model loaded);
-/// returns the bytes freed (0: its engine cannot) and whether it parked (gave up the whole
-/// device).
-pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64) -> Result<(u64, bool)> {
+/// What a worker gave up for another model.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Freed {
+    pub vram: u64,
+    pub ram: u64,
+    /// Host memory it could still give up.
+    pub ram_left: u64,
+    /// Gave up the whole device (its experts kept in host memory).
+    pub parked: bool,
+}
+
+/// Asks an idle worker to free `bytes` of GPU memory (its engine keeps the model loaded) and
+/// `ram` of host memory (it parks for that); what it freed (nothing: its engine cannot).
+pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64, ram: u64) -> Result<Freed> {
     let input = worker.input.as_mut().ok_or("native_worker_unavailable")?;
     let request = wire::Generate {
         prompt: Zeroizing::new(Vec::new()),
@@ -1309,15 +1346,22 @@ pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64) -> Result<(u64,
         continuation: false,
         images: Vec::new(),
         free: Some(bytes),
+        free_ram: (ram > 0).then_some(ram),
     };
     let mut frame = Vec::new();
     wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;
     input.write_all(&frame).await.map_err(|_| "native_worker_pipe_failed")?;
     input.flush().await.map_err(|_| "native_worker_pipe_failed")?;
     let (kind, reply) = read_response(&mut worker.output).await?;
+    let word = |k: usize| u64::from_le_bytes(reply[k * 8..k * 8 + 8].try_into().unwrap());
     match kind {
-        wire::FREED | wire::PARKED if reply.len() == 8 => Ok((u64::from_le_bytes(reply[..8].try_into().unwrap()), kind == wire::PARKED)),
-        wire::REJECTED => Ok((0, false)),
+        wire::FREED | wire::PARKED if reply.len() == 8 || reply.len() == 24 => Ok(Freed {
+            vram: word(0),
+            ram: if reply.len() == 24 { word(1) } else { 0 },
+            ram_left: if reply.len() == 24 { word(2) } else { 0 },
+            parked: kind == wire::PARKED,
+        }),
+        wire::REJECTED => Ok(Freed::default()),
         wire::ERROR => Err(worker_error(&reply)),
         _ => Err("native_worker_protocol_failed"),
     }

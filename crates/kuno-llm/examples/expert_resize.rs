@@ -50,9 +50,18 @@ fn main() {
     let sizes = std::env::var("SIZES").unwrap_or_else(|_| "4096,0,max".into());
     for s in sizes.split(',') {
         let t = std::time::Instant::now();
-        if s == "park" {
-            let p = kuno_llm::model::Model::park(Box::new(m)).expect("park");
-            eprintln!("park: {:.2}s, device free {} MiB", t.elapsed().as_secs_f64(), free());
+        if s == "park" || s.starts_with("parkram:") {
+            let mut p = kuno_llm::model::Model::park(Box::new(m)).expect("park");
+            eprintln!("park: {:.2}s, device free {} MiB, could give {} MiB of RAM", t.elapsed().as_secs_f64(), free(), p.ram_giveable() >> 20);
+            if let Some(gib) = s.strip_prefix("parkram:") {
+                let (a0, t) = (avail(), std::time::Instant::now());
+                // (In two steps: a parked model may be asked again.)
+                let want = gib.parse::<u64>().expect("GiB") << 30;
+                let half = p.give_ram(want / 2).expect("give");
+                eprintln!("give half: {} MiB, could give {} MiB more", half >> 20, p.ram_giveable() >> 20);
+                let given = half + p.give_ram(want.saturating_sub(half)).expect("give");
+                eprintln!("give: {} MiB in {:.2}s; available {} -> {} MiB; could give {} MiB more", given >> 20, t.elapsed().as_secs_f64(), a0, avail(), p.ram_giveable() >> 20);
+            }
             let t = std::time::Instant::now();
             m = Qwen4Exp::unpark(&g, device.clone(), 4096, None, p).expect("unpark");
             eprintln!("unpark: {:.2}s, experts {} MiB, records wrong {}", t.elapsed().as_secs_f64(), m.expert_bytes() >> 20, m.check_experts().expect("check"));
@@ -68,4 +77,12 @@ fn main() {
         let same = first.iter().zip(&out).take_while(|(a, b)| a == b).count();
         eprintln!("  same first tokens as loaded: {same}/{n}; records wrong after the reply: {}", m.check_experts().expect("check"));
     }
+}
+
+/// The host's available memory (MiB).
+fn avail() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or(0, |kb| kb >> 10)
 }

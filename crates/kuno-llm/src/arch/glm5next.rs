@@ -1139,14 +1139,20 @@ impl<'g> Glm<'g> {
                 grew = used > 0;
             }
         }
-        // Experts the device's host slots do not cover (it took back less than it gave): new
-        // host memory for them, if the host has it (the device's share is in RAM instead).
+        // Experts the host slots do not cover (the device took back less than it gave, or
+        // the model gave host memory up while parked): new host memory for them, a chunk at a
+        // time as far as the host has it.
         if self.restore.is_none() {
             let gpu = &self.gpu;
-            for b in self.banks.iter_mut() {
-                let short = b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len());
-                if short > 0 && b.add_host_slots(gpu, short).is_err() {
-                    break;
+            'host: for b in self.banks.iter_mut() {
+                loop {
+                    let short = b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len());
+                    if short == 0 {
+                        break;
+                    }
+                    if b.add_host_slots(gpu, short.min(b.per_chunk.max(1))).is_err() {
+                        break 'host;
+                    }
                 }
             }
         }

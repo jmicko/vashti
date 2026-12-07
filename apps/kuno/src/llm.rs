@@ -294,49 +294,66 @@ pub fn run_worker() -> Result<(), &'static str> {
             Ok(None) => return Ok(()),
             Err(_) => return Err("native_request_invalid"),
         };
-        // Device memory asked back for another model (the gateway's scheduler): the least used
-        // experts leave the device; saved prompts and the rest stay. More than they give: the
-        // model parks (the whole device given up, its experts kept in host memory).
+        // Memory asked back for another model (the gateway's scheduler): the least used
+        // experts leave the device; saved prompts and the rest stay. More than they give, or
+        // any host memory: the model parks (the whole device given up, its experts kept in
+        // host memory), then drops its least used experts to the file for the host memory.
         if let Some(bytes) = request.free {
-            let Some(live) = engine.as_mut() else {
-                // (Parked already: nothing more to give.)
-                respond(&mut output, wire::FREED, &0u64.to_le_bytes())?;
-                continue;
-            };
-            let before = device.as_ref().and_then(|d| d.free_memory());
-            let freed = match live.free_device(bytes) {
-                Ok(freed) => Some(freed),
-                Err("experts_not_resizable") => None,
-                Err(code) => {
-                    let _ = respond(&mut output, wire::ERROR, code.as_bytes());
-                    return Err(code);
-                }
-            };
-            if freed.is_none_or(|f| f < bytes) && live.parkable() {
-                let Some(e) = engine.take() else { continue };
-                match e.park() {
-                    Ok(p) => {
-                        parked = Some(p);
-                        // (Its saved prompts went with the engine.)
-                        saved = Saved::default();
-                        let after = device.as_ref().and_then(|d| d.free_memory());
-                        let all = match (before, after) {
-                            (Some(b), Some(a)) => a.saturating_sub(b).max(freed.unwrap_or(0)),
-                            _ => freed.unwrap_or(0),
-                        };
-                        respond(&mut output, wire::PARKED, &all.to_le_bytes())?;
-                    }
+            let ram = request.free_ram.unwrap_or(0);
+            let mut vram = 0u64;
+            if let Some(live) = engine.as_mut() {
+                let before = device.as_ref().and_then(|d| d.free_memory());
+                let freed = match live.free_device(bytes) {
+                    Ok(freed) => Some(freed),
+                    Err("experts_not_resizable") => None,
                     Err(code) => {
                         let _ = respond(&mut output, wire::ERROR, code.as_bytes());
                         return Err(code);
                     }
+                };
+                vram = freed.unwrap_or(0);
+                if (freed.is_none_or(|f| f < bytes) || ram > 0) && live.parkable() {
+                    let Some(e) = engine.take() else { continue };
+                    match e.park() {
+                        Ok(p) => {
+                            parked = Some(p);
+                            // (Its saved prompts went with the engine.)
+                            saved = Saved::default();
+                            let after = device.as_ref().and_then(|d| d.free_memory());
+                            if let (Some(b), Some(a)) = (before, after) {
+                                vram = a.saturating_sub(b).max(vram);
+                            }
+                        }
+                        Err(code) => {
+                            let _ = respond(&mut output, wire::ERROR, code.as_bytes());
+                            return Err(code);
+                        }
+                    }
+                } else if freed.is_none() {
+                    respond(&mut output, wire::REJECTED, b"experts_not_resizable")?;
+                    continue;
                 }
-                continue;
             }
-            match freed {
-                Some(f) => respond(&mut output, wire::FREED, &f.to_le_bytes())?,
-                None => respond(&mut output, wire::REJECTED, b"experts_not_resizable")?,
+            let mut given = 0u64;
+            let mut left = 0u64;
+            if let Some(p) = parked.as_mut() {
+                if ram > 0 {
+                    match p.give_ram(ram) {
+                        Ok(g) => given = g,
+                        Err(code) => {
+                            let _ = respond(&mut output, wire::ERROR, code.as_bytes());
+                            return Err(code);
+                        }
+                    }
+                }
+                left = p.ram_giveable();
             }
+            let kind = if parked.is_some() { wire::PARKED } else { wire::FREED };
+            let mut reply = [0u8; 24];
+            for (k, v) in [vram, given, left].into_iter().enumerate() {
+                reply[k * 8..k * 8 + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            respond(&mut output, kind, &reply)?;
             continue;
         }
         // A parked model's engine again (this request holds the GPU).

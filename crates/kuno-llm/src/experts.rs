@@ -537,6 +537,101 @@ impl Bank {
         Ok(())
     }
 
+    /// Records arena chunk `c` holds.
+    pub fn chunk_records(&self, c: usize) -> usize {
+        // SAFETY: only the length is read.
+        self.arena.get(c).map_or(0, |m| unsafe { m.bytes() }.len() / (self.rec_words * 4).max(1))
+    }
+
+    /// Whether `shed` may take arena chunks: parked (no device copies), records in arena
+    /// chunks.
+    pub fn sheddable(&self) -> bool {
+        self.per_chunk > 0 && self.plain.is_empty() && self.arena.len() > 1 && self.capacity == 0 && self.extra == 0
+    }
+
+    /// A parked bank gives up its last `chunks` arena chunks: `drops` (host experts) go to
+    /// the file only, and the records left in those chunks move into free slots of the
+    /// chunks kept. `drops` must leave enough free slots (the caller counts them).
+    pub fn shed(&mut self, drops: &[usize], chunks: usize) -> Result<()> {
+        if !self.sheddable() || chunks >= self.arena.len() || self.file.is_none() {
+            return Err("experts_not_resizable");
+        }
+        if drops.iter().any(|&e| self.hslot.get(e).is_none_or(|&h| h == u32::MAX)) {
+            return Err("experts_not_resizable");
+        }
+        let keep = self.arena.len() - chunks;
+        let cut = (keep * self.per_chunk) as u32;
+        let mut empty: Vec<u32> = self.free_hslots.iter().copied().filter(|&h| h < cut).collect();
+        empty.extend(drops.iter().map(|&e| self.hslot[e]).filter(|&h| h < cut));
+        let movers: Vec<usize> = (0..self.hslot.len()).filter(|&e| self.hslot[e] != u32::MAX && self.hslot[e] >= cut && !drops.contains(&e)).collect();
+        if movers.len() > empty.len() {
+            return Err("experts_not_resizable");
+        }
+        for &e in drops {
+            self.hslot[e] = u32::MAX;
+            self.disk[e] = true;
+        }
+        let rec = self.rec_words * 4;
+        for e in movers {
+            let to = empty.pop().expect("counted above");
+            let (sc, sa) = self.host_slot_at(self.hslot[e] as usize);
+            let (dc, da) = self.host_slot_at(to as usize);
+            // SAFETY: parked: nothing else reads or writes the arena; the two records are in
+            // different chunks (the source's is shed, the target's kept).
+            unsafe {
+                let src = self.arena[sc].bytes()[sa * 4..][..rec].as_ptr();
+                let dst = self.arena[dc].bytes_mut()[da * 4..][..rec].as_mut_ptr();
+                std::ptr::copy_nonoverlapping(src, dst, rec);
+            }
+            self.hslot[e] = to;
+        }
+        self.free_hslots = empty;
+        self.arena.truncate(keep);
+        Ok(())
+    }
+
+    /// Every expert dropped to the file back in host memory (new arena chunks for those the
+    /// free slots do not cover), read from the file now. Parked banks, before they are
+    /// placed again by banks that compute only from host records.
+    pub fn restore_all(&mut self, gpu: &Gpu) -> Result<()> {
+        let dropped: Vec<usize> = (0..self.disk.len()).filter(|&e| self.disk[e]).collect();
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let file = self.file.ok_or("experts_not_resizable")?;
+        let short = dropped.len().saturating_sub(self.free_hslots.len());
+        if short > 0 {
+            self.add_host_slots(gpu, short)?;
+        }
+        struct Dst(*mut u8);
+        // SAFETY: each job writes its own free slot; nothing else touches them meanwhile.
+        unsafe impl Send for Dst {}
+        unsafe impl Sync for Dst {}
+        let rec = self.rec_words * 4;
+        let jobs: Vec<(usize, u32, Dst)> = dropped
+            .iter()
+            .zip(&self.free_hslots)
+            .map(|(&e, &hs)| {
+                let (c, at) = self.host_slot_at(hs as usize);
+                // SAFETY: as above.
+                (e, hs, Dst(unsafe { self.arena[c].bytes_mut()[at * 4..][..rec].as_mut_ptr() }))
+            })
+            .collect();
+        let (up, down) = (self.up_off, self.down_off);
+        {
+            use rayon::prelude::*;
+            jobs.par_iter().try_for_each(|(e, _, d)| {
+                // SAFETY: as above; the slot's record is `rec` bytes.
+                let out = unsafe { std::slice::from_raw_parts_mut(d.0, rec) };
+                file.write(*e, out, up, down)
+            })?;
+        }
+        for (e, hs, _) in jobs {
+            self.restored(e, hs);
+        }
+        Ok(())
+    }
+
     /// Forgets the extras' device copies (each has its host record): they are host experts
     /// again. The device's tables follow at the next `rebuild`, `place_from_host` or `reslot`.
     pub fn drop_extras(&mut self) -> Result<()> {

@@ -170,6 +170,10 @@ pub struct Run {
     /// or the engine cannot.
     #[serde(default)]
     pub freeable_bytes: Option<u64>,
+    /// Parked so: the host memory it can give up as well (its least used experts left in
+    /// the model file; the most used, as many as its GPU held, kept).
+    #[serde(default)]
+    pub ram_freeable_bytes: Option<u64>,
     #[serde(default)]
     pub shrink_s: Option<f64>,
     #[serde(default)]
@@ -254,6 +258,7 @@ pub fn too_large(target: &Target, device: &Device, expert_mib: Option<u64>, fixe
         generate_s: None,
         output_correct: None,
         freeable_bytes: None,
+        ram_freeable_bytes: None,
         shrink_s: None,
         regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -357,6 +362,7 @@ async fn generate(worker: &mut Worker, r: &Request) -> Result<Reply, &'static st
         continuation: false,
         images: r.picture.iter().map(|p| Zeroizing::new(p.clone())).collect(),
         free: None,
+        free_ram: None,
     };
     let mut frame = Vec::new();
     wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;
@@ -427,6 +433,7 @@ pub async fn measure(target: &Target, device: &str, expert_mib: Option<u64>, col
         generate_s: None,
         output_correct: None,
         freeable_bytes: None,
+        ram_freeable_bytes: None,
         shrink_s: None,
         regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -474,9 +481,10 @@ async fn measure_into(run: &mut Run, target: &Target, files: &[PathBuf], device:
         };
         if expert_mib.is_none() {
             let started = Instant::now();
-            let (freed, _) = crate::native_text::free_worker(&mut worker, u64::MAX).await?;
-            if freed > 0 {
-                run.freeable_bytes = Some(freed);
+            let freed = crate::native_text::free_worker(&mut worker, u64::MAX, 0).await?;
+            if freed.vram > 0 {
+                run.freeable_bytes = Some(freed.vram);
+                run.ram_freeable_bytes = Some(freed.ram_left).filter(|_| freed.parked);
                 run.shrink_s = Some(started.elapsed().as_secs_f64());
                 let started = Instant::now();
                 let reply = generate(&mut worker, &first).await?;
@@ -535,6 +543,7 @@ pub async fn measure_image(
         generate_s: None,
         output_correct: None,
         freeable_bytes: None,
+        ram_freeable_bytes: None,
         shrink_s: None,
         regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -626,6 +635,7 @@ pub async fn measure_audio(models: &Path, device: &str) -> Vec<Run> {
         generate_s: None,
         output_correct: None,
         freeable_bytes: None,
+        ram_freeable_bytes: None,
         shrink_s: None,
         regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -751,6 +761,7 @@ mod tests {
             generate_s: None,
             output_correct: None,
             freeable_bytes: None,
+            ram_freeable_bytes: None,
             shrink_s: None,
             regrow_reply_s: None,
             measured_unix: 0,

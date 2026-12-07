@@ -41,6 +41,18 @@ pub struct Resident {
     pub shrinkable: u64,
     /// Parked: holds RAM but (almost) nothing on its GPU; it needs room there to run again.
     pub parked: bool,
+    /// Host bytes it can give up without unloading (it parks, and its least used experts
+    /// are left in the model file); 0: none.
+    pub ram_shrinkable: u64,
+}
+
+/// Memory a resident is asked to give up, staying loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    pub unit: String,
+    pub vram: u64,
+    /// Host bytes (it parks for them).
+    pub ram: u64,
 }
 
 /// The model about to run.
@@ -69,8 +81,8 @@ pub enum Plan {
     Load,
     /// Stop these, then ask again.
     Evict(Vec<String>),
-    /// Ask these to give up this many device bytes each (staying loaded), then ask again.
-    Shrink(Vec<(String, u64)>),
+    /// Ask these to give up memory (staying loaded), then ask again.
+    Shrink(Vec<Ask>),
     /// Only busy residents are in the way: ask again when one finishes.
     Wait,
 }
@@ -115,24 +127,45 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
     if vram_short == 0 && ram_short == 0 {
         return Plan::Load;
     }
-    // Residents that can give up GPU memory and stay loaded do, when that covers the GPU's
-    // shortfall (RAM is not short): nothing reloads from disk later. The least valued give
-    // first.
-    if ram_short == 0 {
-        let mut give: Vec<&Resident> = residents.iter().filter(|r| same_device(r) && !r.busy && r.shrinkable > 0).collect();
-        if give.iter().map(|r| r.shrinkable).sum::<u64>() >= vram_short {
+    // Residents that can give up memory and stay loaded do, when that covers the shortfall:
+    // nothing reloads from disk later. The least valued give first. Host memory first (those
+    // park, which frees their GPU too), then the GPU's.
+    let mut asks: Vec<Ask> = Vec::new();
+    let mut vram_left = vram_short;
+    let mut ram_left = ram_short;
+    if ram_left > 0 {
+        let mut give: Vec<&Resident> = residents.iter().filter(|r| !r.busy && r.ram_shrinkable > 0).collect();
+        if give.iter().map(|r| r.ram_shrinkable).sum::<u64>() >= ram_left {
             give.sort_by(|a, b| value(a).total_cmp(&value(b)));
-            let mut asks = Vec::new();
             for r in give {
-                if vram_short == 0 {
+                if ram_left == 0 {
                     break;
                 }
-                let n = r.shrinkable.min(vram_short);
-                asks.push((r.unit.clone(), n));
-                vram_short -= n;
+                let n = r.ram_shrinkable.min(ram_left);
+                let vram = if same_device(r) && !r.parked { r.shrinkable } else { 0 };
+                vram_left = vram_left.saturating_sub(vram);
+                ram_left -= n;
+                asks.push(Ask { unit: r.unit.clone(), vram, ram: n });
             }
-            return Plan::Shrink(asks);
         }
+    }
+    if ram_left == 0 && vram_left > 0 {
+        let mut give: Vec<&Resident> =
+            residents.iter().filter(|r| same_device(r) && !r.busy && r.shrinkable > 0 && !asks.iter().any(|a| a.unit == r.unit)).collect();
+        if give.iter().map(|r| r.shrinkable).sum::<u64>() >= vram_left {
+            give.sort_by(|a, b| value(a).total_cmp(&value(b)));
+            for r in give {
+                if vram_left == 0 {
+                    break;
+                }
+                let n = r.shrinkable.min(vram_left);
+                asks.push(Ask { unit: r.unit.clone(), vram: n, ram: 0 });
+                vram_left -= n;
+            }
+        }
+    }
+    if ram_left == 0 && vram_left == 0 {
+        return Plan::Shrink(asks);
     }
     // The cheapest to lose first: long idle and quick to load again.
     let mut candidates: Vec<&Resident> = residents
@@ -197,7 +230,7 @@ mod tests {
         Some(Footprint { vram: (vram_gb * GB as f64) as u64, ram: (ram_gb * GB as f64) as u64, load_s })
     }
     fn res(unit: &str, device: &str, footprint: Option<Footprint>, idle_s: f64) -> Resident {
-        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false, shrinkable: 0, parked: false }
+        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0 }
     }
     fn need(unit: &str, device: &str, footprint: Option<Footprint>) -> Need {
         Need { unit: unit.into(), device: device.into(), footprint }
@@ -297,13 +330,39 @@ mod tests {
     }
 
     #[test]
+    fn a_model_short_of_ram_takes_it_from_one_that_parks() {
+        // GLM on the B70 (31 GB; 28 it gives up parked, then 45 GB of its RAM); Qwen4 wants
+        // 30 GB there and 62 of RAM, 30 free.
+        let mut glm = res("text:glm", B70, fp(30.8, 92.0, 64.0), 30.0);
+        glm.shrinkable = 28 * GB;
+        glm.ram_shrinkable = 45 * GB;
+        let qwen = need("text:qwen4", B70, fp(30.0, 62.0, 60.0));
+        let ram_short = 62 * GB + RAM_MARGIN - 30 * GB;
+        assert_eq!(plan(&qwen, &[glm.clone()], &free(3.0, 12.0, 30.0)), Plan::Shrink(vec![Ask { unit: "text:glm".into(), vram: 28 * GB, ram: ram_short }]));
+        // Parked already: only its RAM.
+        let mut parked = glm.clone();
+        parked.parked = true;
+        parked.shrinkable = 0;
+        assert_eq!(plan(&qwen, &[parked.clone()], &free(31.0, 12.0, 30.0)), Plan::Shrink(vec![Ask { unit: "text:glm".into(), vram: 0, ram: ram_short }]));
+        // Not enough RAM to give: it unloads, as before.
+        glm.ram_shrinkable = 10 * GB;
+        assert_eq!(plan(&qwen, &[glm.clone()], &free(3.0, 12.0, 30.0)), Plan::Evict(vec!["text:glm".into()]));
+        // A parked model that gave RAM up wants it back: the other parked one gives it.
+        let mut q = res("text:qwen4", B70, fp(30.0, 62.0, 60.0), 5.0);
+        q.parked = true;
+        q.ram_shrinkable = 40 * GB;
+        let back = need("text:glm", B70, Some(Footprint { ram: 20 * GB, ..fp(30.8, 92.0, 64.0).unwrap() }));
+        assert_eq!(plan(&back, &[q], &free(33.0, 12.0, 5.0)), Plan::Shrink(vec![Ask { unit: "text:qwen4".into(), vram: 0, ram: 20 * GB + RAM_MARGIN - 5 * GB }]));
+    }
+
+    #[test]
     fn a_model_that_can_give_up_memory_shrinks_instead_of_unloading() {
         // Qwen4 on the B70 (30 GB, 17 of them experts it can give up); Llama wants 9 and 2 are free.
         let mut qwen = res("text:qwen4", B70, fp(30.0, 62.0, 60.0), 5.0);
         qwen.shrinkable = 17 * GB;
         let llama = need("text:llama", B70, fp(8.3, 0.2, 3.0));
         let short = (fp(8.3, 0.0, 0.0).unwrap().vram + VRAM_MARGIN).saturating_sub(2 * GB);
-        assert_eq!(plan(&llama, &[qwen.clone()], &free(2.0, 12.0, 40.0)), Plan::Shrink(vec![("text:qwen4".into(), short)]));
+        assert_eq!(plan(&llama, &[qwen.clone()], &free(2.0, 12.0, 40.0)), Plan::Shrink(vec![Ask { unit: "text:qwen4".into(), vram: short, ram: 0 }]));
         // More than it can give: it unloads, as before.
         let big = need("text:big", B70, fp(25.0, 0.0, 10.0));
         assert_eq!(plan(&big, &[qwen.clone()], &free(2.0, 12.0, 40.0)), Plan::Evict(vec!["text:qwen4".into()]));

@@ -422,6 +422,7 @@ async fn run_resumable(
             continuation: true,
             images: images.clone(),
             free: None,
+            free_ram: None,
         });
     }
 }
@@ -477,6 +478,24 @@ fn shrink(store: &crate::benchmark::Store, model: &str, device: &str, launch: Op
     }
     let least = run(Some(0))?.vram_bytes?;
     Some(full.vram_bytes?.saturating_sub(least)).filter(|&b| b > 0)
+}
+
+/// The host memory a model can give up parked, as its benchmark measured it.
+fn ram_shrink(store: &crate::benchmark::Store, model: &str, device: &str, launch: Option<&crate::native_text::Launch>) -> Option<u64> {
+    let fingerprint = launch.map(|l| crate::benchmark::fingerprint(&crate::benchmark::files(l)));
+    store
+        .runs
+        .iter()
+        .find(|r| {
+            r.model == model
+                && r.device.eq_ignore_ascii_case(device)
+                && r.expert_mib.is_none()
+                && r.outcome == "ok"
+                && r.output_correct == Some(true)
+                && fingerprint.as_ref().is_none_or(|f| *f == r.model_fingerprint)
+        })?
+        .ram_freeable_bytes
+        .filter(|&b| b > 0)
 }
 
 /// Free memory now: each GPU's (as its driver reports it) and the host's available RAM.
@@ -703,6 +722,7 @@ impl Gateway {
             };
             let device = runtime.device().unwrap_or(configured);
             let shrinkable = shrink(store, &model, &device, Some(&launch)).map_or(0, |b| runtime.shrinkable(b));
+            let ram_shrinkable = ram_shrink(store, &model, &device, Some(&launch)).map_or(0, |b| runtime.ram_shrinkable(b));
             out.push((
                 crate::scheduler::Resident {
                     unit,
@@ -713,20 +733,21 @@ impl Gateway {
                     gpu_only: false,
                     shrinkable,
                     parked: runtime.parked(),
+                    ram_shrinkable,
                 },
                 Stop::Native(n),
             ));
         }
         if let Some(device) = self.image_runtime.resident_device().await {
             out.push((
-                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false, shrinkable: 0, parked: false },
+                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0 },
                 Stop::Image,
             ));
         }
         if let Some(pool) = &self.managed {
             for device in pool.running_devices() {
                 out.push((
-                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0, parked: false },
+                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0, parked: false, ram_shrinkable: 0 },
                     Stop::Ollama(device),
                 ));
             }
@@ -783,7 +804,9 @@ impl Gateway {
             if !view.free(&device) {
                 return Attempt::Wait(lanes);
             }
-            let need = crate::scheduler::Need { unit, device: device.clone(), footprint: Some(crate::scheduler::Footprint { ram: 0, ..footprint }) };
+            // (The host memory it gave up parked, it wants back.)
+            let ram = self.native(native).ram_given();
+            let need = crate::scheduler::Need { unit, device: device.clone(), footprint: Some(crate::scheduler::Footprint { ram, ..footprint }) };
             return match crate::scheduler::plan(&need, &residents, &self.free_now().await) {
                 Plan::Wait => Attempt::Wait(lanes),
                 Plan::Evict(units) => {
@@ -895,10 +918,19 @@ impl Gateway {
                 crate::scheduler::Plan::Evict(units) => units,
                 crate::scheduler::Plan::Shrink(asks) => {
                     // (A worker that gives less is marked rigid: the next round stops it.)
-                    for (unit, bytes) in asks {
-                        if let Some((_, Stop::Native(n))) = residents.iter().find(|(r, _)| r.unit == unit) {
-                            let freed = self.native(*n).free_device(bytes).await?;
-                            eprintln!("kuno: native_shrink unit={unit} for={} asked_mib={} freed_mib={}", need.unit, bytes >> 20, freed >> 20);
+                    for a in asks {
+                        if let Some((_, Stop::Native(n))) = residents.iter().find(|(r, _)| r.unit == a.unit) {
+                            let freed = self.native(*n).free_device(a.vram, a.ram).await?;
+                            eprintln!(
+                                "kuno: native_shrink unit={} for={} asked_mib={} freed_mib={} asked_ram_mib={} freed_ram_mib={} parked={}",
+                                a.unit,
+                                need.unit,
+                                a.vram >> 20,
+                                freed.vram >> 20,
+                                a.ram >> 20,
+                                freed.ram >> 20,
+                                freed.parked
+                            );
                         }
                     }
                     continue;
@@ -2838,6 +2870,7 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
         continuation: false,
         images: vec![picture],
         free: None,
+        free_ram: None,
     };
     let priority = match crate::admission::Priority::parse(body.priority.as_ref().map(|p| serde_json::Value::String(p.clone())).as_ref()) {
         Ok(p) => p,

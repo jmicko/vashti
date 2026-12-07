@@ -904,6 +904,11 @@ impl<'g> Qwen4Exp<'g> {
         let loaded = parked.as_ref().map(|p| p.loaded_bytes);
         let banks = if let Some(p) = parked {
             let mut banks = p.banks;
+            // (Experts it gave up while parked: back from the file first; this engine computes
+            // only from host records.)
+            for b in banks.iter_mut() {
+                b.restore_all(&gpu)?;
+            }
             for (l, b) in banks.iter_mut().enumerate() {
                 b.reslot(&gpu, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l])))?;
             }
@@ -3062,11 +3067,19 @@ impl crate::model::Model for Qwen4Exp<'_> {
         m.pending.clear();
         m.hy = None;
         m.pre = None;
-        for b in &mut m.banks {
+        // (Pointed at the file, so they can give host memory up while parked.)
+        // SAFETY: a model's files are not changed while it is loaded (Kuno's store writes new
+        // files, never in place; reads check the files' identity).
+        let mapped = unsafe { m.g.file.enable_mapped_weights() }.is_ok();
+        for (l, b) in m.banks.iter_mut().enumerate() {
             b.drop_extras()?;
             b.capacity = 0;
             b.resident.clear();
             b.release_device(&m.gpu)?;
+            if mapped {
+                let n = Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") };
+                let _ = b.map_file(m.g, &n);
+            }
         }
         Ok(crate::model::Parked { arch: "qwen4exp".into(), banks: std::mem::take(&mut m.banks), draft: None, loaded_bytes: m.loaded_bytes })
     }

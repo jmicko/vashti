@@ -16,6 +16,9 @@ pub const MAX_IMAGES: usize = 16;
 /// A request to free device memory without unloading (no prompt; a u64 of bytes follows the
 /// flags): the worker answers FREED with the bytes it freed, or REJECTED.
 pub const FLAG_FREE: u32 = 4;
+/// With FLAG_FREE: host memory to give up as well (a second u64 follows): the model parks
+/// and drops its least used experts to the file (it keeps the ones its device held).
+pub const FLAG_FREE_RAM: u32 = 8;
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const RESPONSE_MAGIC: &[u8; 4] = b"KNR2";
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
@@ -27,7 +30,8 @@ pub const CLOSED: u8 = 4;
 pub const READY: u8 = 5;
 /// Rejected before model execution; the retained worker remains clean and usable.
 pub const REJECTED: u8 = 6;
-/// The bytes a FLAG_FREE request freed (u64).
+/// The bytes a FLAG_FREE request freed: device, host, and host the model could still give
+/// up (three u64; older workers: the device's only).
 pub const FREED: u8 = 7;
 /// As FREED, and the model parked: it gave up its whole device (asked for more than its
 /// experts hold) and keeps them in host memory; its next request takes the device again.
@@ -53,6 +57,8 @@ pub struct Generate {
     pub images: Vec<Zeroizing<Vec<u8>>>,
     /// Device bytes to free (`FLAG_FREE`; a preload's shape otherwise).
     pub free: Option<u64>,
+    /// Host bytes to free as well (`FLAG_FREE_RAM`, with `free`).
+    pub free_ram: Option<u64>,
 }
 impl Drop for Generate {
     fn drop(&mut self) {
@@ -109,12 +115,19 @@ impl Generate {
         let raw = self.controls()?;
         let mut out = Zeroizing::new(Vec::with_capacity(4 + CONTROL_BYTES + 4));
         if self.continuation || !self.images.is_empty() || self.free.is_some() {
-            let flags = if self.continuation { FLAG_CONTINUATION } else { 0 } | if self.images.is_empty() { 0 } else { FLAG_IMAGES } | if self.free.is_some() { FLAG_FREE } else { 0 };
+            let ram = self.free.is_some() && self.free_ram.is_some();
+            let flags = if self.continuation { FLAG_CONTINUATION } else { 0 }
+                | if self.images.is_empty() { 0 } else { FLAG_IMAGES }
+                | if self.free.is_some() { FLAG_FREE } else { 0 }
+                | if ram { FLAG_FREE_RAM } else { 0 };
             out.extend_from_slice(REQUEST_MAGIC_FLAGS);
             out.extend_from_slice(&*raw);
             out.extend_from_slice(&flags.to_le_bytes());
             if let Some(bytes) = self.free {
                 out.extend_from_slice(&bytes.to_le_bytes());
+                if let (true, Some(ram)) = (ram, self.free_ram) {
+                    out.extend_from_slice(&ram.to_le_bytes());
+                }
             }
             if !self.images.is_empty() {
                 out.extend_from_slice(&(self.images.len() as u32).to_le_bytes());
@@ -175,12 +188,13 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
         continuation: false,
         images: Vec::new(),
         free: None,
+        free_ram: None,
     };
     if flags {
         let mut word = [0u8; 4];
         reader.read_exact(&mut word)?;
         let bits = u32::from_le_bytes(word);
-        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES | FLAG_FREE) != 0 {
+        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES | FLAG_FREE | FLAG_FREE_RAM) != 0 || (bits & FLAG_FREE_RAM != 0 && bits & FLAG_FREE == 0) {
             return Err(bad());
         }
         request.continuation = bits & FLAG_CONTINUATION != 0;
@@ -188,6 +202,10 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
             let mut long = [0u8; 8];
             reader.read_exact(&mut long)?;
             request.free = Some(u64::from_le_bytes(long));
+            if bits & FLAG_FREE_RAM != 0 {
+                reader.read_exact(&mut long)?;
+                request.free_ram = Some(u64::from_le_bytes(long));
+            }
         }
         if bits & FLAG_IMAGES != 0 {
             reader.read_exact(&mut word)?;
@@ -251,6 +269,7 @@ mod tests {
             continuation: false,
             images: Vec::new(),
             free: None,
+            free_ram: None,
         }
     }
     #[test]
