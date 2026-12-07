@@ -821,10 +821,19 @@ impl Gateway {
             if !view.free(&device) {
                 return Attempt::Wait(lanes);
             }
-            // (The host memory it gave up parked that it needs back to run.)
-            let ram = self.native(native).ram_needed();
-            let need = crate::scheduler::Need { unit, device: device.clone(), footprint: Some(crate::scheduler::Footprint { ram, ..footprint }) };
-            return match crate::scheduler::plan(&need, &residents, &self.free_now().await) {
+            // (The host memory it gave up parked that it needs back to run; and all it gave up
+            // when others can give that without unloading: it runs faster with it.)
+            let runtime = self.native(native);
+            let free = self.free_now().await;
+            let mut need = crate::scheduler::Need { unit, device: device.clone(), footprint: Some(crate::scheduler::Footprint { ram: runtime.ram_needed(), ..footprint }) };
+            // (As much of it as the others can give: what is free and what they can give up.)
+            let giveable: u64 = residents.iter().filter(|r| r.unit != need.unit && !r.busy).map(|r| r.ram_shrinkable).sum();
+            let soft = runtime.ram_given().min((free.ram + giveable).saturating_sub(crate::scheduler::RAM_MARGIN));
+            let all = crate::scheduler::Need { footprint: Some(crate::scheduler::Footprint { ram: soft.max(runtime.ram_needed()), ..footprint }), ..need.clone() };
+            if all.footprint != need.footprint && matches!(crate::scheduler::plan(&all, &residents, &free), Plan::Shrink(_) | Plan::Load) {
+                need = all;
+            }
+            return match crate::scheduler::plan(&need, &residents, &free) {
                 Plan::Wait => Attempt::Wait(lanes),
                 Plan::Evict(units) => {
                     // What it stops elsewhere (for RAM) is its too.

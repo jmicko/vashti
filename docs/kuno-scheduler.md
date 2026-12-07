@@ -445,7 +445,18 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    after its next request (Llama and Crimson stopped), decoding 12-17 tok/s while its
    dropped experts were read back (the restore threads wait while GLM computes and read
    between replies: running alongside, they halved GLM's decode).
-   Not yet: giving up RAM a gigabyte at a time (a parked model still holds all its RAM).
+   RAM (2026-12-06): short of host memory, the scheduler asks models that park to give it
+   before stopping any. A parked model drops its least used experts to the file and lets
+   go of whole arena chunks (about 1 GiB; a bank's last chunk is made anew at the size it
+   keeps), keeping the most used half of what its GPU held. Benchmarks record what it can
+   give (ram_freeable_bytes) and the GPU memory it runs in with its experts given up
+   (min_vram_bytes): such a model loads in less than its measured GPU memory. Qwen reads
+   dropped experts back while unparking (it needs that RAM back first); GLM computes them
+   from the file and reads them back as RAM allows, and a returning model asks others for
+   the RAM it gave only where they can give it without unloading. Service scenario (GLM
+   resident, Qwen4, GLM, Qwen4): nothing unloads; GLM gave 56 GB and Qwen4 51 GB; but each
+   switch re-reads ~50 GB from disk (first replies 60-77 s, like reloads), and GLM decodes
+   at 3.5 tok/s until its restore (which waits while it replies) finishes.
 6. **Images on the 3060:** upload verification in the image engine first, then the
    streamed-weights placement; pausing images and video between steps.
 7. Coordination entry and Vashti integration (Codex), then install.
