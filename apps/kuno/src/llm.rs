@@ -342,7 +342,11 @@ pub fn run_worker() -> Result<(), &'static str> {
             let mut needed = 0u64;
             if let Some(p) = parked.as_mut() {
                 if ram > 0 {
-                    match p.give_ram(ram) {
+                    let Some(gpu) = device.as_ref() else {
+                        let _ = respond(&mut output, wire::ERROR, b"native_worker_failed");
+                        return Err("native_worker_failed");
+                    };
+                    match p.give_ram(gpu, ram) {
                         Ok(g) => given = g,
                         Err(code) => {
                             let _ = respond(&mut output, wire::ERROR, code.as_bytes());

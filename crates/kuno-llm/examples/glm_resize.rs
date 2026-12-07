@@ -61,9 +61,9 @@ fn main() {
             let (a0, t) = (avail(), std::time::Instant::now());
             // (In two steps: a parked model may be asked again.)
                 let want = gib.parse::<u64>().expect("GiB") << 30;
-                let half = p.give_ram(want / 2).expect("give");
+                let half = p.give_ram(&device, want / 2).expect("give");
                 eprintln!("give half: {} MiB, could give {} MiB more", half >> 20, p.ram_giveable() >> 20);
-                let given = half + p.give_ram(want.saturating_sub(half)).expect("give");
+                let given = half + p.give_ram(&device, want.saturating_sub(half)).expect("give");
             eprintln!("give: {} MiB in {:.2}s; available {} -> {} MiB; could give {} MiB more", given >> 20, t.elapsed().as_secs_f64(), a0, avail(), p.ram_giveable() >> 20);
             let t = std::time::Instant::now();
             m = Glm::unpark(&g, device.clone(), 4096, p).expect("unpark");

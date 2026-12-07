@@ -155,23 +155,25 @@ impl Parked {
     }
 
     /// Gives up at least `bytes` of host memory if it can (whole arena chunks: about a GiB
-    /// each), the least used experts first, left in the model file only; the most used ones,
-    /// half as many as the device held as loaded, always stay (an unpark finds them in
-    /// memory). The bytes given up.
-    pub fn give_ram(&mut self, bytes: u64) -> Result<u64> {
+    /// each; a bank's last chunk made anew at the size of the records it keeps), the least
+    /// used experts first, left in the model file only; the most used ones, half as many as
+    /// the device held as loaded, always stay (an unpark finds them in memory). The bytes
+    /// given up.
+    pub fn give_ram(&mut self, gpu: &kuno_image::engine::gpu::Gpu, bytes: u64) -> Result<u64> {
         let (plan, freed) = self.plan_ram(bytes);
-        for (b, (drops, chunks)) in self.banks.iter_mut().zip(plan) {
-            if chunks > 0 {
-                b.shed(&drops, chunks)?;
+        for (b, (drops, chunks, fit)) in self.banks.iter_mut().zip(plan) {
+            if chunks > 0 || fit {
+                b.shed(gpu, &drops, chunks, fit)?;
             }
         }
         Ok(freed)
     }
 
-    /// Per bank the experts to drop and the chunks that frees, and the bytes freed.
-    fn plan_ram(&self, bytes: u64) -> (Vec<(Vec<usize>, usize)>, u64) {
+    /// Per bank the experts to drop, the chunks that frees and whether its last chunk is
+    /// made anew to fit; and the bytes freed.
+    fn plan_ram(&self, bytes: u64) -> (Vec<(Vec<usize>, usize, bool)>, u64) {
         let nb = self.banks.len();
-        let mut plan: Vec<(Vec<usize>, usize)> = vec![(Vec::new(), 0); nb];
+        let mut plan: Vec<(Vec<usize>, usize, bool)> = vec![(Vec::new(), 0, false); nb];
         // (Every bank's experts count toward the most used kept, whether it can shed or not.)
         let mut held: Vec<(usize, usize)> = (0..nb)
             .flat_map(|i| {
@@ -183,12 +185,14 @@ impl Parked {
         let uses = |&(i, e): &(usize, usize)| self.banks[i].uses.get(e).copied().unwrap_or(0.0);
         held.sort_by(|a, b| uses(b).total_cmp(&uses(a)));
         let mut kept = 0u64;
-        let skip = held.iter().take_while(|&&(i, _)| {
-            let more = kept < self.loaded_bytes / 2;
-            kept += self.banks[i].record_bytes() as u64;
-            more
-        });
-        let skip = skip.count();
+        let skip = held
+            .iter()
+            .take_while(|&&(i, _)| {
+                let more = kept < self.loaded_bytes / 2;
+                kept += self.banks[i].record_bytes() as u64;
+                more
+            })
+            .count();
         // Per bank: its free slots, its chunks still kept, and the experts picked since the
         // last chunk it gave.
         let mut free: Vec<usize> = self.banks.iter().map(|b| b.free_hslots.len()).collect();
@@ -200,7 +204,20 @@ impl Parked {
                 break;
             }
             let b = &self.banks[i];
-            if chunks[i] <= 1 || !b.sheddable() || b.file.is_none() {
+            if !b.sheddable() || b.file.is_none() {
+                continue;
+            }
+            let rec = b.record_bytes() as u64;
+            if chunks[i] == 1 {
+                // The last chunk: made to fit, its free slots and each expert dropped given.
+                if !plan[i].2 {
+                    plan[i].2 = true;
+                    freed += (free[i] + pending[i].len()) as u64 * rec;
+                    plan[i].0.append(&mut pending[i]);
+                    free[i] = 0;
+                }
+                plan[i].0.push(e);
+                freed += rec;
                 continue;
             }
             pending[i].push(e);
@@ -211,7 +228,7 @@ impl Parked {
                 chunks[i] -= 1;
                 plan[i].0.append(&mut pending[i]);
                 plan[i].1 += 1;
-                freed += (last * b.record_bytes()) as u64;
+                freed += last as u64 * rec;
             }
         }
         (plan, freed)

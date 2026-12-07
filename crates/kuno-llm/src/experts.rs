@@ -520,7 +520,7 @@ impl Bank {
     /// `n` more host slots, empty (`free_hslots`), in new arena chunks: for experts dropped to
     /// the file whose host slots the device did not take back. Between requests only.
     pub fn add_host_slots(&mut self, gpu: &Gpu, n: usize) -> Result<()> {
-        if self.arena.is_empty() || self.per_chunk == 0 {
+        if self.arena.is_empty() || self.per_chunk == 0 || !self.plain.is_empty() {
             return Err("experts_not_resizable");
         }
         let rec = self.rec_words * 4;
@@ -546,14 +546,16 @@ impl Bank {
     /// Whether `shed` may take arena chunks: parked (no device copies), records in arena
     /// chunks.
     pub fn sheddable(&self) -> bool {
-        self.per_chunk > 0 && self.plain.is_empty() && self.arena.len() > 1 && self.capacity == 0 && self.extra == 0
+        self.per_chunk > 0 && self.plain.is_empty() && !self.arena.is_empty() && self.capacity == 0 && self.extra == 0
     }
 
     /// A parked bank gives up its last `chunks` arena chunks: `drops` (host experts) go to
     /// the file only, and the records left in those chunks move into free slots of the
-    /// chunks kept. `drops` must leave enough free slots (the caller counts them).
-    pub fn shed(&mut self, drops: &[usize], chunks: usize) -> Result<()> {
-        if !self.sheddable() || chunks >= self.arena.len() || self.file.is_none() {
+    /// chunks kept. `drops` must leave enough free slots (the caller counts them). `fit`:
+    /// then the one chunk kept is made anew at the size of the records it holds (at least
+    /// one: a bank keeps an arena).
+    pub fn shed(&mut self, gpu: &Gpu, drops: &[usize], chunks: usize, fit: bool) -> Result<()> {
+        if !self.sheddable() || chunks >= self.arena.len() || self.file.is_none() || (fit && self.arena.len() - chunks != 1) {
             return Err("experts_not_resizable");
         }
         if drops.iter().any(|&e| self.hslot.get(e).is_none_or(|&h| h == u32::MAX)) {
@@ -587,6 +589,23 @@ impl Bank {
         }
         self.free_hslots = empty;
         self.arena.truncate(keep);
+        if fit {
+            let live: Vec<usize> = (0..self.hslot.len()).filter(|&e| self.hslot[e] != u32::MAX).collect();
+            let chunk = gpu.mapped((live.len().max(1) * rec) as u64)?;
+            for (k, &e) in live.iter().enumerate() {
+                let (sc, sa) = self.host_slot_at(self.hslot[e] as usize);
+                // SAFETY: parked: nothing else reads or writes the arena; the new chunk is
+                // not yet shared.
+                unsafe {
+                    let src = self.arena[sc].bytes()[sa * 4..][..rec].as_ptr();
+                    let dst = chunk.bytes_mut()[k * rec..][..rec].as_mut_ptr();
+                    std::ptr::copy_nonoverlapping(src, dst, rec);
+                }
+                self.hslot[e] = k as u32;
+            }
+            self.free_hslots = if live.is_empty() { vec![0] } else { Vec::new() };
+            self.arena[0] = chunk;
+        }
         Ok(())
     }
 
