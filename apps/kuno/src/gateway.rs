@@ -821,8 +821,8 @@ impl Gateway {
             if !view.free(&device) {
                 return Attempt::Wait(lanes);
             }
-            // (The host memory it gave up parked, it wants back.)
-            let ram = self.native(native).ram_given();
+            // (The host memory it gave up parked that it needs back to run.)
+            let ram = self.native(native).ram_needed();
             let need = crate::scheduler::Need { unit, device: device.clone(), footprint: Some(crate::scheduler::Footprint { ram, ..footprint }) };
             return match crate::scheduler::plan(&need, &residents, &self.free_now().await) {
                 Plan::Wait => Attempt::Wait(lanes),
@@ -937,7 +937,14 @@ impl Gateway {
                     // (A worker that gives less is marked rigid: the next round stops it.)
                     for a in asks {
                         if let Some((_, Stop::Native(n))) = residents.iter().find(|(r, _)| r.unit == a.unit) {
-                            let freed = self.native(*n).free_device(a.vram, a.ram).await?;
+                            let freed = match self.native(*n).free_device(a.vram, a.ram).await {
+                                Ok(f) => f,
+                                Err(code) => {
+                                    // (Its worker is gone: the next round plans without it.)
+                                    eprintln!("kuno: native_shrink_failed unit={} for={} code={code}", a.unit, need.unit);
+                                    continue;
+                                }
+                            };
                             eprintln!(
                                 "kuno: native_shrink unit={} for={} asked_mib={} freed_mib={} asked_ram_mib={} freed_ram_mib={} parked={}",
                                 a.unit,

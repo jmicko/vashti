@@ -694,8 +694,9 @@ pub struct Runtime {
     /// Its worker gave up the whole device (its experts kept in host memory): its next
     /// request needs the device's room as a load would.
     parked: AtomicBool,
-    /// Parked: host memory it gave up (it wants it back), and how much more it could.
-    ram_given: AtomicU64,
+    /// Parked: host memory it must have back before it runs, and how much more it could
+    /// give up.
+    ram_needed: AtomicU64,
     ram_left: AtomicU64,
 }
 impl Runtime {
@@ -775,9 +776,10 @@ impl Runtime {
             measured
         }
     }
-    /// Parked: the host memory it gave up since (its next request wants it back).
-    pub fn ram_given(&self) -> u64 {
-        if self.parked() { self.ram_given.load(Ordering::Acquire) } else { 0 }
+    /// Parked: the host memory its next request needs back (experts it gave up that its
+    /// engine cannot compute from the model file).
+    pub fn ram_needed(&self) -> u64 {
+        if self.parked() { self.ram_needed.load(Ordering::Acquire) } else { 0 }
     }
     /// Asks an idle worker to free `bytes` of device memory and `ram` of host memory without
     /// unloading (the least used experts leave the device; for host memory it parks and
@@ -794,7 +796,7 @@ impl Runtime {
             Ok(freed) => {
                 if freed.parked {
                     self.parked.store(true, Ordering::Release);
-                    self.ram_given.fetch_add(freed.ram, Ordering::AcqRel);
+                    self.ram_needed.store(freed.ram_needed, Ordering::Release);
                     self.ram_left.store(freed.ram_left, Ordering::Release);
                 }
                 self.shrunk.fetch_add(freed.vram, Ordering::AcqRel);
@@ -862,7 +864,7 @@ impl Runtime {
         self.shrunk.store(0, Ordering::Release);
         self.rigid.store(false, Ordering::Release);
         self.parked.store(false, Ordering::Release);
-        self.ram_given.store(0, Ordering::Release);
+        self.ram_needed.store(0, Ordering::Release);
         self.ram_left.store(0, Ordering::Release);
         struct Ended<'a>(&'a std::sync::Mutex<Option<Instant>>);
         impl Drop for Ended<'_> {
@@ -1330,6 +1332,8 @@ pub struct Freed {
     pub parked: bool,
     /// Device bytes its experts alone gave up (before it parked).
     pub experts: u64,
+    /// Host bytes it must have back before it runs again.
+    pub ram_needed: u64,
 }
 
 /// Asks an idle worker to free `bytes` of GPU memory (its engine keeps the model loaded) and
@@ -1357,12 +1361,13 @@ pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64, ram: u64) -> Re
     let (kind, reply) = read_response(&mut worker.output).await?;
     let word = |k: usize| u64::from_le_bytes(reply[k * 8..k * 8 + 8].try_into().unwrap());
     match kind {
-        wire::FREED | wire::PARKED if matches!(reply.len(), 8 | 24 | 32) => Ok(Freed {
+        wire::FREED | wire::PARKED if matches!(reply.len(), 8 | 24 | 32 | 40) => Ok(Freed {
             vram: word(0),
             ram: if reply.len() >= 24 { word(1) } else { 0 },
             ram_left: if reply.len() >= 24 { word(2) } else { 0 },
             parked: kind == wire::PARKED,
-            experts: if reply.len() == 32 { word(3) } else { word(0) },
+            experts: if reply.len() >= 32 { word(3) } else { word(0) },
+            ram_needed: if reply.len() >= 40 { word(4) } else if reply.len() >= 24 { word(1) } else { 0 },
         }),
         wire::REJECTED => Ok(Freed::default()),
         wire::ERROR => Err(worker_error(&reply)),

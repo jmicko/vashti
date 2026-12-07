@@ -339,6 +339,7 @@ pub fn run_worker() -> Result<(), &'static str> {
             }
             let mut given = 0u64;
             let mut left = 0u64;
+            let mut needed = 0u64;
             if let Some(p) = parked.as_mut() {
                 if ram > 0 {
                     match p.give_ram(ram) {
@@ -350,10 +351,11 @@ pub fn run_worker() -> Result<(), &'static str> {
                     }
                 }
                 left = p.ram_giveable();
+                needed = p.ram_needed();
             }
             let kind = if parked.is_some() { wire::PARKED } else { wire::FREED };
-            let mut reply = [0u8; 32];
-            for (k, v) in [vram, given, left, experts].into_iter().enumerate() {
+            let mut reply = [0u8; 40];
+            for (k, v) in [vram, given, left, experts, needed].into_iter().enumerate() {
                 reply[k * 8..k * 8 + 8].copy_from_slice(&v.to_le_bytes());
             }
             respond(&mut output, kind, &reply)?;

@@ -1080,6 +1080,7 @@ impl<'g> Glm<'g> {
             banks: std::mem::take(&mut self.banks),
             draft: self.mtp.take().map(|m| m.bank),
             loaded_bytes: self.loaded_bytes,
+            computes_from_file: true,
         })
     }
 

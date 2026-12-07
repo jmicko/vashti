@@ -3081,7 +3081,7 @@ impl crate::model::Model for Qwen4Exp<'_> {
                 let _ = b.map_file(m.g, &n);
             }
         }
-        Ok(crate::model::Parked { arch: "qwen4exp".into(), banks: std::mem::take(&mut m.banks), draft: None, loaded_bytes: m.loaded_bytes })
+        Ok(crate::model::Parked { arch: "qwen4exp".into(), banks: std::mem::take(&mut m.banks), draft: None, loaded_bytes: m.loaded_bytes, computes_from_file: false })
     }
     fn candidates(&self) -> Result<Vec<(u32, f32)>> {
         Qwen4Exp::candidates(self)

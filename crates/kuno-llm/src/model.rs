@@ -134,6 +134,9 @@ pub struct Parked {
     pub banks: Vec<crate::experts::Bank>,
     pub draft: Option<crate::experts::Bank>,
     pub loaded_bytes: u64,
+    /// Its engine computes experts left in the model file from the file (and reads them
+    /// back as host memory allows); else it reads them all back before it runs.
+    pub computes_from_file: bool,
 }
 
 impl Parked {
@@ -142,10 +145,19 @@ impl Parked {
         self.plan_ram(u64::MAX).1
     }
 
+    /// Host bytes it must have back before it runs again (experts it gave up that its
+    /// engine cannot compute from the file).
+    pub fn ram_needed(&self) -> u64 {
+        if self.computes_from_file {
+            return 0;
+        }
+        self.banks.iter().map(|b| (b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len()) * b.record_bytes()) as u64).sum()
+    }
+
     /// Gives up at least `bytes` of host memory if it can (whole arena chunks: about a GiB
-    /// each), the least used experts first, left in the model file only; the most used ones
-    /// the device held as loaded always stay (an unpark finds them in memory). The bytes
-    /// given up.
+    /// each), the least used experts first, left in the model file only; the most used ones,
+    /// half as many as the device held as loaded, always stay (an unpark finds them in
+    /// memory). The bytes given up.
     pub fn give_ram(&mut self, bytes: u64) -> Result<u64> {
         let (plan, freed) = self.plan_ram(bytes);
         for (b, (drops, chunks)) in self.banks.iter_mut().zip(plan) {
@@ -172,7 +184,7 @@ impl Parked {
         held.sort_by(|a, b| uses(b).total_cmp(&uses(a)));
         let mut kept = 0u64;
         let skip = held.iter().take_while(|&&(i, _)| {
-            let more = kept < self.loaded_bytes;
+            let more = kept < self.loaded_bytes / 2;
             kept += self.banks[i].record_bytes() as u64;
             more
         });
