@@ -301,6 +301,8 @@ pub fn run_worker() -> Result<(), &'static str> {
         if let Some(bytes) = request.free {
             let ram = request.free_ram.unwrap_or(0);
             let mut vram = 0u64;
+            // (What its experts alone gave, before any park: the least it runs with.)
+            let mut experts = 0u64;
             if let Some(live) = engine.as_mut() {
                 let before = device.as_ref().and_then(|d| d.free_memory());
                 let freed = match live.free_device(bytes) {
@@ -312,6 +314,7 @@ pub fn run_worker() -> Result<(), &'static str> {
                     }
                 };
                 vram = freed.unwrap_or(0);
+                experts = vram;
                 if (freed.is_none_or(|f| f < bytes) || ram > 0) && live.parkable() {
                     let Some(e) = engine.take() else { continue };
                     match e.park() {
@@ -349,8 +352,8 @@ pub fn run_worker() -> Result<(), &'static str> {
                 left = p.ram_giveable();
             }
             let kind = if parked.is_some() { wire::PARKED } else { wire::FREED };
-            let mut reply = [0u8; 24];
-            for (k, v) in [vram, given, left].into_iter().enumerate() {
+            let mut reply = [0u8; 32];
+            for (k, v) in [vram, given, left, experts].into_iter().enumerate() {
                 reply[k * 8..k * 8 + 8].copy_from_slice(&v.to_le_bytes());
             }
             respond(&mut output, kind, &reply)?;

@@ -174,6 +174,10 @@ pub struct Run {
     /// the model file; the most used, as many as its GPU held, kept).
     #[serde(default)]
     pub ram_freeable_bytes: Option<u64>,
+    /// MoE models: the GPU memory it runs with when its experts give up all they can (it
+    /// sizes its expert cache from the room it finds: it loads in less than `vram_bytes`).
+    #[serde(default)]
+    pub min_vram_bytes: Option<u64>,
     #[serde(default)]
     pub shrink_s: Option<f64>,
     #[serde(default)]
@@ -259,6 +263,7 @@ pub fn too_large(target: &Target, device: &Device, expert_mib: Option<u64>, fixe
         output_correct: None,
         freeable_bytes: None,
         ram_freeable_bytes: None,
+        min_vram_bytes: None,
         shrink_s: None,
         regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -434,6 +439,7 @@ pub async fn measure(target: &Target, device: &str, expert_mib: Option<u64>, col
         output_correct: None,
         freeable_bytes: None,
         ram_freeable_bytes: None,
+        min_vram_bytes: None,
         shrink_s: None,
         regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -485,6 +491,7 @@ async fn measure_into(run: &mut Run, target: &Target, files: &[PathBuf], device:
             if freed.vram > 0 {
                 run.freeable_bytes = Some(freed.vram);
                 run.ram_freeable_bytes = Some(freed.ram_left).filter(|_| freed.parked);
+                run.min_vram_bytes = run.vram_bytes.map(|v| v.saturating_sub(freed.experts)).filter(|_| freed.experts > 0);
                 run.shrink_s = Some(started.elapsed().as_secs_f64());
                 let started = Instant::now();
                 let reply = generate(&mut worker, &first).await?;
@@ -544,6 +551,7 @@ pub async fn measure_image(
         output_correct: None,
         freeable_bytes: None,
         ram_freeable_bytes: None,
+        min_vram_bytes: None,
         shrink_s: None,
         regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -636,6 +644,7 @@ pub async fn measure_audio(models: &Path, device: &str) -> Vec<Run> {
         output_correct: None,
         freeable_bytes: None,
         ram_freeable_bytes: None,
+        min_vram_bytes: None,
         shrink_s: None,
         regrow_reply_s: None,
         measured_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -762,6 +771,7 @@ mod tests {
             output_correct: None,
             freeable_bytes: None,
             ram_freeable_bytes: None,
+            min_vram_bytes: None,
             shrink_s: None,
             regrow_reply_s: None,
             measured_unix: 0,

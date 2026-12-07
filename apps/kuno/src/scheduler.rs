@@ -14,6 +14,9 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Footprint {
     pub vram: u64,
+    /// The least GPU memory it loads in (MoE models size their expert cache from the room
+    /// they find, slower in less); `vram` for others.
+    pub min_vram: u64,
     pub ram: u64,
     /// Seconds from start to a first reply, with its files in the page cache.
     pub load_s: f64,
@@ -124,7 +127,9 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
         // What they free is unknown: ask again with fresh numbers.
         return settle(evict, busy_in_way);
     }
-    if vram_short == 0 && ram_short == 0 {
+    // (A model that sizes its expert cache from the room it finds loads in less.)
+    let flex = want.vram.saturating_sub(want.min_vram);
+    if vram_short <= flex && ram_short == 0 {
         return Plan::Load;
     }
     // Residents that can give up memory and stay loaded do, when that covers the shortfall:
@@ -152,7 +157,7 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
     if ram_left == 0 && vram_left > 0 {
         let mut give: Vec<&Resident> =
             residents.iter().filter(|r| same_device(r) && !r.busy && r.shrinkable > 0 && !asks.iter().any(|a| a.unit == r.unit)).collect();
-        if give.iter().map(|r| r.shrinkable).sum::<u64>() >= vram_left {
+        if give.iter().map(|r| r.shrinkable).sum::<u64>() + flex >= vram_left {
             give.sort_by(|a, b| value(a).total_cmp(&value(b)));
             for r in give {
                 if vram_left == 0 {
@@ -164,8 +169,8 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
             }
         }
     }
-    if ram_left == 0 && vram_left == 0 {
-        return Plan::Shrink(asks);
+    if ram_left == 0 && vram_left <= flex {
+        return if asks.is_empty() { Plan::Load } else { Plan::Shrink(asks) };
     }
     // The cheapest to lose first: long idle and quick to load again.
     let mut candidates: Vec<&Resident> = residents
@@ -227,7 +232,7 @@ mod tests {
     const RTX: &str = "0000:04:00.0";
 
     fn fp(vram_gb: f64, ram_gb: f64, load_s: f64) -> Option<Footprint> {
-        Some(Footprint { vram: (vram_gb * GB as f64) as u64, ram: (ram_gb * GB as f64) as u64, load_s })
+        Some(Footprint { vram: (vram_gb * GB as f64) as u64, min_vram: (vram_gb * GB as f64) as u64, ram: (ram_gb * GB as f64) as u64, load_s })
     }
     fn res(unit: &str, device: &str, footprint: Option<Footprint>, idle_s: f64) -> Resident {
         Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0 }
@@ -353,6 +358,29 @@ mod tests {
         q.ram_shrinkable = 40 * GB;
         let back = need("text:glm", B70, Some(Footprint { ram: 20 * GB, ..fp(30.8, 92.0, 64.0).unwrap() }));
         assert_eq!(plan(&back, &[q], &free(33.0, 12.0, 5.0)), Plan::Shrink(vec![Ask { unit: "text:qwen4".into(), vram: 0, ram: 20 * GB + RAM_MARGIN - 5 * GB }]));
+    }
+
+    #[test]
+    fn a_model_that_sizes_its_experts_to_the_room_loads_in_less() {
+        // Qwen4 measured at 30 GB with the defaults, 13 with no experts on the GPU. GLM
+        // parks (28 GB) and gives RAM: Qwen4 then loads in the 29 GB free, GLM stays.
+        let mut glm = res("text:glm", B70, fp(30.8, 92.0, 64.0), 30.0);
+        glm.shrinkable = 28 * GB;
+        glm.ram_shrinkable = 45 * GB;
+        let mut q = fp(30.4, 60.0, 57.0).unwrap();
+        q.min_vram = 13 * GB;
+        let qwen = need("text:qwen4", B70, Some(q));
+        let ram_short = q.ram + RAM_MARGIN - 18 * GB;
+        assert_eq!(plan(&qwen, &[glm.clone()], &free(1.0, 12.0, 18.0)), Plan::Shrink(vec![Ask { unit: "text:glm".into(), vram: 28 * GB, ram: ram_short }]));
+        // Then: parked, its RAM given. Qwen4 loads.
+        glm.parked = true;
+        glm.shrinkable = 0;
+        assert_eq!(plan(&qwen, &[glm.clone()], &free(29.0, 12.0, 64.0)), Plan::Load);
+        // A model that cannot load in less: GLM unloads instead.
+        glm.parked = false;
+        glm.shrinkable = 28 * GB;
+        let rigid = need("text:dense", B70, fp(30.0, 2.0, 20.0));
+        assert_eq!(plan(&rigid, &[glm], &free(1.0, 12.0, 64.0)), Plan::Evict(vec!["text:glm".into()]));
     }
 
     #[test]

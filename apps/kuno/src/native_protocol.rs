@@ -30,8 +30,9 @@ pub const CLOSED: u8 = 4;
 pub const READY: u8 = 5;
 /// Rejected before model execution; the retained worker remains clean and usable.
 pub const REJECTED: u8 = 6;
-/// The bytes a FLAG_FREE request freed: device, host, and host the model could still give
-/// up (three u64; older workers: the device's only).
+/// The bytes a FLAG_FREE request freed: device, host, host the model could still give up,
+/// and the device's freed by its experts alone, before it parked (four u64; older workers:
+/// the device's only, or the first three).
 pub const FREED: u8 = 7;
 /// As FREED, and the model parked: it gave up its whole device (asked for more than its
 /// experts hold) and keeps them in host memory; its next request takes the device again.

@@ -447,8 +447,25 @@ fn measured(store: &crate::benchmark::Store, model: &str, device: &str, launch: 
             && r.output_correct != Some(false)
             && fingerprint.as_ref().is_none_or(|f| *f == r.model_fingerprint)
     })?;
+    let vram = run.vram_bytes?;
+    // (The least it loads in: measured as its experts gave up all they could, else with no
+    // experts on the GPU, run correct, of the same files.)
+    let bare = store
+        .runs
+        .iter()
+        .find(|r| {
+            r.model == model
+                && r.device.eq_ignore_ascii_case(device)
+                && r.expert_mib == Some(0)
+                && r.outcome == "ok"
+                && r.output_correct == Some(true)
+                && fingerprint.as_ref().is_none_or(|f| *f == r.model_fingerprint)
+        })
+        .and_then(|r| r.vram_bytes);
+    let min_vram = [run.min_vram_bytes, bare].into_iter().flatten().min().unwrap_or(vram).min(vram);
     Some(crate::scheduler::Footprint {
-        vram: run.vram_bytes?,
+        vram,
+        min_vram,
         ram: run.ram_bytes.unwrap_or(0),
         load_s: run.load_warm_s.or(run.load_cold_s).unwrap_or(30.0),
     })

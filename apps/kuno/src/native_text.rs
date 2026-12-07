@@ -1328,6 +1328,8 @@ pub struct Freed {
     pub ram_left: u64,
     /// Gave up the whole device (its experts kept in host memory).
     pub parked: bool,
+    /// Device bytes its experts alone gave up (before it parked).
+    pub experts: u64,
 }
 
 /// Asks an idle worker to free `bytes` of GPU memory (its engine keeps the model loaded) and
@@ -1355,11 +1357,12 @@ pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64, ram: u64) -> Re
     let (kind, reply) = read_response(&mut worker.output).await?;
     let word = |k: usize| u64::from_le_bytes(reply[k * 8..k * 8 + 8].try_into().unwrap());
     match kind {
-        wire::FREED | wire::PARKED if reply.len() == 8 || reply.len() == 24 => Ok(Freed {
+        wire::FREED | wire::PARKED if matches!(reply.len(), 8 | 24 | 32) => Ok(Freed {
             vram: word(0),
-            ram: if reply.len() == 24 { word(1) } else { 0 },
-            ram_left: if reply.len() == 24 { word(2) } else { 0 },
+            ram: if reply.len() >= 24 { word(1) } else { 0 },
+            ram_left: if reply.len() >= 24 { word(2) } else { 0 },
             parked: kind == wire::PARKED,
+            experts: if reply.len() == 32 { word(3) } else { word(0) },
         }),
         wire::REJECTED => Ok(Freed::default()),
         wire::ERROR => Err(worker_error(&reply)),
