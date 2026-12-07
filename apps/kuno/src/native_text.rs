@@ -694,11 +694,8 @@ pub struct Runtime {
     /// Its worker gave up the whole device (its experts kept in host memory): its next
     /// request needs the device's room as a load would.
     parked: AtomicBool,
-    /// Parked: host memory it must have back before it runs, all it gave up (it runs
-    /// faster with it back), and how much more it could give up.
+    /// Parked: host memory it must have back before it runs.
     ram_needed: AtomicU64,
-    ram_given: AtomicU64,
-    ram_left: AtomicU64,
 }
 impl Runtime {
     /// The GPU its worker runs on (when it has one).
@@ -764,27 +761,10 @@ impl Runtime {
         }
         measured.saturating_sub(self.shrunk.load(Ordering::Acquire))
     }
-    /// How much host memory it may give up now: parked, what its worker said; else
-    /// `measured` (its benchmark's figure: it parks first), unless it gives up nothing now.
-    pub fn ram_shrinkable(&self, measured: u64) -> u64 {
-        if !self.resident() {
-            0
-        } else if self.parked() {
-            self.ram_left.load(Ordering::Acquire)
-        } else if self.rigid.load(Ordering::Acquire) {
-            0
-        } else {
-            measured
-        }
-    }
     /// Parked: the host memory its next request needs back (experts it gave up that its
     /// engine cannot compute from the model file).
     pub fn ram_needed(&self) -> u64 {
         if self.parked() { self.ram_needed.load(Ordering::Acquire) } else { 0 }
-    }
-    /// Parked: all the host memory it gave up (what it needs, and what makes it faster).
-    pub fn ram_given(&self) -> u64 {
-        if self.parked() { self.ram_given.load(Ordering::Acquire) } else { 0 }
     }
     /// Asks an idle worker to free `bytes` of device memory and `ram` of host memory without
     /// unloading (the least used experts leave the device; for host memory it parks and
@@ -802,8 +782,6 @@ impl Runtime {
                 if freed.parked {
                     self.parked.store(true, Ordering::Release);
                     self.ram_needed.store(freed.ram_needed, Ordering::Release);
-                    self.ram_given.fetch_add(freed.ram, Ordering::AcqRel);
-                    self.ram_left.store(freed.ram_left, Ordering::Release);
                 }
                 self.shrunk.fetch_add(freed.vram, Ordering::AcqRel);
                 if freed.vram < bytes || (freed.ram < ram && !freed.parked) {
@@ -871,8 +849,6 @@ impl Runtime {
         self.rigid.store(false, Ordering::Release);
         self.parked.store(false, Ordering::Release);
         self.ram_needed.store(0, Ordering::Release);
-        self.ram_given.store(0, Ordering::Release);
-        self.ram_left.store(0, Ordering::Release);
         struct Ended<'a>(&'a std::sync::Mutex<Option<Instant>>);
         impl Drop for Ended<'_> {
             fn drop(&mut self) {

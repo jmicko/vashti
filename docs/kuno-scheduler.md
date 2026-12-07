@@ -457,6 +457,14 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    resident, Qwen4, GLM, Qwen4): nothing unloads; GLM gave 56 GB and Qwen4 51 GB; but each
    switch re-reads ~50 GB from disk (first replies 60-77 s, like reloads), and GLM decodes
    at 3.5 tok/s until its restore (which waits while it replies) finishes.
+   Policy (2026-12-06, measured): the scheduler does not ask for RAM this way; a model
+   short of host memory unloads the other. 16 mixed requests (short and long prompts and
+   answers) alternating GLM and Qwen4, twice per policy, total output tokens over total
+   time from send to last token: unloading 3.21 tok/s (1827 s, longest wait 105 s);
+   keeping both with RAM given back to the returning model 2.31 (2535 s, 254 s); keeping
+   both without 2.75 (2123 s, 256 s). A GLM computing dropped experts from the file took
+   190-250 s on a 2.4k-token prompt (77 s reloaded). Workers keep the ability (FLAG_FREE_RAM)
+   and benchmarks still record ram_freeable_bytes, should a pairing make it worth it.
 6. **Images on the 3060:** upload verification in the image engine first, then the
    streamed-weights placement; pausing images and video between steps.
 7. Coordination entry and Vashti integration (Codex), then install.

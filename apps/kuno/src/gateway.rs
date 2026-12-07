@@ -497,24 +497,6 @@ fn shrink(store: &crate::benchmark::Store, model: &str, device: &str, launch: Op
     Some(full.vram_bytes?.saturating_sub(least)).filter(|&b| b > 0)
 }
 
-/// The host memory a model can give up parked, as its benchmark measured it.
-fn ram_shrink(store: &crate::benchmark::Store, model: &str, device: &str, launch: Option<&crate::native_text::Launch>) -> Option<u64> {
-    let fingerprint = launch.map(|l| crate::benchmark::fingerprint(&crate::benchmark::files(l)));
-    store
-        .runs
-        .iter()
-        .find(|r| {
-            r.model == model
-                && r.device.eq_ignore_ascii_case(device)
-                && r.expert_mib.is_none()
-                && r.outcome == "ok"
-                && r.output_correct == Some(true)
-                && fingerprint.as_ref().is_none_or(|f| *f == r.model_fingerprint)
-        })?
-        .ram_freeable_bytes
-        .filter(|&b| b > 0)
-}
-
 /// Free memory now: each GPU's (as its driver reports it) and the host's available RAM.
 async fn live_free() -> crate::scheduler::Free {
     let vram = crate::resources::hardware()
@@ -739,7 +721,12 @@ impl Gateway {
             };
             let device = runtime.device().unwrap_or(configured);
             let shrinkable = shrink(store, &model, &device, Some(&launch)).map_or(0, |b| runtime.shrinkable(b));
-            let ram_shrinkable = ram_shrink(store, &model, &device, Some(&launch)).map_or(0, |b| runtime.ram_shrinkable(b));
+            // No model gives up host memory for another: measured (2026-12-06, GLM 5.3 Flash and
+            // Qwen4 35B taking turns, mixed prompt and answer lengths), unloading the other model
+            // served requests sooner overall than keeping both with fewer experts in RAM: a model
+            // computing from the file is slow on long prompts and slow to answer. (Workers can still
+            // give it, and the benchmark measures `ram_freeable_bytes`, if that changes.)
+            let ram_shrinkable = 0;
             out.push((
                 crate::scheduler::Resident {
                     unit,
@@ -821,18 +808,10 @@ impl Gateway {
             if !view.free(&device) {
                 return Attempt::Wait(lanes);
             }
-            // (The host memory it gave up parked that it needs back to run; and all it gave up
-            // when others can give that without unloading: it runs faster with it.)
+            // (The host memory it gave up parked that it needs back to run.)
             let runtime = self.native(native);
             let free = self.free_now().await;
-            let mut need = crate::scheduler::Need { unit, device: device.clone(), footprint: Some(crate::scheduler::Footprint { ram: runtime.ram_needed(), ..footprint }) };
-            // (As much of it as the others can give: what is free and what they can give up.)
-            let giveable: u64 = residents.iter().filter(|r| r.unit != need.unit && !r.busy).map(|r| r.ram_shrinkable).sum();
-            let soft = runtime.ram_given().min((free.ram + giveable).saturating_sub(crate::scheduler::RAM_MARGIN));
-            let all = crate::scheduler::Need { footprint: Some(crate::scheduler::Footprint { ram: soft.max(runtime.ram_needed()), ..footprint }), ..need.clone() };
-            if all.footprint != need.footprint && matches!(crate::scheduler::plan(&all, &residents, &free), Plan::Shrink(_) | Plan::Load) {
-                need = all;
-            }
+            let need = crate::scheduler::Need { unit, device: device.clone(), footprint: Some(crate::scheduler::Footprint { ram: runtime.ram_needed(), ..footprint }) };
             return match crate::scheduler::plan(&need, &residents, &free) {
                 Plan::Wait => Attempt::Wait(lanes),
                 Plan::Evict(units) => {
@@ -2077,6 +2056,11 @@ async fn resume(State(gateway): State<Arc<Gateway>>) -> Json<Status> {
 }
 
 pub fn error(status: StatusCode, code: &'static str) -> Response {
+    // (Server-side failures leave their code in the log, nothing of the request: a fixed
+    // string, so one that happens once can be traced afterward.)
+    if status.is_server_error() {
+        eprintln!("kuno: request_failed status={} code={code}", status.as_u16());
+    }
     (status, Json(serde_json::json!({"error": code}))).into_response()
 }
 
