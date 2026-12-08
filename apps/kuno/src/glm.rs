@@ -39,6 +39,11 @@ pub struct Config {
     /// The vision encoder (mmproj GGUF), for pictures; none: text only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmproj: Option<PathBuf>,
+    /// Also offer `<model>-funky`: the same loaded model, not exact: an expert its CPU would
+    /// compute is left out when its weight is below this share of the token's chosen
+    /// weights (faster, somewhat different text). None: not offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funky: Option<f32>,
 }
 
 impl Config {
@@ -53,6 +58,7 @@ impl Config {
             || self.pci_address.len() != 12
             || !(2048..=wire::MAX_CONTEXT).contains(&self.context)
             || self.mmproj.as_ref().is_some_and(|p| !p.is_absolute())
+            || self.funky.is_some_and(|s| !(s > 0.0 && s <= 1.0) || self.model.len() > 122)
         {
             return Err("glm_configuration_invalid");
         }
@@ -98,6 +104,27 @@ impl Config {
         }
         let digest = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         (size, digest)
+    }
+
+    /// The funky name, when offered.
+    pub fn funky_name(&self) -> Option<String> {
+        self.funky.map(|_| format!("{}-funky", self.model))
+    }
+
+    /// The skip a request for `name` runs with (0: the exact model).
+    pub fn skip_for(&self, name: &str) -> f32 {
+        match self.funky {
+            Some(s) if self.funky_name().as_deref() == Some(name) => s,
+            _ => 0.0,
+        }
+    }
+
+    /// The catalog entry of `name` (the model's or its funky name).
+    pub fn metadata_as(&self, name: &str) -> Value {
+        let mut v = self.metadata();
+        v["name"] = name.into();
+        v["model"] = name.into();
+        v
     }
 
     pub fn metadata(&self) -> Value {

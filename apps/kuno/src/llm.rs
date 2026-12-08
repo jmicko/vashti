@@ -516,6 +516,11 @@ fn serve(
     // Per position a key: its token, or for a picture's position the picture's hash and the
     // position within it (the same tokens with another picture are another sequence).
     let keys = position_keys(&tokens, pad, &images);
+    // (State computed with another skip is never reused: exact replies stay exact.)
+    if engine.set_skip(request.skip) {
+        saved.clear();
+        saved.live.clear();
+    }
     let live = saved.live.clone();
     let mut used = None;
     let from = if !live.is_empty() && keys.len() > live.len() && keys.starts_with(&live) && engine.sequence().len() == live.len() {

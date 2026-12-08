@@ -43,7 +43,14 @@ pub trait Model {
     }
     /// The share of drafts recently accepted under which a step drafts only one ahead (a
     /// rejected later draft costs more than it saves), or None: always all.
-    fn draft_threshold(&self) -> Option<f32> {
+    /// Leaves out light experts its CPU would compute (`skip`: their share of a token's chosen
+    /// weight; 0 = exact). Whether that changed what it computes (its caches then don't hold
+    /// for the new setting). Models without host experts compute exactly anyway.
+    fn set_skip(&mut self, skip: f32) -> bool {
+        let _ = skip;
+        false
+    }
+        fn draft_threshold(&self) -> Option<f32> {
         None
     }
     /// Drafts a step takes at most (0: no draft block loaded).

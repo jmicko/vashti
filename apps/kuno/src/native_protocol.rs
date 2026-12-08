@@ -19,6 +19,10 @@ pub const FLAG_FREE: u32 = 4;
 /// With FLAG_FREE: host memory to give up as well (a second u64 follows): the model parks
 /// and drops its least used experts to the file (it keeps the ones its device held).
 pub const FLAG_FREE_RAM: u32 = 8;
+/// Not exact: an f32 follows (after any FLAG_FREE values): the share of a token's chosen
+/// expert weight below which an expert its CPU would compute is left out (GLM; a model
+/// without host experts ignores it). A "funky" model name asks for it.
+pub const FLAG_SKIP: u32 = 16;
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const RESPONSE_MAGIC: &[u8; 4] = b"KNR2";
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
@@ -61,6 +65,8 @@ pub struct Generate {
     pub free: Option<u64>,
     /// Host bytes to free as well (`FLAG_FREE_RAM`, with `free`).
     pub free_ram: Option<u64>,
+    /// Light host experts left out (`FLAG_SKIP`; 0 = exact).
+    pub skip: f32,
 }
 impl Drop for Generate {
     fn drop(&mut self) {
@@ -81,7 +87,10 @@ impl Generate {
         if !(512..=MAX_CONTEXT).contains(&self.context) {
             return Err(bad());
         }
-        if self.free.is_some() && (!self.prompt.is_empty() || self.continuation || !self.images.is_empty()) {
+        if !self.skip.is_finite() || !(0.0..=1.0).contains(&self.skip) {
+            return Err(bad());
+        }
+        if self.free.is_some() && (!self.prompt.is_empty() || self.continuation || !self.images.is_empty() || self.skip > 0.0) {
             return Err(bad());
         }
         if self.prompt.is_empty()
@@ -116,12 +125,13 @@ impl Generate {
     pub fn header(&self) -> io::Result<Zeroizing<Vec<u8>>> {
         let raw = self.controls()?;
         let mut out = Zeroizing::new(Vec::with_capacity(4 + CONTROL_BYTES + 4));
-        if self.continuation || !self.images.is_empty() || self.free.is_some() {
+        if self.continuation || !self.images.is_empty() || self.free.is_some() || self.skip > 0.0 {
             let ram = self.free.is_some() && self.free_ram.is_some();
             let flags = if self.continuation { FLAG_CONTINUATION } else { 0 }
                 | if self.images.is_empty() { 0 } else { FLAG_IMAGES }
                 | if self.free.is_some() { FLAG_FREE } else { 0 }
-                | if ram { FLAG_FREE_RAM } else { 0 };
+                | if ram { FLAG_FREE_RAM } else { 0 }
+                | if self.skip > 0.0 { FLAG_SKIP } else { 0 };
             out.extend_from_slice(REQUEST_MAGIC_FLAGS);
             out.extend_from_slice(&*raw);
             out.extend_from_slice(&flags.to_le_bytes());
@@ -130,6 +140,9 @@ impl Generate {
                 if let (true, Some(ram)) = (ram, self.free_ram) {
                     out.extend_from_slice(&ram.to_le_bytes());
                 }
+            }
+            if self.skip > 0.0 {
+                out.extend_from_slice(&self.skip.to_le_bytes());
             }
             if !self.images.is_empty() {
                 out.extend_from_slice(&(self.images.len() as u32).to_le_bytes());
@@ -191,12 +204,13 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
         images: Vec::new(),
         free: None,
         free_ram: None,
+        skip: 0.0,
     };
     if flags {
         let mut word = [0u8; 4];
         reader.read_exact(&mut word)?;
         let bits = u32::from_le_bytes(word);
-        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES | FLAG_FREE | FLAG_FREE_RAM) != 0 || (bits & FLAG_FREE_RAM != 0 && bits & FLAG_FREE == 0) {
+        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES | FLAG_FREE | FLAG_FREE_RAM | FLAG_SKIP) != 0 || (bits & FLAG_FREE_RAM != 0 && bits & FLAG_FREE == 0) {
             return Err(bad());
         }
         request.continuation = bits & FLAG_CONTINUATION != 0;
@@ -207,6 +221,13 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
             if bits & FLAG_FREE_RAM != 0 {
                 reader.read_exact(&mut long)?;
                 request.free_ram = Some(u64::from_le_bytes(long));
+            }
+        }
+        if bits & FLAG_SKIP != 0 {
+            reader.read_exact(&mut word)?;
+            request.skip = f32::from_le_bytes(word);
+            if request.skip <= 0.0 {
+                return Err(bad());
             }
         }
         if bits & FLAG_IMAGES != 0 {
@@ -272,6 +293,7 @@ mod tests {
             images: Vec::new(),
             free: None,
             free_ram: None,
+            skip: 0.0,
         }
     }
     #[test]
@@ -286,6 +308,22 @@ mod tests {
         assert_eq!(back.images.len(), 2);
         assert_eq!(&back.images[1][..], &[9; 10][..]);
         assert_eq!(&back.prompt[..], &r.prompt[..]);
+    }
+    #[test]
+    fn skip_round_trips_with_pictures_and_refuses_bad_values() {
+        let mut r = request();
+        r.skip = 0.1;
+        r.images = vec![Zeroizing::new(vec![7; 5])];
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, &r).unwrap();
+        let back = read_request(&mut &bytes[..]).unwrap().unwrap();
+        assert_eq!(back.skip, 0.1);
+        assert_eq!(&back.images[0][..], &[7; 5][..]);
+        assert_eq!(&back.prompt[..], &r.prompt[..]);
+        r.skip = 1.5;
+        assert!(write_request(&mut Vec::new(), &r).is_err());
+        r.skip = f32::NAN;
+        assert!(write_request(&mut Vec::new(), &r).is_err());
     }
     #[test]
     fn continuation_is_a_flagged_frame_and_plain_frames_stay_knt2() {

@@ -127,6 +127,7 @@ pub(crate) fn preload() -> wire::Generate {
         images: Vec::new(),
         free: None,
         free_ram: None,
+        skip: 0.0,
     }
 }
 /// The request's pictures in prompt order (each message's `images`, or /api/generate's),
@@ -633,6 +634,7 @@ pub fn prepare_for(
         images: pictures(value, chat)?,
         free: None,
         free_ram: None,
+        skip: 0.0,
     };
     if !request.images.is_empty() && (template.is_some() || value.get("raw").and_then(Value::as_bool) == Some(true)) {
         return Err(if template.is_some() { "native_forward" } else { "native_images_unsupported" });
@@ -1336,6 +1338,7 @@ pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64, ram: u64) -> Re
         images: Vec::new(),
         free: Some(bytes),
         free_ram: (ram > 0).then_some(ram),
+        skip: 0.0,
     };
     let mut frame = Vec::new();
     wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;

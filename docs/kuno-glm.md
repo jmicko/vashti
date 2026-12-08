@@ -16,6 +16,26 @@ The directory holds the four `GLM-5.3-Flash-UD-IQ3_XXS-0000N-of-00004.gguf` shar
 sees it read-only at `/var/lib/kuno/glm-models` (a bind mount in its unit). The section
 needs the managed pool. `kuno configure-glm --disable` removes it.
 
+`--funky <share>` also offers `kuno-glm-5.3-flash:iq3_xxs-funky`: the same loaded model,
+not exact. An expert the router chose that the CPU would compute (it is not on the GPU) is
+left out when its weight is below `share` of the token's chosen weights; the GPU's experts
+always run. The worker switches per request (state computed with another setting is not
+reused), so both names share one load. Measured 2026-12-07 (B70, 5 prompts: story, code,
+arithmetic, explanation, list; 160 tokens each fed back from the exact answer; next-token
+agreement with it, then free-running decode with 2 drafts):
+
+| share | agreement | in exact top 5 | host runs left out | decode tok/s |
+|---|---|---|---|---|
+| 0 (exact) | 97.8% (run-to-run floor) | 100% | 0% | 11.8 |
+| 0.05 | 96.2% | 100% | 9% | 12.3 |
+| 0.10 | 95.4% | 100% | 56% | 18.5 |
+| 0.15 | 89.1% | 99.6% | 78% | 24.3 |
+| 0.25 | 76.0% | 94.9% | 93% | 29.3 (repeats words) |
+| 1 | 52.8% | 78.9% | 100% | 35.4 (breaks down) |
+
+At 0.10-0.15 the text stays coherent but differs from the exact model's (other names,
+other phrasing); at 0.25 and above it loops. Tool: `kuno-llm` example `glm_skip`.
+
 ## API
 
 The model is a native text model like the configured `native_text` one: the name

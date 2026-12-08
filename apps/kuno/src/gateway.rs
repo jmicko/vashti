@@ -312,7 +312,7 @@ async fn run_resumable(
     let total = request.outputs;
     let prompt = request.prompt.clone();
     let images: Vec<zeroize::Zeroizing<Vec<u8>>> = request.images.clone();
-    let (context, seed, temperature, top_p, min_p, top_k) = (request.context, request.seed, request.temperature, request.top_p, request.min_p, request.top_k);
+    let (context, seed, temperature, top_p, min_p, top_k, skip) = (request.context, request.seed, request.temperature, request.top_p, request.min_p, request.top_k, request.skip);
     let mut text = zeroize::Zeroizing::new(Vec::new());
     let mut produced = 0u32;
     let mut sum: Option<crate::native_text::Metrics> = None;
@@ -423,6 +423,7 @@ async fn run_resumable(
             images: images.clone(),
             free: None,
             free_ram: None,
+            skip,
         });
     }
 }
@@ -653,7 +654,7 @@ impl Gateway {
     fn native_named(&self, name: &str) -> Option<Native> {
         if let Some(i) = self.config.native_text.iter().position(|c| c.model == name) {
             Some(Native::Text(i))
-        } else if self.config.glm.as_ref().is_some_and(|c| c.model == name) {
+        } else if self.config.glm.as_ref().is_some_and(|c| c.model == name || c.funky_name().as_deref() == Some(name)) {
             Some(Native::Glm)
         } else {
             self.takeover.iter().position(|(m, _)| m.name == name).map(Native::Ollama)
@@ -667,6 +668,9 @@ impl Gateway {
         }
         if let Some(c) = &self.config.glm {
             v.push((c.model.clone(), c.metadata()));
+            if let Some(funky) = c.funky_name() {
+                v.push((funky.clone(), c.metadata_as(&funky)));
+            }
         }
         v
     }
@@ -2888,6 +2892,7 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
         images: vec![picture],
         free: None,
         free_ram: None,
+        skip: 0.0,
     };
     let priority = match crate::admission::Priority::parse(body.priority.as_ref().map(|p| serde_json::Value::String(p.clone())).as_ref()) {
         Ok(p) => p,
@@ -3005,6 +3010,8 @@ async fn native_inference(
         value.get(key).and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default()
     };
     let (keep, release) = (names("keep_loaded"), names("release"));
+    // (The name asked for: a funky name runs the same model, not exactly.)
+    let asked = value.get("model").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
     let format = match native {
         // (The enrolled model's format: Qwen3.8 Flash Next's or Qwen4's.)
         Native::Text(i) => gateway.config.native_text[i].format(),
@@ -3047,10 +3054,13 @@ async fn native_inference(
     };
     crate::native_text::scrub_json(&mut value);
     drop(value);
-    let prepared = match prepared {
+    let mut prepared = match prepared {
         Ok(p) => p,
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
+    if let (Native::Glm, Some(c), Some(r)) = (native, gateway.config.glm.as_ref(), prepared.request.as_mut()) {
+        r.skip = c.skip_for(&asked);
+    }
     let (model, launch) = match native {
         Native::Text(i) => {
             let c = &gateway.config.native_text[i];
@@ -3060,7 +3070,7 @@ async fn native_inference(
             .config
             .glm
             .as_ref()
-            .map(|c| (c.model.clone(), c.launch()))
+            .map(|c| (if c.skip_for(&asked) > 0.0 { asked.clone() } else { c.model.clone() }, c.launch()))
         {
             Some((m, Ok(l))) => (m, l),
             Some((_, Err(code))) => return error(StatusCode::SERVICE_UNAVAILABLE, code),

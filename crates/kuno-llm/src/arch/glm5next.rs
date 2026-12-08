@@ -464,6 +464,12 @@ pub struct Glm<'g> {
     pub host_runs: usize,
     /// Host expert runs (token, expert pairs) so far.
     pub host_count: std::sync::atomic::AtomicUsize,
+    /// Not exact (0 = exact): an expert the router chose that its CPU would compute (not on
+    /// the device) is left out when its weight is below this share of the token's chosen
+    /// weights (the others keep theirs). Faster, at some cost to quality.
+    pub skip: f32,
+    /// Host expert runs left out by `skip` so far.
+    pub skipped: std::sync::atomic::AtomicUsize,
     /// Trades planned after a forward (their copies open the next one), per forward at most
     /// `trades` (a trade moves ~9 MB each way); room for the records swaps move aside.
     pending: Vec<crate::experts::Trade>,
@@ -933,6 +939,8 @@ impl<'g> Glm<'g> {
             seq: 0,
             host_runs: 0,
             host_count: Default::default(),
+            skip: 0.0,
+            skipped: Default::default(),
             pending: Vec::new(),
             turn: 0,
             trades,
@@ -2096,12 +2104,13 @@ impl<'g> Glm<'g> {
                         for r in &routes {
                             chosen[*bank].extend(r.iter().map(|c| c.0));
                         }
-                        let (host, copy) = self.hybrid_lists(*bank, &routes, &clob[*bank], hbase + l as u64 + 1)?;
+                        let (mut host, copy) = self.hybrid_lists(*bank, &routes, &clob[*bank], hbase + l as u64 + 1)?;
                         streamed |= copy.is_some();
                         copies.extend(copy);
                         self.timeline.signal(base + 2 * l as u64 + 1)?;
                         self.host_count.fetch_add(host.len(), std::sync::atomic::Ordering::Relaxed);
                         self.trades_after_route(*bank, &host)?;
+                        self.skip_light(&routes, &mut host);
                         self.host_batch(*bank, &host, t)?;
                         return self.timeline.signal(base + 2 * l as u64 + 2);
                     }
@@ -2126,6 +2135,7 @@ impl<'g> Glm<'g> {
                     self.timeline.signal(base + 2 * l as u64 + 1)?;
                     self.host_count.fetch_add(host.len(), std::sync::atomic::Ordering::Relaxed);
                     self.trades_after_route(*bank, &host)?;
+                    self.skip_light(&routes, &mut host);
                     self.host_batch(*bank, &host, t)?;
                     self.timeline.signal(base + 2 * l as u64 + 2)
                 })();
@@ -2503,6 +2513,16 @@ impl<'g> Glm<'g> {
         self.gpu.write_mapped(&self.h.eh, 0, &out)
     }
 
+    /// Leaves out of `host` (token, expert, weight) the runs `skip` drops.
+    fn skip_light(&self, routes: &[Vec<(usize, f32)>], host: &mut Vec<(usize, usize, f32)>) {
+        if self.skip <= 0.0 {
+            return;
+        }
+        let before = host.len();
+        host.retain(|&(j, _, w)| w >= self.skip * routes[j].iter().map(|c| c.1).sum::<f32>());
+        self.skipped.fetch_add(before - host.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Spins until the router's word `seq` is published.
     fn wait_route(&self, t: usize, seq: u32) -> Result<()> {
         let started = std::time::Instant::now();
@@ -2798,6 +2818,11 @@ impl<'g> Glm<'g> {
 }
 
 impl crate::model::Model for Glm<'_> {
+    fn set_skip(&mut self, skip: f32) -> bool {
+        let changed = self.skip != skip;
+        self.skip = skip;
+        changed
+    }
     fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
         Glm::prompt(self, tokens)
     }
