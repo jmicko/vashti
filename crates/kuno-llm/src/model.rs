@@ -141,6 +141,9 @@ pub struct Parked {
     pub banks: Vec<crate::experts::Bank>,
     pub draft: Option<crate::experts::Bank>,
     pub loaded_bytes: u64,
+    /// The device's own experts as it ran, in banks that keep no host record of them
+    /// (host_only): read from the file to the device again, not into host memory.
+    pub resident_bytes: u64,
     /// Its engine computes experts left in the model file from the file (and reads them
     /// back as host memory allows); else it reads them all back before it runs.
     pub computes_from_file: bool,
@@ -152,20 +155,24 @@ impl Parked {
         self.plan_ram(u64::MAX).1
     }
 
-    /// Host bytes it must have back before it runs again (experts it gave up that its
-    /// engine cannot compute from the file).
+    /// Host bytes it reads back before it runs again (every expert it gave up: an engine
+    /// that could compute them from the file runs far slower so, measured 2026-12-06).
     pub fn ram_needed(&self) -> u64 {
-        if self.computes_from_file {
-            return 0;
-        }
-        self.banks.iter().map(|b| (b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len()) * b.record_bytes()) as u64).sum()
+        // Banks whose device experts have no host records (host_only) take the device's share
+        // as loaded from the file straight to the device: the host holds the rest, in the room
+        // its arenas have now and new chunks. Others hold every record on the host.
+        let (only, other): (Vec<_>, Vec<_>) = self.banks.iter().partition(|b| b.host_only);
+        let rest: u64 = other.iter().map(|b| (b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len()) * b.record_bytes()) as u64).sum();
+        let all: u64 = only.iter().map(|b| (b.disk.len() * b.record_bytes()) as u64).sum();
+        let room: u64 = only.iter().map(|b| ((0..b.arena.len()).map(|c| b.chunk_records(c)).sum::<usize>() * b.record_bytes()) as u64).sum();
+        rest + all.saturating_sub(self.resident_bytes).saturating_sub(room)
     }
 
-    /// Gives up at least `bytes` of host memory if it can (whole arena chunks: about a GiB
-    /// each; a bank's last chunk made anew at the size of the records it keeps), the least
-    /// used experts first, left in the model file only; the most used ones, half as many as
-    /// the device held as loaded, always stay (an unpark finds them in memory). The bytes
-    /// given up.
+    /// Gives up at least `bytes` of host memory if it can: whole arena chunks (about a GiB
+    /// each), the last of the bank with the most first, every expert in them left in the
+    /// model file only. Nothing is copied (the experts kept stay where they are), so it takes
+    /// no longer than freeing the chunks. A bank's first chunk goes last, for one of a
+    /// single record (a bank keeps an arena). The bytes given up.
     pub fn give_ram(&mut self, gpu: &kuno_image::engine::gpu::Gpu, bytes: u64) -> Result<u64> {
         let (plan, freed) = self.plan_ram(bytes);
         for (b, (drops, chunks, fit)) in self.banks.iter_mut().zip(plan) {
@@ -176,66 +183,36 @@ impl Parked {
         Ok(freed)
     }
 
-    /// Per bank the experts to drop, the chunks that frees and whether its last chunk is
-    /// made anew to fit; and the bytes freed.
+    /// Per bank the experts to drop, the chunks that frees and whether its first chunk is
+    /// made anew (one record, empty); and the bytes freed.
     fn plan_ram(&self, bytes: u64) -> (Vec<(Vec<usize>, usize, bool)>, u64) {
         let nb = self.banks.len();
         let mut plan: Vec<(Vec<usize>, usize, bool)> = vec![(Vec::new(), 0, false); nb];
-        // (Every bank's experts count toward the most used kept, whether it can shed or not.)
-        let mut held: Vec<(usize, usize)> = (0..nb)
-            .flat_map(|i| {
-                let b = &self.banks[i];
-                (0..b.hslot.len()).filter(move |&e| b.hslot[e] != u32::MAX).map(move |e| (i, e))
-            })
-            .collect();
-        // Most used first (ties: the lower expert number, as the profiles order them).
-        let uses = |&(i, e): &(usize, usize)| self.banks[i].uses.get(e).copied().unwrap_or(0.0);
-        held.sort_by(|a, b| uses(b).total_cmp(&uses(a)));
-        let mut kept = 0u64;
-        let skip = held
-            .iter()
-            .take_while(|&&(i, _)| {
-                let more = kept < self.loaded_bytes / 2;
-                kept += self.banks[i].record_bytes() as u64;
-                more
-            })
-            .count();
-        // Per bank: its free slots, its chunks still kept, and the experts picked since the
-        // last chunk it gave.
-        let mut free: Vec<usize> = self.banks.iter().map(|b| b.free_hslots.len()).collect();
         let mut chunks: Vec<usize> = self.banks.iter().map(|b| b.arena.len()).collect();
-        let mut pending: Vec<Vec<usize>> = vec![Vec::new(); nb];
         let mut freed = 0u64;
-        for &(i, e) in held[skip..].iter().rev() {
-            if freed >= bytes {
+        while freed < bytes {
+            // (A first chunk already of one record has nothing more to give.)
+            let Some(i) = (0..nb)
+                .filter(|&i| self.banks[i].sheddable() && self.banks[i].file.is_some() && !plan[i].2 && (chunks[i] > 1 || self.banks[i].chunk_records(0) > 1))
+                .max_by_key(|&i| chunks[i])
+            else {
                 break;
-            }
+            };
             let b = &self.banks[i];
-            if !b.sheddable() || b.file.is_none() {
-                continue;
-            }
+            let c = chunks[i] - 1;
+            // (Its slots: from c * per_chunk, as many as the chunk holds.)
+            let first = c * b.per_chunk;
+            let slots = first..first + b.chunk_records(c);
+            plan[i].0.extend((0..b.hslot.len()).filter(|&e| b.hslot[e] != u32::MAX && slots.contains(&(b.hslot[e] as usize))));
             let rec = b.record_bytes() as u64;
-            if chunks[i] == 1 {
-                // The last chunk: made to fit, its free slots and each expert dropped given.
-                if !plan[i].2 {
-                    plan[i].2 = true;
-                    freed += (free[i] + pending[i].len()) as u64 * rec;
-                    plan[i].0.append(&mut pending[i]);
-                    free[i] = 0;
-                }
-                plan[i].0.push(e);
-                freed += rec;
-                continue;
-            }
-            pending[i].push(e);
-            // The last chunk can go once the empty slots could take every record it holds.
-            let last = b.chunk_records(chunks[i] - 1);
-            if free[i] + pending[i].len() >= last {
-                free[i] = free[i] + pending[i].len() - last;
-                chunks[i] -= 1;
-                plan[i].0.append(&mut pending[i]);
+            if c == 0 {
+                // (The first: made anew with one record's room, its experts all dropped.)
+                plan[i].2 = true;
+                freed += (b.chunk_records(0) as u64).saturating_sub(1) * rec;
+            } else {
                 plan[i].1 += 1;
-                freed += last as u64 * rec;
+                chunks[i] = c;
+                freed += b.chunk_records(c) as u64 * rec;
             }
         }
         (plan, freed)

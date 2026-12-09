@@ -498,6 +498,31 @@ fn shrink(store: &crate::benchmark::Store, model: &str, device: &str, launch: Op
     Some(full.vram_bytes?.saturating_sub(least)).filter(|&b| b > 0)
 }
 
+/// The host memory a model can give up parked, as its benchmark measured it.
+fn ram_shrink(store: &crate::benchmark::Store, model: &str, device: &str, launch: Option<&crate::native_text::Launch>) -> Option<u64> {
+    let fingerprint = launch.map(|l| crate::benchmark::fingerprint(&crate::benchmark::files(l)));
+    store
+        .runs
+        .iter()
+        .find(|r| {
+            r.model == model
+                && r.device.eq_ignore_ascii_case(device)
+                && r.expert_mib.is_none()
+                && r.outcome == "ok"
+                && r.output_correct == Some(true)
+                && fingerprint.as_ref().is_none_or(|f| *f == r.model_fingerprint)
+        })?
+        .ram_freeable_bytes
+        .filter(|&b| b > 0)
+}
+
+/// Whether models share host memory (a parked model gives up experts for another, and reads
+/// them back before it runs) rather than the other being unloaded. Temporary: chosen by
+/// `KUNO_RAM_POLICY=share` until measured against unloading.
+fn ram_sharing() -> bool {
+    std::env::var("KUNO_RAM_POLICY").is_ok_and(|p| p == "share")
+}
+
 /// Free memory now: each GPU's (as its driver reports it) and the host's available RAM.
 async fn live_free() -> crate::scheduler::Free {
     let vram = crate::resources::hardware()
@@ -725,12 +750,10 @@ impl Gateway {
             };
             let device = runtime.device().unwrap_or(configured);
             let shrinkable = shrink(store, &model, &device, Some(&launch)).map_or(0, |b| runtime.shrinkable(b));
-            // No model gives up host memory for another: measured (2026-12-06, GLM 5.3 Flash and
-            // Qwen4 35B taking turns, mixed prompt and answer lengths), unloading the other model
-            // served requests sooner overall than keeping both with fewer experts in RAM: a model
-            // computing from the file is slow on long prompts and slow to answer. (Workers can still
-            // give it, and the benchmark measures `ram_freeable_bytes`, if that changes.)
-            let ram_shrinkable = 0;
+            // (Measured 2026-12-06: models giving up host memory for each other, then computing
+            // from the file and reading back slowly, served requests later than unloading. Now
+            // given whole and read back at the disk's speed: being measured again.)
+            let ram_shrinkable = if ram_sharing() { ram_shrink(store, &model, &device, Some(&launch)).map_or(0, |b| runtime.ram_shrinkable(b)) } else { 0 };
             out.push((
                 crate::scheduler::Resident {
                     unit,
@@ -923,7 +946,19 @@ impl Gateway {
                 }
             }
             let list: Vec<_> = residents.iter().map(|(r, _)| r.clone()).collect();
-            let units = match crate::scheduler::plan(need, &list, &self.free_now().await) {
+            let free = self.free_now().await;
+            let planned = crate::scheduler::plan(need, &list, &free);
+            // (Units and sizes only.)
+            eprintln!(
+                "kuno: plan unit={} need_vram_mib={} need_ram_mib={} free_ram_mib={} residents={} result={:?}",
+                need.unit,
+                need.footprint.map_or(0, |f| f.vram >> 20),
+                need.footprint.map_or(0, |f| f.ram >> 20),
+                free.ram >> 20,
+                list.iter().map(|r| format!("{}(busy={},parked={},ram_give_mib={})", r.unit, r.busy, r.parked, r.ram_shrinkable >> 20)).collect::<Vec<_>>().join(","),
+                planned
+            );
+            let units = match planned {
                 crate::scheduler::Plan::Evict(units) => units,
                 crate::scheduler::Plan::Shrink(asks) => {
                     // (A worker that gives less is marked rigid: the next round stops it.)

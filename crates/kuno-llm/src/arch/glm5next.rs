@@ -819,14 +819,16 @@ impl<'g> Glm<'g> {
         }
         let loaded = parked.as_ref().map(|p| p.loaded_bytes);
         let banks = if let Some(p) = parked.take() {
-            // Extras need host records (hybrid batches copy them back from there): one only
-            // in the file joins the device's own slots instead.
-            let mut base = base.clone();
+            // Extras need host records (hybrid batches copy them back from there): those only
+            // in the file are read back first; one the host has no room for is left out
+            // (the extras' buffers are sized already: it may not join the device's own).
             let mut banks = p.banks;
             for (i, b) in banks.iter_mut().enumerate() {
-                let (keep, own): (Vec<usize>, Vec<usize>) = extra[i].iter().partition(|&&e| b.host_at(e).is_some());
-                base[i].extend(own);
-                extra[i] = keep;
+                let missing: Vec<usize> = extra[i].iter().copied().filter(|&e| b.host_at(e).is_none()).collect();
+                if !missing.is_empty() {
+                    let _ = b.restore(&gpu, &missing);
+                }
+                extra[i].retain(|&e| b.host_at(e).is_some());
                 let xb = exts.as_ref().filter(|_| !extra[i].is_empty()).map(|e| (&e[i % 2], xoffs[i]));
                 b.place_from_host(&gpu, &base[i], &extra[i], xb)?;
             }
@@ -1068,6 +1070,7 @@ impl<'g> Glm<'g> {
     pub fn park(mut self) -> Result<crate::model::Parked> {
         self.settle()?;
         self.map_file()?;
+        let resident_bytes = self.banks.iter().map(|b| (b.capacity * b.record_bytes()) as u64).sum();
         for i in 0..self.banks.len() {
             let mut droppable: Vec<usize> = {
                 let b = &self.banks[i];
@@ -1088,6 +1091,7 @@ impl<'g> Glm<'g> {
             banks: std::mem::take(&mut self.banks),
             draft: self.mtp.take().map(|m| m.bank),
             loaded_bytes: self.loaded_bytes,
+            resident_bytes,
             computes_from_file: true,
         })
     }
@@ -1148,9 +1152,26 @@ impl<'g> Glm<'g> {
                 grew = used > 0;
             }
         }
+        // Experts it gave up to the file: read back now, at the disk's speed, when the host
+        // has memory for all of them (computing them from the file instead is far slower on
+        // long prompts, measured 2026-12-06), before the request runs.
+        if self.restore.is_none() && self.banks.iter().any(|b| b.disk.iter().any(|&d| d)) {
+            let t = std::time::Instant::now();
+            let given: usize = self.banks.iter().map(|b| b.disk.iter().filter(|&&d| d).count() * b.record_bytes()).sum();
+            let gpu = &self.gpu;
+            let mut all = true;
+            for b in self.banks.iter_mut() {
+                if b.restore_all(gpu).is_err() {
+                    all = false;
+                    break;
+                }
+            }
+            // (Sizes and times only.)
+            eprintln!("kuno-llm: read_back mib={} s={:.2} all={all}", given >> 20, t.elapsed().as_secs_f64());
+        }
         // Experts the host slots do not cover (the device took back less than it gave, or
-        // the model gave host memory up while parked): new host memory for them, a chunk at a
-        // time as far as the host has it.
+        // the host had too little memory for all of them just now): new host memory for
+        // them, a chunk at a time as far as the host has it, read by a thread between replies.
         if self.restore.is_none() {
             let gpu = &self.gpu;
             'host: for b in self.banks.iter_mut() {

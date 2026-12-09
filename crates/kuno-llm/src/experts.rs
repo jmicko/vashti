@@ -614,6 +614,12 @@ impl Bank {
     /// placed again by banks that compute only from host records.
     pub fn restore_all(&mut self, gpu: &Gpu) -> Result<()> {
         let dropped: Vec<usize> = (0..self.disk.len()).filter(|&e| self.disk[e]).collect();
+        self.restore(gpu, &dropped)
+    }
+
+    /// As `restore_all`, for `experts` (those in the file only; others are skipped).
+    pub fn restore(&mut self, gpu: &Gpu, experts: &[usize]) -> Result<()> {
+        let dropped: Vec<usize> = experts.iter().copied().filter(|&e| self.disk.get(e).copied().unwrap_or(false)).collect();
         if dropped.is_empty() {
             return Ok(());
         }
@@ -693,51 +699,42 @@ impl Bank {
             return Err("experts_not_resizable");
         }
         let rec = self.rec_words * 4;
-        // Records only the file holds: through a host staging buffer.
-        let from_file: Vec<usize> = base.iter().copied().filter(|&e| self.host_at(e).is_none()).collect();
-        let stage = if from_file.is_empty() {
-            None
-        } else {
-            let file = self.file.ok_or("experts_not_resizable")?;
-            let m = gpu.mapped((from_file.len() * rec) as u64)?;
-            // SAFETY: just made; no pass uses it yet.
-            let bytes = unsafe { m.bytes_mut() };
-            for (i, &e) in from_file.iter().enumerate() {
-                file.write(e, &mut bytes[i * rec..(i + 1) * rec], self.up_off, self.down_off)?;
-            }
-            Some(m)
-        };
-        let lists = |experts: &[usize], at: &dyn Fn(usize) -> u64| {
-            let mut lists = vec![Vec::new(); self.arena.len()];
-            let mut staged = Vec::new();
-            for (i, &e) in experts.iter().enumerate() {
-                match self.host_at(e) {
-                    Some((chunk, w)) => lists[chunk].push((w as u64 * 4, at(i), rec as u64)),
-                    None => {
-                        let k = from_file.iter().position(|&f| f == e).unwrap_or(0);
-                        staged.push(((k * rec) as u64, at(i), rec as u64));
-                    }
-                }
-            }
-            (lists, staged)
-        };
-        let copy = |to: &Buffer, (lists, staged): (Vec<Vec<(u64, u64, u64)>>, Vec<(u64, u64, u64)>)| {
-            let mut copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = self.arena.iter().zip(&lists).filter(|(_, r)| !r.is_empty()).map(|(a, r)| (a.buffer(), to, r.as_slice())).collect();
-            if let Some(m) = stage.as_ref().filter(|_| !staged.is_empty()) {
-                copies.push((m.buffer(), to, &staged));
-            }
-            gpu.copy_regions(&copies)
-        };
+        let file = self.file;
         let extra = if x.is_some() { extra } else { &[] };
+        // Extras (each has a host record): copied from the arena.
         if let Some((xb, xoff)) = x {
-            copy(xb, lists(extra, &|i| (xoff * 4 + i * rec) as u64))?;
+            let mut lists = vec![Vec::new(); self.arena.len()];
+            for (i, &e) in extra.iter().enumerate() {
+                let (chunk, w) = self.host_at(e).ok_or("experts_not_resizable")?;
+                lists[chunk].push((w as u64 * 4, (xoff * 4 + i * rec) as u64, rec as u64));
+            }
+            let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = self.arena.iter().zip(&lists).filter(|(_, r)| !r.is_empty()).map(|(a, r)| (a.buffer(), &**xb, r.as_slice())).collect();
+            if !copies.is_empty() {
+                gpu.copy_regions(&copies)?;
+            }
         }
+        // The device's own: its records gathered in host memory (from the arena, else read
+        // from the file, in parallel at the disk's speed), uploaded as a load does.
         let w = if base.is_empty() {
             None
         } else {
-            let w = gpu.buffer((base.len() * rec) as u64)?;
-            copy(&w, lists(base, &|i| (i * rec) as u64))?;
-            Some(w)
+            let mut bytes = vec![0u8; base.len() * rec];
+            {
+                use rayon::prelude::*;
+                let (up, down) = (self.up_off, self.down_off);
+                bytes.par_chunks_mut(rec).zip(base).try_for_each(|(out, &e)| -> Result<()> {
+                    match self.host_at(e) {
+                        Some((chunk, w)) => {
+                            // SAFETY: parked: no pass or copy writes the arena meanwhile.
+                            let a = unsafe { self.arena[chunk].bytes() };
+                            out.copy_from_slice(&a[w * 4..][..rec]);
+                            Ok(())
+                        }
+                        None => file.ok_or("experts_not_resizable")?.write(e, out, up, down),
+                    }
+                })?;
+            }
+            Some(upload(gpu, &bytes)?)
         };
         let mut slot = vec![u32::MAX; self.slot.len()];
         for (i, &e) in base.iter().chain(extra).enumerate() {
