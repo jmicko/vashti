@@ -1070,7 +1070,6 @@ impl<'g> Glm<'g> {
     pub fn park(mut self) -> Result<crate::model::Parked> {
         self.settle()?;
         self.map_file()?;
-        let resident_bytes = self.banks.iter().map(|b| (b.capacity * b.record_bytes()) as u64).sum();
         for i in 0..self.banks.len() {
             let mut droppable: Vec<usize> = {
                 let b = &self.banks[i];
@@ -1086,12 +1085,13 @@ impl<'g> Glm<'g> {
             b.demote(&self.gpu, &victims, &droppable[..victims.len()])?;
             b.release_device(&self.gpu)?;
         }
+        let host_bytes = crate::model::Parked::host_held_by(&self.banks);
         Ok(crate::model::Parked {
             arch: "glm5-next".into(),
             banks: std::mem::take(&mut self.banks),
             draft: self.mtp.take().map(|m| m.bank),
             loaded_bytes: self.loaded_bytes,
-            resident_bytes,
+            host_bytes,
             computes_from_file: true,
         })
     }

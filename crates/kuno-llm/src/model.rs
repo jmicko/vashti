@@ -141,9 +141,9 @@ pub struct Parked {
     pub banks: Vec<crate::experts::Bank>,
     pub draft: Option<crate::experts::Bank>,
     pub loaded_bytes: u64,
-    /// The device's own experts as it ran, in banks that keep no host record of them
-    /// (host_only): read from the file to the device again, not into host memory.
-    pub resident_bytes: u64,
+    /// Host memory its host_only banks (no host record of the device's own experts) held
+    /// as it parked: what they hold again once back (the device's own leave theirs).
+    pub host_bytes: u64,
     /// Its engine computes experts left in the model file from the file (and reads them
     /// back as host memory allows); else it reads them all back before it runs.
     pub computes_from_file: bool,
@@ -163,9 +163,7 @@ impl Parked {
         // its arenas have now and new chunks. Others hold every record on the host.
         let (only, other): (Vec<_>, Vec<_>) = self.banks.iter().partition(|b| b.host_only);
         let rest: u64 = other.iter().map(|b| (b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len()) * b.record_bytes()) as u64).sum();
-        let all: u64 = only.iter().map(|b| (b.disk.len() * b.record_bytes()) as u64).sum();
-        let room: u64 = only.iter().map(|b| ((0..b.arena.len()).map(|c| b.chunk_records(c)).sum::<usize>() * b.record_bytes()) as u64).sum();
-        rest + all.saturating_sub(self.resident_bytes).saturating_sub(room)
+        rest + self.host_bytes.saturating_sub(host_held(&only))
     }
 
     /// Gives up at least `bytes` of host memory if it can: whole arena chunks (about a GiB
@@ -173,6 +171,11 @@ impl Parked {
     /// left in the model file only. Nothing is copied: a chunk given becomes one of a single
     /// record, the experts kept stay where they are. The most used stay in host memory,
     /// for the device to take back from there. The bytes given up.
+    /// Host memory the arenas of these banks that are host_only take.
+    pub fn host_held_by(banks: &[crate::experts::Bank]) -> u64 {
+        host_held(&banks.iter().filter(|b| b.host_only).collect::<Vec<_>>())
+    }
+
     pub fn give_ram(&mut self, gpu: &kuno_image::engine::gpu::Gpu, bytes: u64) -> Result<u64> {
         let (plan, _) = self.plan_ram(bytes);
         let mut freed = 0u64;
@@ -217,4 +220,9 @@ impl Parked {
         }
         (plan, freed)
     }
+}
+
+/// Host memory `banks`' arenas take (slots free or not).
+fn host_held(banks: &[&crate::experts::Bank]) -> u64 {
+    banks.iter().map(|b| ((0..b.arena.len()).map(|c| b.chunk_records(c)).sum::<usize>() * b.record_bytes()) as u64).sum()
 }
