@@ -169,51 +169,51 @@ impl Parked {
     }
 
     /// Gives up at least `bytes` of host memory if it can: whole arena chunks (about a GiB
-    /// each), the last of the bank with the most first, every expert in them left in the
-    /// model file only. Nothing is copied (the experts kept stay where they are), so it takes
-    /// no longer than freeing the chunks. A bank's first chunk goes last, for one of a
-    /// single record (a bank keeps an arena). The bytes given up.
+    /// each), those whose experts were used least first (per byte), every expert in them
+    /// left in the model file only. Nothing is copied: a chunk given becomes one of a single
+    /// record, the experts kept stay where they are. The most used stay in host memory,
+    /// for the device to take back from there. The bytes given up.
     pub fn give_ram(&mut self, gpu: &kuno_image::engine::gpu::Gpu, bytes: u64) -> Result<u64> {
-        let (plan, freed) = self.plan_ram(bytes);
-        for (b, (drops, chunks, fit)) in self.banks.iter_mut().zip(plan) {
-            if chunks > 0 || fit {
-                b.shed(gpu, &drops, chunks, fit)?;
+        let (plan, _) = self.plan_ram(bytes);
+        let mut freed = 0u64;
+        for (b, chunks) in self.banks.iter_mut().zip(plan) {
+            if !chunks.is_empty() {
+                freed += b.give_chunks(gpu, &chunks)?;
             }
         }
         Ok(freed)
     }
 
-    /// Per bank the experts to drop, the chunks that frees and whether its first chunk is
-    /// made anew (one record, empty); and the bytes freed.
-    fn plan_ram(&self, bytes: u64) -> (Vec<(Vec<usize>, usize, bool)>, u64) {
+    /// Per bank the chunks to give; and the bytes that frees.
+    fn plan_ram(&self, bytes: u64) -> (Vec<Vec<usize>>, u64) {
         let nb = self.banks.len();
-        let mut plan: Vec<(Vec<usize>, usize, bool)> = vec![(Vec::new(), 0, false); nb];
-        let mut chunks: Vec<usize> = self.banks.iter().map(|b| b.arena.len()).collect();
-        let mut freed = 0u64;
-        while freed < bytes {
-            // (A first chunk already of one record has nothing more to give.)
-            let Some(i) = (0..nb)
-                .filter(|&i| self.banks[i].sheddable() && self.banks[i].file.is_some() && !plan[i].2 && (chunks[i] > 1 || self.banks[i].chunk_records(0) > 1))
-                .max_by_key(|&i| chunks[i])
-            else {
-                break;
-            };
-            let b = &self.banks[i];
-            let c = chunks[i] - 1;
-            // (Its slots: from c * per_chunk, as many as the chunk holds.)
-            let first = c * b.per_chunk;
-            let slots = first..first + b.chunk_records(c);
-            plan[i].0.extend((0..b.hslot.len()).filter(|&e| b.hslot[e] != u32::MAX && slots.contains(&(b.hslot[e] as usize))));
-            let rec = b.record_bytes() as u64;
-            if c == 0 {
-                // (The first: made anew with one record's room, its experts all dropped.)
-                plan[i].2 = true;
-                freed += (b.chunk_records(0) as u64).saturating_sub(1) * rec;
-            } else {
-                plan[i].1 += 1;
-                chunks[i] = c;
-                freed += b.chunk_records(c) as u64 * rec;
+        // Every chunk that can go: (bank, chunk, its experts' use per byte, bytes it frees).
+        let mut all: Vec<(usize, usize, f32, u64)> = Vec::new();
+        for (i, b) in self.banks.iter().enumerate() {
+            if !b.sheddable() || b.file.is_none() {
+                continue;
             }
+            let rec = b.record_bytes() as u64;
+            for c in 0..b.arena.len() {
+                let n = b.chunk_records(c);
+                if n <= 1 {
+                    continue;
+                }
+                let slots = c * b.per_chunk..c * b.per_chunk + n;
+                let heat: f32 = (0..b.hslot.len()).filter(|&e| b.hslot[e] != u32::MAX && slots.contains(&(b.hslot[e] as usize))).map(|e| b.uses.get(e).copied().unwrap_or(0.0)).sum();
+                let gives = (n as u64 - 1) * rec;
+                all.push((i, c, heat / gives.max(1) as f32, gives));
+            }
+        }
+        all.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let mut plan: Vec<Vec<usize>> = vec![Vec::new(); nb];
+        let mut freed = 0u64;
+        for (i, c, _, gives) in all {
+            if freed >= bytes {
+                break;
+            }
+            plan[i].push(c);
+            freed += gives;
         }
         (plan, freed)
     }

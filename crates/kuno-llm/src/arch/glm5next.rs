@@ -1158,14 +1158,15 @@ impl<'g> Glm<'g> {
         if self.restore.is_none() && self.banks.iter().any(|b| b.disk.iter().any(|&d| d)) {
             let t = std::time::Instant::now();
             let given: usize = self.banks.iter().map(|b| b.disk.iter().filter(|&&d| d).count() * b.record_bytes()).sum();
-            let gpu = &self.gpu;
-            let mut all = true;
-            for b in self.banks.iter_mut() {
-                if b.restore_all(gpu).is_err() {
-                    all = false;
-                    break;
-                }
-            }
+            let lead = self.dims.dense_lead;
+            let names: Vec<Names> = (0..self.banks.len())
+                .map(|i| {
+                    let l = lead + i;
+                    Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") }
+                })
+                .collect();
+            // (Not all of them: the rest are computed from the file, read by the thread below.)
+            let all = Bank::restore_banks(&mut self.banks, &self.gpu, self.g, &names).is_ok();
             // (Sizes and times only.)
             eprintln!("kuno-llm: read_back mib={} s={:.2} all={all}", given >> 20, t.elapsed().as_secs_f64());
         }

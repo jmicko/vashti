@@ -537,6 +537,35 @@ impl Bank {
         Ok(())
     }
 
+    /// A parked bank gives up arena chunks `chunks` (any of them): every expert in them is
+    /// left in the file only, and each chunk becomes one of a single record (its slot free),
+    /// so slot numbers stay as they are. Nothing is copied. The bytes freed.
+    pub fn give_chunks(&mut self, gpu: &Gpu, chunks: &[usize]) -> Result<u64> {
+        if !self.sheddable() || self.file.is_none() || chunks.iter().any(|&c| c >= self.arena.len()) {
+            return Err("experts_not_resizable");
+        }
+        let rec = self.rec_words * 4;
+        let mut freed = 0u64;
+        for &c in chunks {
+            let n = self.chunk_records(c);
+            if n <= 1 {
+                continue;
+            }
+            let slots = c * self.per_chunk..c * self.per_chunk + n;
+            for e in 0..self.hslot.len() {
+                if self.hslot[e] != u32::MAX && slots.contains(&(self.hslot[e] as usize)) {
+                    self.hslot[e] = u32::MAX;
+                    self.disk[e] = true;
+                }
+            }
+            self.free_hslots.retain(|&h| !slots.contains(&(h as usize)));
+            self.arena[c] = gpu.mapped(rec as u64)?;
+            self.free_hslots.push(slots.start as u32);
+            freed += ((n - 1) * rec) as u64;
+        }
+        Ok(freed)
+    }
+
     /// Records arena chunk `c` holds.
     pub fn chunk_records(&self, c: usize) -> usize {
         // SAFETY: only the length is read.
@@ -619,11 +648,52 @@ impl Bank {
 
     /// As `restore_all`, for `experts` (those in the file only; others are skipped).
     pub fn restore(&mut self, gpu: &Gpu, experts: &[usize]) -> Result<()> {
+        let file = self.file.ok_or("experts_not_resizable")?;
+        let (up, down) = (self.up_off, self.down_off);
+        self.restore_using(gpu, experts, &|e, out| file.write(e, out, up, down))
+    }
+
+    /// `restore_all` by positional reads of the model file (`n`: the bank's tensors),
+    /// large and in parallel (past the page cache when the model is larger than free
+    /// memory), as a load reads: at the disk's speed, where faulting the mapping in page by
+    /// page reads at about half of it.
+    pub fn restore_direct(&mut self, gpu: &Gpu, g: &Gguf, n: &Names) -> Result<()> {
+        let dropped: Vec<usize> = (0..self.disk.len()).filter(|&e| self.disk[e]).collect();
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
+        let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
+        let (gate_bytes, down_bytes) = (self.ff * self.gate_row_bytes, self.d * self.down_row_bytes);
+        let (up, down) = (self.up_off * 4, self.down_off * 4);
+        let reader = g.file.positional_reader().map_err(|_| "model_read_failed")?;
+        self.restore_using(gpu, &dropped, &|e, out| {
+            let fail = |_| "model_read_failed";
+            reader.read_range_direct(gv, (e * gate_bytes) as u64, out.get_mut(..gate_bytes).ok_or("model_read_failed")?).map_err(fail)?;
+            reader.read_range_direct(uv, (e * gate_bytes) as u64, out.get_mut(up..up + gate_bytes).ok_or("model_read_failed")?).map_err(fail)?;
+            reader.read_range_direct(dv, (e * down_bytes) as u64, out.get_mut(down..down + down_bytes).ok_or("model_read_failed")?).map_err(fail)
+        })
+    }
+
+    /// `restore_direct` for many banks (`names[i]`: bank `i`'s tensors) at once: one bank's
+    /// new host memory is made (the kernel clears it, about a third of the time) while
+    /// others read. The host's memory is checked once, for all of them, first.
+    pub fn restore_banks(banks: &mut [Bank], gpu: &Gpu, g: &Gguf, names: &[Names]) -> Result<()> {
+        let need: u64 = banks.iter().map(|b| (b.disk.iter().filter(|&&d| d).count().saturating_sub(b.free_hslots.len()) * b.record_bytes()) as u64).sum();
+        if need > 0 {
+            kuno_image::host_memory::take(need)?;
+        }
+        use rayon::prelude::*;
+        banks.par_iter_mut().zip(names.par_iter()).try_for_each(|(b, n)| b.restore_direct(gpu, g, n))
+    }
+
+    /// Experts in the file only among `experts` into free host slots (new chunks for those
+    /// the free slots do not cover), each record by `read`, in parallel.
+    fn restore_using(&mut self, gpu: &Gpu, experts: &[usize], read: &(dyn Fn(usize, &mut [u8]) -> Result<()> + Sync)) -> Result<()> {
         let dropped: Vec<usize> = experts.iter().copied().filter(|&e| self.disk.get(e).copied().unwrap_or(false)).collect();
         if dropped.is_empty() {
             return Ok(());
         }
-        let file = self.file.ok_or("experts_not_resizable")?;
         let short = dropped.len().saturating_sub(self.free_hslots.len());
         if short > 0 {
             self.add_host_slots(gpu, short)?;
@@ -642,13 +712,12 @@ impl Bank {
                 (e, hs, Dst(unsafe { self.arena[c].bytes_mut()[at * 4..][..rec].as_mut_ptr() }))
             })
             .collect();
-        let (up, down) = (self.up_off, self.down_off);
         {
             use rayon::prelude::*;
             jobs.par_iter().try_for_each(|(e, _, d)| {
                 // SAFETY: as above; the slot's record is `rec` bytes.
                 let out = unsafe { std::slice::from_raw_parts_mut(d.0, rec) };
-                file.write(*e, out, up, down)
+                read(*e, out)
             })?;
         }
         for (e, hs, _) in jobs {

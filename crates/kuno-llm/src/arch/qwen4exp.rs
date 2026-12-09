@@ -906,9 +906,7 @@ impl<'g> Qwen4Exp<'g> {
             let mut banks = p.banks;
             // (Experts it gave up while parked: back from the file first; this engine computes
             // only from host records.)
-            for b in banks.iter_mut() {
-                b.restore_all(&gpu)?;
-            }
+            crate::experts::Bank::restore_banks(&mut banks, &gpu, g, &names)?;
             for (l, b) in banks.iter_mut().enumerate() {
                 b.reslot(&gpu, &base[l], &extra[l], ext.as_ref().map(|e| (e, xoffs[l])))?;
             }
