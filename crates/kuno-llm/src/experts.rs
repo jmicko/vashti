@@ -763,12 +763,11 @@ impl Bank {
     /// each record from its host slot (then left free, `free_hslots`) or, dropped to the
     /// file, from the file's mapping; `extra` (each with a host record) into the extras
     /// buffer `x` from word `x.1`.
-    pub fn place_from_host(&mut self, gpu: &Gpu, base: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>) -> Result<()> {
+    pub fn place_from_host(&mut self, gpu: &Gpu, g: &Gguf, n: &Names, base: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>) -> Result<()> {
         if !self.host_only || self.capacity > 0 || self.extra > 0 || extra.iter().any(|&e| self.host_at(e).is_none()) {
             return Err("experts_not_resizable");
         }
         let rec = self.rec_words * 4;
-        let file = self.file;
         let extra = if x.is_some() { extra } else { &[] };
         // Extras (each has a host record): copied from the arena.
         if let Some((xb, xoff)) = x {
@@ -782,28 +781,39 @@ impl Bank {
                 gpu.copy_regions(&copies)?;
             }
         }
-        // The device's own: its records gathered in host memory (from the arena, else read
-        // from the file, in parallel at the disk's speed), uploaded as a load does.
+        // The device's own: written straight into the upload's staging memory, in parallel,
+        // from the arena, else read from the file (positional reads, past the page cache when
+        // the model is larger than free memory, as a load reads).
         let w = if base.is_empty() {
             None
         } else {
-            let mut bytes = vec![0u8; base.len() * rec];
-            {
+            let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
+            let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
+            let (gate_bytes, down_bytes) = (self.ff * self.gate_row_bytes, self.d * self.down_row_bytes);
+            let (up, down) = (self.up_off * 4, self.down_off * 4);
+            let reader = g.file.positional_reader().map_err(|_| "model_read_failed")?;
+            let this = &*self;
+            Some(gpu.filled((base.len() * rec).max(4).next_multiple_of(4) as u64, |bytes| {
                 use rayon::prelude::*;
-                let (up, down) = (self.up_off, self.down_off);
-                bytes.par_chunks_mut(rec).zip(base).try_for_each(|(out, &e)| -> Result<()> {
-                    match self.host_at(e) {
+                bytes[..base.len() * rec].par_chunks_mut(rec).zip(base).try_for_each(|(out, &e)| -> Result<()> {
+                    match this.host_at(e) {
                         Some((chunk, w)) => {
                             // SAFETY: parked: no pass or copy writes the arena meanwhile.
-                            let a = unsafe { self.arena[chunk].bytes() };
+                            let a = unsafe { this.arena[chunk].bytes() };
                             out.copy_from_slice(&a[w * 4..][..rec]);
                             Ok(())
                         }
-                        None => file.ok_or("experts_not_resizable")?.write(e, out, up, down),
+                        None => {
+                            let fail = |_| "model_read_failed";
+                            reader.read_range_direct(gv, (e * gate_bytes) as u64, out.get_mut(..gate_bytes).ok_or("model_read_failed")?).map_err(fail)?;
+                            reader.read_range_direct(uv, (e * gate_bytes) as u64, out.get_mut(up..up + gate_bytes).ok_or("model_read_failed")?).map_err(fail)?;
+                            reader.read_range_direct(dv, (e * down_bytes) as u64, out.get_mut(down..down + down_bytes).ok_or("model_read_failed")?).map_err(fail)
+                        }
                     }
                 })?;
-            }
-            Some(upload(gpu, &bytes)?)
+                bytes[base.len() * rec..].fill(0);
+                Ok(())
+            })?)
         };
         let mut slot = vec![u32::MAX; self.slot.len()];
         for (i, &e) in base.iter().chain(extra).enumerate() {

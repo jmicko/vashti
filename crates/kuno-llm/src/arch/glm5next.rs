@@ -519,17 +519,20 @@ impl<'g> Glm<'g> {
     }
 
     fn build(g: &'g Gguf, gpu: Gpu, max_positions: usize, mut parked: Option<crate::model::Parked>) -> Result<Self> {
+        let built = std::time::Instant::now();
         if g.arch != "glm5-next" {
             return Err("model_architecture_unsupported");
         }
         let dm = Dims::read(g)?;
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
-            eprintln!("vram start: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+            eprintln!("vram start: {} MiB free at {:.1} s", gpu.free_memory().unwrap_or(0) >> 20, built.elapsed().as_secs_f64());
         }
         let o = Ops::new(&gpu)?;
         let k = Kernels::new(&gpu)?;
-        let mat = |name: &str| -> Result<QMat> { QMat::upload(&gpu, &g.matrix(name)?, 1) };
-        let cat = |names: &[&str]| -> Result<QMat> { QMat::upload(&gpu, &g.concat(names)?, 1) };
+        // Positional reads straight into the upload's staging memory (blocks load in parallel).
+        let reader = g.file.positional_reader().map_err(|_| "model_read_failed")?;
+        let mat = |name: &str| -> Result<QMat> { QMat::load(&gpu, g, &reader, &[name]) };
+        let cat = |names: &[&str]| -> Result<QMat> { QMat::load(&gpu, g, &reader, names) };
         let vec = |name: &str| g.vector(name);
         let (n, d) = (dm.n, dm.d());
         // A DSA block's attention (also the draft block's).
@@ -557,9 +560,10 @@ impl<'g> Glm<'g> {
                 idx_pooled: zeros(&gpu, (max_positions / 4 + 1) * 128)?,
             })
         };
-        let mut blocks = Vec::with_capacity(dm.layers);
-        let mut moe = 0;
-        for il in 0..dm.layers {
+        let moe = dm.layers.saturating_sub(dm.dense_lead);
+        use rayon::prelude::*;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().map_err(|_| "native_load_failed")?;
+        let blocks = pool.install(|| (0..dm.layers).into_par_iter().map(|il| -> Result<Block> {
             let b = |s: &str| format!("blk.{il}.{s}");
             let mixer = |part: &str, norm: &str| -> Result<Mixer> {
                 let mut params = vec(&b(&format!("hc_{part}_base.weight")))?;
@@ -590,19 +594,18 @@ impl<'g> Glm<'g> {
             let ffn = if il < dm.dense_lead {
                 Ffn::Dense { gu: cat(&[&b("ffn_gate.weight"), &b("ffn_up.weight")])?, down: mat(&b("ffn_down.weight"))? }
             } else {
-                moe += 1;
                 Ffn::Moe {
                     router: mat(&b("ffn_gate_inp.weight"))?,
                     bias: floats(&gpu, &vec(&b("exp_probs_b.bias"))?)?,
                     gu: cat(&[&b("ffn_gate_shexp.weight"), &b("ffn_up_shexp.weight")])?,
                     down: mat(&b("ffn_down_shexp.weight"))?,
-                    bank: moe - 1,
+                    bank: il - dm.dense_lead,
                 }
             };
-            blocks.push(Block { attn_mix: mixer("attn", "attn_norm.weight")?, ffn_mix: mixer("ffn", "ffn_norm.weight")?, attention, ffn });
-        }
+            Ok(Block { attn_mix: mixer("attn", "attn_norm.weight")?, ffn_mix: mixer("ffn", "ffn_norm.weight")?, attention, ffn })
+        }).collect::<Result<Vec<_>>>())?;
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
-            eprintln!("vram blocks: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+            eprintln!("vram blocks: {} MiB free at {:.1} s", gpu.free_memory().unwrap_or(0) >> 20, built.elapsed().as_secs_f64());
         }
         let output = mat("output.weight")?;
         let out_norm = floats(&gpu, &vec("output_norm.weight")?)?;
@@ -656,7 +659,7 @@ impl<'g> Glm<'g> {
             .map(|l| (l, Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") }))
             .collect();
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
-            eprintln!("vram scratch: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+            eprintln!("vram scratch: {} MiB free at {:.1} s", gpu.free_memory().unwrap_or(0) >> 20, built.elapsed().as_secs_f64());
         }
         let rec = names.iter().map(|(_, n)| record_bytes(g, n)).max().transpose()?.unwrap_or(1);
         let hall = zeros(&gpu, SUBS * t * n)?;
@@ -720,7 +723,7 @@ impl<'g> Glm<'g> {
             Vec::new()
         };
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
-            eprintln!("vram before experts: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+            eprintln!("vram before experts: {} MiB free at {:.1} s", gpu.free_memory().unwrap_or(0) >> 20, built.elapsed().as_secs_f64());
         }
         let free = crate::experts::device_free(&gpu).saturating_sub(RESERVE) as usize;
         let budget = std::env::var("KUNO_LLM_EXPERT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20).unwrap_or(free);
@@ -823,15 +826,20 @@ impl<'g> Glm<'g> {
             // in the file are read back first; one the host has no room for is left out
             // (the extras' buffers are sized already: it may not join the device's own).
             let mut banks = p.banks;
-            for (i, b) in banks.iter_mut().enumerate() {
-                let missing: Vec<usize> = extra[i].iter().copied().filter(|&e| b.host_at(e).is_none()).collect();
-                if !missing.is_empty() {
-                    let _ = b.restore(&gpu, &missing);
-                }
-                extra[i].retain(|&e| b.host_at(e).is_some());
-                let xb = exts.as_ref().filter(|_| !extra[i].is_empty()).map(|e| (&e[i % 2], xoffs[i]));
-                b.place_from_host(&gpu, &base[i], &extra[i], xb)?;
-            }
+            // (Banks in parallel, as a load places them.)
+            use rayon::prelude::*;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
+            pool.install(|| {
+                banks.par_iter_mut().zip(extra.par_iter_mut()).enumerate().try_for_each(|(i, (b, extra))| -> Result<()> {
+                    let missing: Vec<usize> = extra.iter().copied().filter(|&e| b.host_at(e).is_none()).collect();
+                    if !missing.is_empty() {
+                        let _ = b.restore(&gpu, &missing);
+                    }
+                    extra.retain(|&e| b.host_at(e).is_some());
+                    let xb = exts.as_ref().filter(|_| !extra.is_empty()).map(|e| (&e[i % 2], xoffs[i]));
+                    b.place_from_host(&gpu, g, &names[i].1, &base[i], extra, xb)
+                })
+            })?;
             banks
         } else {
         // The whole model's host memory first (refused before anything loads).
@@ -885,7 +893,7 @@ impl<'g> Glm<'g> {
             eprintln!("experts: {per} per block on the device ({keep} + {x} extras), record {} KiB, streaming {}", rec >> 10, pre.is_some());
         }
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
-            eprintln!("vram after experts: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+            eprintln!("vram after experts: {} MiB free at {:.1} s", gpu.free_memory().unwrap_or(0) >> 20, built.elapsed().as_secs_f64());
         }
         let counts = std::env::var_os("KUNO_LLM_PROFILE_OUT").map(|_| vec![0u64; moe * dm.experts]);
         let timeline = gpu.timeline()?;
@@ -909,7 +917,7 @@ impl<'g> Glm<'g> {
         };
         let trade_stage = if asy.is_some() { Some(gpu.buffer((trades * rec) as u64)?) } else { None };
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
-            eprintln!("vram at the end: {} MiB free", gpu.free_memory().unwrap_or(0) >> 20);
+            eprintln!("vram at the end: {} MiB free at {:.1} s", gpu.free_memory().unwrap_or(0) >> 20, built.elapsed().as_secs_f64());
         }
         let image_token = match g.meta("tokenizer.ggml.tokens") {
             Some(kuno_text::MetadataValue::Array(a)) => a.iter().position(|v| matches!(v, kuno_text::MetadataValue::String(t) if t == "<|image|>")).map(|i| i as u32),
