@@ -2821,6 +2821,68 @@ impl<'g> Glm<'g> {
         Ok(true)
     }
 
+    /// Every buffer holding the sequence's state, with the bytes of it the first `pos`
+    /// positions take (position-indexed caches: that prefix; KDA states: all of them).
+    fn state_parts(&self, pos: usize) -> Vec<(&Buffer, u64)> {
+        let (pos, max) = (pos as u64, self.max_positions as u64);
+        let mut parts = Vec::new();
+        let atts = self.blocks.iter().map(|b| &b.attention).chain(self.mtp.as_ref().map(|m| &m.attention));
+        for a in atts {
+            match a {
+                Attention::Dsa { latents, idx_keys, idx_pooled, .. } => {
+                    parts.push((latents, latents.bytes() / max * pos));
+                    parts.push((idx_keys, idx_keys.bytes() / max * pos));
+                    let rows = max / 4 + 1;
+                    parts.push((idx_pooled, idx_pooled.bytes() / rows * (pos / 4 + 1).min(rows)));
+                }
+                Attention::Kda { hist, state, .. } => {
+                    parts.push((hist, hist.bytes()));
+                    parts.push((state, state.bytes()));
+                }
+            }
+        }
+        if let Some(m) = &self.mtp {
+            parts.push((&m.last, m.last.bytes()));
+        }
+        parts
+    }
+
+    /// The sequence's state as bytes (with `sequence()`, what `import_state` takes back).
+    pub fn export_state(&self) -> Result<Vec<u8>> {
+        let parts = self.state_parts(self.pos);
+        let total: u64 = parts.iter().map(|p| p.1).sum();
+        let m = self.gpu.mapped(total.max(4))?;
+        let mut at = 0;
+        let regions: Vec<Vec<(u64, u64, u64)>> = parts.iter().map(|&(_, n)| { let r = vec![(0, at, n)]; at += n; r }).collect();
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = parts.iter().zip(&regions).filter(|(p, _)| p.1 > 0).map(|(p, r)| (p.0, m.buffer(), r.as_slice())).collect();
+        self.gpu.copy_regions(&copies)?;
+        // SAFETY: the copies are done; nothing else uses the mapping.
+        let src = unsafe { m.bytes() };
+        Ok(src[..total as usize].to_vec())
+    }
+
+    /// Back to the state `export_state` gave for `history` (the tokens it had run).
+    pub fn import_state(&mut self, bytes: &[u8], history: &[u32]) -> Result<()> {
+        self.reset()?;
+        let parts = self.state_parts(history.len());
+        let total: u64 = parts.iter().map(|p| p.1).sum();
+        if total != bytes.len() as u64 || history.len() > self.max_positions {
+            return Err("native_state_invalid");
+        }
+        let m = self.gpu.mapped(total.max(4))?;
+        // SAFETY: just made; no pass uses it yet.
+        let dst = unsafe { m.bytes_mut() };
+        dst[..bytes.len()].copy_from_slice(bytes);
+        let mut at = 0;
+        let regions: Vec<Vec<(u64, u64, u64)>> = parts.iter().map(|&(_, n)| { let r = vec![(at, 0, n)]; at += n; r }).collect();
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = parts.iter().zip(&regions).filter(|(p, _)| p.1 > 0).map(|(p, r)| (m.buffer(), p.0, r.as_slice())).collect();
+        self.gpu.copy_regions(&copies)?;
+        self.pos = history.len();
+        self.history = history.to_vec();
+        self.written[..history.len()].copy_from_slice(history);
+        Ok(())
+    }
+
     /// Back to an empty sequence: every KDA state and history cleared (the position-indexed
     /// caches are overwritten as positions are run).
     pub fn reset(&mut self) -> Result<()> {
