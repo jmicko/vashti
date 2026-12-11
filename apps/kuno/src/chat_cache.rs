@@ -7,7 +7,8 @@
 //! to with each request), which never swaps (the service runs without swap). Files under an
 //! earlier key cannot be read and are deleted: every start of the gateway, and every time
 //! the system is about to suspend or hibernate (`kuno-sleep.service`, which sleep.target
-//! pulls in, signals the gateway first), the key is replaced,
+//! pulls in, signals the gateway first), the key is dropped (a new one is made only once
+//! the system is back: none is in memory while it sleeps, or in a hibernation image),
 //! the workers drop theirs (SIGUSR2), and the files go. Files name nothing: a random name,
 //! then, sealed (XChaCha20-Poly1305), the chat's tokens, and its state in sealed chunks.
 //!
@@ -58,7 +59,7 @@ static KEY: Mutex<Option<Zeroizing<[u8; 32]>>> = Mutex::new(None);
 static WORKERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// At the gateway's start: every file an earlier key sealed deleted, a new key made, and
-/// the watch for sleep started.
+/// the watch for sleep started (before sleep the key is dropped, a new one made after).
 pub fn init(state_dir: &Path) {
     let root = state_dir.join("chat-cache");
     let _ = fs::remove_dir_all(&root);
@@ -71,17 +72,30 @@ pub fn init(state_dir: &Path) {
         return;
     }
     let _ = ROOT.set(root);
-    // Before sleep: `kuno-sleep.service` (which sleep.target pulls in) sends SIGUSR2.
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()) {
-        Ok(mut notices) => {
+    // Before sleep `kuno-sleep.service` (which sleep.target pulls in) sends SIGUSR2; once
+    // the system is back (it stops) SIGUSR1.
+    use tokio::signal::unix::{SignalKind, signal};
+    match (signal(SignalKind::user_defined2()), signal(SignalKind::user_defined1())) {
+        (Ok(mut sleeping), Ok(mut back)) => {
             tokio::spawn(async move {
-                while notices.recv().await.is_some() {
-                    forget();
-                    eprintln!("kuno: chat cache cleared before sleep");
+                loop {
+                    tokio::select! {
+                        Some(()) = sleeping.recv() => {
+                            forget();
+                            eprintln!("kuno: chat cache key dropped and files cleared before sleep");
+                        }
+                        Some(()) = back.recv() => {
+                            let fresh = KEY.lock().map(|k| k.is_none()).unwrap_or(false);
+                            if fresh && rotate().is_ok() {
+                                eprintln!("kuno: chat cache key made after sleep");
+                            }
+                        }
+                        else => break,
+                    }
                 }
             });
         }
-        Err(_) => eprintln!("kuno: chat cache: no sleep notice (files are cleared when Kuno starts)"),
+        _ => eprintln!("kuno: chat cache: no sleep notice (files are cleared when Kuno starts)"),
     }
 }
 
@@ -136,9 +150,12 @@ fn parent_of(pid: u32) -> Option<u32> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Before sleep: a new key, the workers' keys dropped, every file deleted.
+/// Before sleep: the key dropped (and the workers'), every file deleted.
 fn forget() {
-    let _ = rotate();
+    // (No key until the system is back: one made now would be in a hibernation image.)
+    if let Ok(mut held) = KEY.lock() {
+        *held = None;
+    }
     if let Ok(w) = WORKERS.lock() {
         let me = std::process::id();
         for &pid in w.iter().filter(|&&p| parent_of(p) == Some(me)) {
@@ -158,11 +175,43 @@ fn forget() {
 
 // ---- The worker's side: files. ----
 
-/// Set by SIGUSR2 (the system is about to sleep): the key is dropped before anything else.
-static FORGET: AtomicBool = AtomicBool::new(false);
+/// The worker's key, in words the SIGUSR2 handler (the system is about to sleep) clears
+/// itself: none left in memory while the system sleeps, even in an idle worker.
+static WKEY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static HAS_KEY: AtomicBool = AtomicBool::new(false);
+/// Bumped by every key change (and drop): a write begun under an earlier key is deleted.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn on_forget(_: libc::c_int) {
-    FORGET.store(true, Ordering::Release);
+    HAS_KEY.store(false, Ordering::SeqCst);
+    for w in &WKEY {
+        w.store(0, Ordering::SeqCst);
+    }
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The worker's key, if it has one.
+fn worker_key() -> Option<Zeroizing<[u8; 32]>> {
+    if !HAS_KEY.load(Ordering::SeqCst) {
+        return None;
+    }
+    let mut k = Zeroizing::new([0u8; 32]);
+    for (i, w) in WKEY.iter().enumerate() {
+        k[i * 8..i * 8 + 8].copy_from_slice(&w.load(Ordering::SeqCst).to_le_bytes());
+    }
+    HAS_KEY.load(Ordering::SeqCst).then_some(k)
+}
+
+fn set_worker_key(key: &[u8; 32]) {
+    let before = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    for (i, w) in WKEY.iter().enumerate() {
+        w.store(u64::from_le_bytes(key[i * 8..i * 8 + 8].try_into().unwrap()), Ordering::SeqCst);
+    }
+    HAS_KEY.store(true, Ordering::SeqCst);
+    // (Dropped for sleep meanwhile: dropped.)
+    if GENERATION.load(Ordering::SeqCst) != before {
+        on_forget(0);
+    }
 }
 
 /// A chat on disk (what its file's sealed head says).
@@ -180,15 +229,14 @@ pub struct Entry {
 
 struct Shared {
     entries: Mutex<Vec<Entry>>,
-    /// Bumped with every key change: a write begun under an earlier key is deleted.
-    generation: AtomicU64,
 }
 
 /// A worker's cache directory: the chats in it under the current key, and a writer thread.
 pub struct Disk {
     dir: PathBuf,
     fingerprint: u64,
-    key: Option<Zeroizing<[u8; 32]>>,
+    /// The key generation its entries are for.
+    known: u64,
     shared: Arc<Shared>,
     writer: std::sync::mpsc::Sender<Sealing>,
     thread: std::thread::JoinHandle<()>,
@@ -220,7 +268,7 @@ impl Disk {
         unsafe {
             libc::signal(libc::SIGUSR2, on_forget as extern "C" fn(libc::c_int) as libc::sighandler_t);
         }
-        let shared = Arc::new(Shared { entries: Mutex::new(Vec::new()), generation: AtomicU64::new(0) });
+        let shared = Arc::new(Shared { entries: Mutex::new(Vec::new()) });
         let (writer, jobs) = std::sync::mpsc::channel::<Sealing>();
         let (d, sh) = (dir.clone(), shared.clone());
         let thread = std::thread::Builder::new()
@@ -234,7 +282,7 @@ impl Disk {
                 }
             })
             .ok()?;
-        Some(Self { dir, fingerprint, key: None, shared, writer, thread })
+        Some(Self { dir, fingerprint, known: GENERATION.load(Ordering::SeqCst), shared, writer, thread })
     }
 
     /// Waits for the writes asked for so far (the worker is exiting).
@@ -243,28 +291,30 @@ impl Disk {
         let _ = self.thread.join();
     }
 
-    /// Whether the key was dropped for sleep (then nothing is read or written until a
-    /// request brings the new one).
+    /// Whether there is no key (dropped for sleep: then nothing is read or written until a
+    /// request brings the new one). Entries under another key are forgotten.
     fn forgotten(&mut self) -> bool {
-        if FORGET.swap(false, Ordering::AcqRel) {
-            self.key = None;
-            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        let g = GENERATION.load(Ordering::SeqCst);
+        if g != self.known {
+            self.known = g;
             if let Ok(mut e) = self.shared.entries.lock() {
                 e.clear();
             }
         }
-        self.key.is_none()
+        !HAS_KEY.load(Ordering::SeqCst)
     }
 
     /// The key a request brought: a new one makes every file here unreadable (deleted), the
     /// first one finds the chats the files under it hold.
     pub fn set_key(&mut self, key: &[u8; 32]) {
-        self.forgotten();
-        if self.key.as_ref().is_some_and(|k| **k == *key) {
+        if worker_key().is_some_and(|k| *k == *key) {
+            self.forgotten();
             return;
         }
-        self.key = Some(Zeroizing::new(*key));
-        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        set_worker_key(key);
+        if self.forgotten() {
+            return;
+        }
         let mut found = Vec::new();
         for file in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let path = file.path();
@@ -285,8 +335,9 @@ impl Disk {
         if self.forgotten() {
             return;
         }
-        let Some(key) = &self.key else { return };
-        let _ = self.writer.send(Sealing { job, key: Zeroizing::new(**key), generation: self.shared.generation.load(Ordering::Acquire) });
+        let generation = GENERATION.load(Ordering::SeqCst);
+        let Some(key) = worker_key() else { return };
+        let _ = self.writer.send(Sealing { job, key, generation });
     }
 
     /// The longest chat on disk that `keys` extend (computed with `skip`): its name and length.
@@ -304,7 +355,7 @@ impl Disk {
         if self.forgotten() {
             return None;
         }
-        let key = self.key.as_ref()?.clone();
+        let key = worker_key()?;
         let path = self.dir.join(name);
         let got = read_whole(&path, &key, self.fingerprint, gpu);
         let mut e = self.shared.entries.lock().ok()?;
@@ -396,6 +447,10 @@ fn write(dir: &Path, fingerprint: u64, shared: &Shared, s: Sealing) {
         let mut tags = Vec::with_capacity(16 * count as usize);
         let mut buf = Zeroizing::new(vec![0u8; CHUNK]);
         for (i, chunk) in job.state.bytes().chunks(CHUNK).enumerate() {
+            // (The key dropped for sleep: stop now, not after the whole state.)
+            if GENERATION.load(Ordering::SeqCst) != generation {
+                return Err(std::io::Error::other("dropped"));
+            }
             let b = &mut buf[..chunk.len()];
             b.copy_from_slice(chunk);
             let aad = chunk_aad(&head_nonce, i as u64, count, len);
@@ -408,7 +463,9 @@ fn write(dir: &Path, fingerprint: u64, shared: &Shared, s: Sealing) {
         f.sync_all()
     })();
     // (A key changed meanwhile: the file is under the old one.)
-    if done.is_err() || shared.generation.load(Ordering::Acquire) != generation || FORGET.load(Ordering::Acquire) {
+    drop(c);
+    drop(key);
+    if done.is_err() || GENERATION.load(Ordering::SeqCst) != generation {
         let _ = fs::remove_file(&tmp);
         return;
     }

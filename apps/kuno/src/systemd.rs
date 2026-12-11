@@ -29,8 +29,9 @@ const RECOVERY_STATE: &str = crate::recovery::STATE_FILE;
 const CONTROL_HEALTH: &str = "/var/lib/kuno-setup/control-health.json";
 const RECOVERY_SERVICE_UNIT: &str = "[Unit]\nDescription=Recover Kuno owned inference services\n[Service]\nType=oneshot\nExecStart=/usr/local/lib/kuno/kuno auto-recover\nTimeoutStartSec=360\nUMask=0077\nLimitCORE=0\n";
 /// Before suspend or hibernation: the gateway drops its chat cache key and files (SIGUSR2 to
-/// its main process only). Pulled in by sleep.target's drop-in (nothing to enable).
-const SLEEP_SERVICE_UNIT: &str = "[Unit]\nDescription=Clear Kuno's chat cache key before sleep\nBefore=sleep.target\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=-/usr/bin/systemctl kill --kill-whom=main --signal=SIGUSR2 kuno.service\n";
+/// its main process only); once the system is back (sleep.target stops, and this with it),
+/// it makes a new key (SIGUSR1). Pulled in by sleep.target's drop-in (nothing to enable).
+const SLEEP_SERVICE_UNIT: &str = "[Unit]\nDescription=Kuno's chat cache key: dropped before sleep, made again after\nBefore=sleep.target\nDefaultDependencies=no\nStopWhenUnneeded=yes\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=-/usr/bin/systemctl kill --kill-whom=main --signal=SIGUSR2 kuno.service\nExecStop=-/usr/bin/systemctl kill --kill-whom=main --signal=SIGUSR1 kuno.service\n";
 const SLEEP_TARGET_DROP_IN: &str = "[Unit]\nWants=kuno-sleep.service\n";
 const RECOVERY_TIMER_UNIT: &str = "[Unit]\nDescription=Check Kuno inference recovery\n[Timer]\nOnActiveSec=30\nOnUnitInactiveSec=30\nRandomizedDelaySec=5\nAccuracySec=1\n[Install]\nWantedBy=timers.target\n";
 
