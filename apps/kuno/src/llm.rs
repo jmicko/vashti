@@ -3,7 +3,8 @@
 //! the enrolled settings file, its shards and MTP sidecar) and GLM 5.3 Flash (glm5-next: a
 //! directory of shards). The native text pipe (KNT2/KNT3 requests, KNR2 frames). Resumes
 //! token-exactly: the live state when the request extends it, else the longest saved point
-//! it extends, else the start. Speculates with the model's draft block where it pays.
+//! or stashed state (a chat the engine left, in host memory) it extends, else the start.
+//! Speculates with the model's draft block where it pays.
 use crate::native_protocol as wire;
 use std::io::Write;
 use std::path::PathBuf;
@@ -283,6 +284,7 @@ pub fn run_worker() -> Result<(), &'static str> {
     }
     respond(&mut output, wire::READY, &[])?;
     let mut saved = Saved::default();
+    let mut stash = Stash::new();
     let mut parked: Option<kuno_llm::model::Parked> = None;
     loop {
         let request = match wire::read_request(&mut input) {
@@ -317,6 +319,8 @@ pub fn run_worker() -> Result<(), &'static str> {
                 experts = vram;
                 if (freed.is_none_or(|f| f < bytes) || ram > 0) && live.parkable() {
                     let Some(e) = engine.take() else { continue };
+                    // (The chat it was in kept: its next request starts there, not over.)
+                    stash.keep(&e, &saved.live, saved.skip);
                     match e.park() {
                         Ok(p) => {
                             parked = Some(p);
@@ -357,6 +361,11 @@ pub fn run_worker() -> Result<(), &'static str> {
                 left = p.ram_giveable();
                 needed = p.ram_needed();
             }
+            // Stashed chats go last (a chat read again costs far more than experts read back).
+            if ram > given {
+                given += stash.give(ram - given);
+            }
+            left += stash.bytes();
             let kind = if parked.is_some() { wire::PARKED } else { wire::FREED };
             let mut reply = [0u8; 40];
             for (k, v) in [vram, given, left, experts, needed].into_iter().enumerate() {
@@ -387,7 +396,7 @@ pub fn run_worker() -> Result<(), &'static str> {
             let _ = respond(&mut output, wire::ERROR, code.as_bytes());
             return Err(code);
         }
-        serve(live, &tokenizer, &stops, context, request, &mut saved, vision.as_ref(), &mut output)?;
+        serve(live, &tokenizer, &stops, context, request, &mut saved, &mut stash, vision.as_ref(), &mut output)?;
     }
 }
 
@@ -400,6 +409,7 @@ fn serve(
     context: usize,
     request: wire::Generate,
     saved: &mut Saved,
+    stash: &mut Stash,
     vision: Option<&Vision>,
     output: &mut impl Write,
 ) -> Result<(), &'static str> {
@@ -516,16 +526,32 @@ fn serve(
     // Per position a key: its token, or for a picture's position the picture's hash and the
     // position within it (the same tokens with another picture are another sequence).
     let keys = position_keys(&tokens, pad, &images);
+    let skip = request.skip.to_bits();
+    let live = saved.live.clone();
+    let continues = !live.is_empty() && keys.len() > live.len() && keys.starts_with(&live) && engine.sequence().len() == live.len() && saved.skip == skip;
+    // Another chat (not this one's next turn, nor a reply to it again): the one the engine
+    // is in is stashed before anything overwrites it.
+    if !continues && common_prefix(&keys, &live) * 2 < live.len() {
+        stash.keep(engine, &live, saved.skip);
+    }
     // (State computed with another skip is never reused: exact replies stay exact.)
     if engine.set_skip(request.skip) {
         saved.clear();
         saved.live.clear();
     }
-    let live = saved.live.clone();
+    saved.skip = skip;
     let mut used = None;
-    let from = if !live.is_empty() && keys.len() > live.len() && keys.starts_with(&live) && engine.sequence().len() == live.len() {
+    let point = if continues { None } else { saved.best(engine, &keys, &tokens) };
+    let point_len = point.and_then(|k| saved.slots[k].as_ref().map(|p| p.len())).unwrap_or(0);
+    let stashed = if continues { None } else { stash.best(&keys, skip).filter(|&i| stash.len_of(i) >= point_len + STASH_GAIN) };
+    let from = if continues {
         live.len()
-    } else if let Some(slot) = saved.best(engine, &keys, &tokens) {
+    } else if let Some(i) = stashed {
+        // (Saved points are not kept by a state put back.)
+        saved.clear();
+        engine.forget_points();
+        stash.restore(engine, i).unwrap_or(0)
+    } else if let Some(slot) = point {
         match engine.rewind(slot) {
             Ok(true) => {
                 used = Some(slot);
@@ -665,6 +691,124 @@ struct Saved {
     clock: u64,
     /// The live state's position keys (the prompt's, then the reply's tokens).
     live: Vec<u64>,
+    /// The skip the live state was computed with (its bits).
+    skip: u32,
+}
+
+/// Positions a stashed state must hold beyond what the engine resumes from otherwise (a
+/// state put back costs about as much as reading this many).
+const STASH_GAIN: usize = 64;
+/// Shorter sequences are read again rather than stashed.
+const STASH_MIN: usize = 256;
+/// Host memory stashes take at most, and per GiB of the host's capacity.
+const STASH_MAX: u64 = 4 << 30;
+const STASH_PER_GIB: u64 = 32 << 20;
+
+/// Sequences' states kept in host memory when the engine leaves them (for another chat, or
+/// parking for another model): a request extending one starts from it instead of reading it
+/// again. Content: in this process's memory only (never swapped: the worker runs without),
+/// the least recently used dropped past the cap, every one given up when memory is asked back.
+struct Stash {
+    entries: Vec<Stashed>,
+    clock: u64,
+    cap: u64,
+}
+
+struct Stashed {
+    keys: Zeroizing<Vec<u64>>,
+    tokens: Zeroizing<Vec<u32>>,
+    skip: u32,
+    state: kuno_llm::model::State,
+    used: u64,
+}
+
+impl Drop for Stashed {
+    fn drop(&mut self) {
+        // (Released memory is cleared by the kernel before reuse; this clears it now.)
+        zeroize::Zeroize::zeroize(self.state.bytes_mut());
+    }
+}
+
+impl Stash {
+    fn new() -> Self {
+        let capacity = kuno_image::host_memory::capacity().unwrap_or(0);
+        Self { entries: Vec::new(), clock: 0, cap: (capacity >> 30).saturating_mul(STASH_PER_GIB).min(STASH_MAX) }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.state.len()).sum()
+    }
+
+    fn len_of(&self, i: usize) -> usize {
+        self.entries[i].keys.len()
+    }
+
+    /// Stashes the engine's state, whose positions' keys are `keys` (computed with `skip`),
+    /// if it is long enough and host memory allows (else nothing: it is read again).
+    fn keep(&mut self, engine: &Engine, keys: &[u64], skip: u32) {
+        if keys.len() < STASH_MIN || engine.sequence().len() != keys.len() || self.cap == 0 {
+            return;
+        }
+        self.clock += 1;
+        if let Some(e) = self.entries.iter_mut().find(|e| e.skip == skip && *e.keys == *keys) {
+            e.used = self.clock;
+            return;
+        }
+        // (A rough bound first: states run about 64 KiB a position.)
+        if kuno_image::host_memory::take((keys.len() as u64) << 17).is_err() {
+            return;
+        }
+        let Ok(state) = engine.export_state() else { return };
+        if state.len() > self.cap {
+            return;
+        }
+        // Those it extends say nothing more.
+        self.entries.retain(|e| !(e.skip == skip && keys.starts_with(&e.keys)));
+        self.entries.push(Stashed { keys: Zeroizing::new(keys.to_vec()), tokens: Zeroizing::new(engine.sequence().to_vec()), skip, state, used: self.clock });
+        while self.bytes() > self.cap {
+            self.drop_oldest();
+        }
+    }
+
+    /// The longest stashed state the request's `keys` extend (computed with `skip`).
+    fn best(&self, keys: &[u64], skip: u32) -> Option<usize> {
+        (0..self.entries.len())
+            .filter(|&i| {
+                let e = &self.entries[i];
+                e.skip == skip && e.keys.len() < keys.len() && keys.starts_with(&e.keys)
+            })
+            .max_by_key(|&i| self.entries[i].keys.len())
+    }
+
+    /// Puts entry `i` back in the engine: the position it resumes from (an error: the engine
+    /// is reset by the caller and reads from the start).
+    fn restore(&mut self, engine: &mut Engine, i: usize) -> Result<usize, &'static str> {
+        self.clock += 1;
+        let e = &mut self.entries[i];
+        e.used = self.clock;
+        engine.import_state(&e.state, &e.tokens)?;
+        Ok(e.tokens.len())
+    }
+
+    fn drop_oldest(&mut self) -> u64 {
+        let Some(i) = (0..self.entries.len()).min_by_key(|&i| self.entries[i].used) else { return 0 };
+        self.entries.swap_remove(i).state.len()
+    }
+
+    /// Gives up at least `bytes` of host memory if it holds that much (least recently used
+    /// first): the bytes given.
+    fn give(&mut self, bytes: u64) -> u64 {
+        let mut given = 0;
+        while given < bytes && !self.entries.is_empty() {
+            given += self.drop_oldest();
+        }
+        given
+    }
+}
+
+/// How many leading keys `a` and `b` share.
+fn common_prefix(a: &[u64], b: &[u64]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// A request's picture, decoded and sized (`cells` image tokens), and its content hash.

@@ -20,7 +20,7 @@ fn main() {
     let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
     let gpu = Gpu::open_copy(Select::Vendor(0x8086)).expect("gpu");
     let t0 = std::time::Instant::now();
-    let mut m = Glm::new(&g, gpu, (ids.len() + n + 64).next_multiple_of(1024)).expect("engine");
+    let mut m = Glm::new(&g, gpu.clone(), (ids.len() + n + 64).next_multiple_of(1024)).expect("engine");
     eprintln!("loaded in {:.1}s; prompt {} tokens", t0.elapsed().as_secs_f64(), ids.len());
     let reply = |m: &mut Glm| -> Vec<u32> {
         let mut out = Vec::new();
@@ -56,7 +56,7 @@ fn main() {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
     let path = std::env::var("CACHE_FILE").unwrap_or_else(|_| "glm_cache.bin".into());
     let t = std::time::Instant::now();
-    let sealed = cipher.encrypt(Nonce::from_slice(&nonce), state.as_slice()).expect("encrypt");
+    let sealed = cipher.encrypt(Nonce::from_slice(&nonce), state.bytes()).expect("encrypt");
     let t_encrypt = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
     {
@@ -72,10 +72,12 @@ fn main() {
     let opened = cipher.decrypt(Nonce::from_slice(&nonce), read.as_slice()).expect("decrypt");
     let t_decrypt = t.elapsed().as_secs_f64();
     std::fs::remove_file(&path).ok();
-    assert!(opened == state);
+    assert!(opened == state.bytes());
+    let mut back = kuno_llm::model::State::empty(&gpu, opened.len() as u64).expect("room");
+    back.bytes_mut().copy_from_slice(&opened);
 
     let t = std::time::Instant::now();
-    m.import_state(&opened, &history).expect("import");
+    m.import_state(&back, &history).expect("import");
     let t_import = t.elapsed().as_secs_f64();
     m.forward(last).expect("last");
     let b = reply(&mut m);

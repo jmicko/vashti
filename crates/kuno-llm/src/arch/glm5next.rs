@@ -2847,8 +2847,9 @@ impl<'g> Glm<'g> {
         parts
     }
 
-    /// The sequence's state as bytes (with `sequence()`, what `import_state` takes back).
-    pub fn export_state(&self) -> Result<Vec<u8>> {
+    /// The sequence's state, copied to host memory (with `sequence()`, what `import_state`
+    /// takes back).
+    pub fn export_state(&self) -> Result<crate::model::State> {
         let parts = self.state_parts(self.pos);
         let total: u64 = parts.iter().map(|p| p.1).sum();
         let m = self.gpu.mapped(total.max(4))?;
@@ -2856,26 +2857,23 @@ impl<'g> Glm<'g> {
         let regions: Vec<Vec<(u64, u64, u64)>> = parts.iter().map(|&(_, n)| { let r = vec![(0, at, n)]; at += n; r }).collect();
         let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = parts.iter().zip(&regions).filter(|(p, _)| p.1 > 0).map(|(p, r)| (p.0, m.buffer(), r.as_slice())).collect();
         self.gpu.copy_regions(&copies)?;
-        // SAFETY: the copies are done; nothing else uses the mapping.
-        let src = unsafe { m.bytes() };
-        Ok(src[..total as usize].to_vec())
+        Ok(crate::model::State::new(m, total))
     }
 
     /// Back to the state `export_state` gave for `history` (the tokens it had run).
-    pub fn import_state(&mut self, bytes: &[u8], history: &[u32]) -> Result<()> {
-        self.reset()?;
-        let parts = self.state_parts(history.len());
-        let total: u64 = parts.iter().map(|p| p.1).sum();
-        if total != bytes.len() as u64 || history.len() > self.max_positions {
+    pub fn import_state(&mut self, state: &crate::model::State, history: &[u32]) -> Result<()> {
+        if history.len() > self.max_positions {
             return Err("native_state_invalid");
         }
-        let m = self.gpu.mapped(total.max(4))?;
-        // SAFETY: just made; no pass uses it yet.
-        let dst = unsafe { m.bytes_mut() };
-        dst[..bytes.len()].copy_from_slice(bytes);
+        let total: u64 = self.state_parts(history.len()).iter().map(|p| p.1).sum();
+        if total != state.len() {
+            return Err("native_state_invalid");
+        }
+        self.reset()?;
+        let parts = self.state_parts(history.len());
         let mut at = 0;
         let regions: Vec<Vec<(u64, u64, u64)>> = parts.iter().map(|&(_, n)| { let r = vec![(at, 0, n)]; at += n; r }).collect();
-        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = parts.iter().zip(&regions).filter(|(p, _)| p.1 > 0).map(|(p, r)| (m.buffer(), p.0, r.as_slice())).collect();
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = parts.iter().zip(&regions).filter(|(p, _)| p.1 > 0).map(|(p, r)| (state.buffer(), p.0, r.as_slice())).collect();
         self.gpu.copy_regions(&copies)?;
         self.pos = history.len();
         self.history = history.to_vec();
@@ -2974,5 +2972,11 @@ impl crate::model::Model for Glm<'_> {
     }
     fn park(self: Box<Self>) -> Result<crate::model::Parked> {
         Glm::park(*self)
+    }
+    fn export_state(&self) -> Result<crate::model::State> {
+        Glm::export_state(self)
+    }
+    fn import_state(&mut self, state: &crate::model::State, history: &[u32]) -> Result<()> {
+        Glm::import_state(self, state, history)
     }
 }

@@ -41,6 +41,17 @@ pub trait Model {
     fn park(self: Box<Self>) -> Result<Parked> {
         Err("experts_not_resizable")
     }
+    /// The sequence's state (every cache its positions filled, recurrent states), copied to
+    /// host memory: with `sequence()`, what `import_state` takes back. Between requests.
+    fn export_state(&self) -> Result<State> {
+        Err("state_unsupported")
+    }
+    /// Back to a state `export_state` gave for `history` (the tokens it had run): saved
+    /// points are not kept. Between requests.
+    fn import_state(&mut self, state: &State, history: &[u32]) -> Result<()> {
+        let _ = (state, history);
+        Err("state_unsupported")
+    }
     /// The share of drafts recently accepted under which a step drafts only one ahead (a
     /// rejected later draft costs more than it saves), or None: always all.
     /// Leaves out light experts its CPU would compute (`skip`: their share of a token's chosen
@@ -131,6 +142,41 @@ pub trait Model {
             x = *ys.last().ok_or("native_worker_failed")?;
         }
         Ok(())
+    }
+}
+
+/// A sequence's saved state (`Model::export_state`): host memory the device copies from
+/// and to directly (it holds what was written: content, never written to disk as is).
+pub struct State {
+    mem: kuno_image::engine::gpu::Mapped,
+    len: u64,
+}
+
+impl State {
+    pub fn new(mem: kuno_image::engine::gpu::Mapped, len: u64) -> Self {
+        Self { mem, len }
+    }
+    /// Room for a state of `len` bytes, to fill through `bytes_mut` (one read back from disk).
+    pub fn empty(gpu: &kuno_image::engine::gpu::Gpu, len: u64) -> Result<Self> {
+        Ok(Self { mem: gpu.mapped(len.max(4))?, len })
+    }
+    /// Its bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn buffer(&self) -> &kuno_image::engine::gpu::Buffer {
+        self.mem.buffer()
+    }
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: only the passes of `export_state` and `import_state` touch it, and they wait.
+        unsafe { &self.mem.bytes()[..self.len as usize] }
+    }
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above; `&mut self` makes the slice the only one.
+        unsafe { &mut self.mem.bytes_mut()[..self.len as usize] }
     }
 }
 
