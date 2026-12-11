@@ -431,4 +431,14 @@ impl crate::model::Model for DeepseekOcr<'_> {
     fn forget_points(&mut self) {
         self.points = [None; POINTS];
     }
+    fn scrub(&mut self) -> Result<()> {
+        let mut bufs: Vec<&Buffer> = self.blocks.iter().flat_map(|b| [&b.kc, &b.vc]).collect();
+        bufs.extend([&self.s.x, &self.s.xn, &self.s.q, &self.s.att]);
+        self.gpu.zero(&bufs)?;
+        self.image.iter_mut().for_each(|v| *v = 0.0);
+        self.written.iter_mut().for_each(|w| *w = u32::MAX);
+        self.history.iter_mut().for_each(|t| *t = 0);
+        self.forget_points();
+        crate::model::Model::reset(self)
+    }
 }

@@ -3002,6 +3002,120 @@ impl<'g> Qwen4Exp<'g> {
         Ok(true)
     }
 
+    /// Every buffer holding the sequence's state, with the byte range of it the first `pos`
+    /// positions take (position-indexed caches: that prefix; recurrent states and
+    /// convolution histories: all of them), and the main model's streams at the draft block's
+    /// next cell (row `res_row`).
+    fn state_parts(&self, pos: usize, res_row: usize) -> Vec<(&Buffer, u64, u64)> {
+        let (pos, max) = (pos as u64, self.max_positions as u64);
+        let mut parts = Vec::new();
+        for layer in &self.layers {
+            match &layer.mixer {
+                Mixer::Gdn { hist, state, .. } => {
+                    parts.push((hist, 0, hist.bytes()));
+                    parts.push((state, 0, state.bytes()));
+                }
+                Mixer::Qsa { kc, vc, ikeys, pooled, .. } => {
+                    for b in [kc, vc, ikeys] {
+                        parts.push((b, 0, b.bytes() / max * pos));
+                    }
+                    let rows = max / BS as u64 + 16;
+                    parts.push((pooled, 0, pooled.bytes() / rows * (pos / BS as u64 + 1).min(rows)));
+                }
+            }
+        }
+        parts.push((&self.ple.hist, 0, self.ple.hist.bytes()));
+        if let Some(m) = &self.mtp {
+            parts.push((&m.kc, 0, m.kc.bytes() / max * pos));
+            parts.push((&m.vc, 0, m.vc.bytes() / max * pos));
+            let row = (HC * self.dm.d * 4) as u64;
+            parts.push((&self.s.res, res_row as u64 * row, row));
+        }
+        parts
+    }
+
+    /// The sequence's state, copied to host memory (with `sequence()`, what `import_state`
+    /// takes back): the device's parts, then per position its rotary position after it, then
+    /// the draft block's next cell.
+    pub fn export_state(&self) -> Result<crate::model::State> {
+        let parts = self.state_parts(self.pos, self.mtp_row);
+        let device: u64 = parts.iter().map(|p| p.2).sum();
+        let total = device + 4 * self.pos as u64 + 4;
+        let m = self.gpu.mapped(total)?;
+        let mut at = 0;
+        let regions: Vec<Vec<(u64, u64, u64)>> = parts.iter().map(|&(_, off, n)| { let r = vec![(off, at, n)]; at += n; r }).collect();
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = parts.iter().zip(&regions).filter(|(p, _)| p.2 > 0).map(|(p, r)| (p.0, m.buffer(), r.as_slice())).collect();
+        self.gpu.copy_regions(&copies)?;
+        let mut state = crate::model::State::new(m, total);
+        let tail = &mut state.bytes_mut()[device as usize..];
+        for (c, &r) in self.rot_next[..self.pos].iter().enumerate() {
+            tail[c * 4..c * 4 + 4].copy_from_slice(&r.to_le_bytes());
+        }
+        tail[self.pos * 4..].copy_from_slice(&(self.mtp_pos as u32).to_le_bytes());
+        Ok(state)
+    }
+
+    /// Back to the state `export_state` gave for `history` (the tokens it had run).
+    pub fn import_state(&mut self, state: &crate::model::State, history: &[u32]) -> Result<()> {
+        let len = history.len();
+        if len == 0 || len > self.max_positions {
+            return Err("native_state_invalid");
+        }
+        let device: u64 = self.state_parts(len, 0).iter().map(|p| p.2).sum();
+        if device + 4 * len as u64 + 4 != state.len() {
+            return Err("native_state_invalid");
+        }
+        let tail = &state.bytes()[device as usize..];
+        let word = |c: usize| u32::from_le_bytes(tail[c * 4..c * 4 + 4].try_into().unwrap());
+        let mtp_pos = word(len) as usize;
+        if mtp_pos >= len {
+            return Err("native_state_invalid");
+        }
+        self.reset()?;
+        let parts = self.state_parts(len, 0);
+        let mut at = 0;
+        let regions: Vec<Vec<(u64, u64, u64)>> = parts.iter().map(|&(_, off, n)| { let r = vec![(at, off, n)]; at += n; r }).collect();
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = parts.iter().zip(&regions).filter(|(p, _)| p.2 > 0).map(|(p, r)| (state.buffer(), p.0, r.as_slice())).collect();
+        self.gpu.copy_regions(&copies)?;
+        for c in 0..len {
+            self.rot_next[c] = word(c);
+        }
+        self.pos = len;
+        self.history = history.to_vec();
+        self.written[..len].copy_from_slice(history);
+        let n = self.ple.hash.history_len();
+        for &tok in &self.history[len.saturating_sub(n)..] {
+            self.ple.hash.rows_and_advance(tok as i32, &mut self.ple.history).map_err(|_| "ple_failed")?;
+        }
+        self.mtp_pos = mtp_pos;
+        self.mtp_row = 0;
+        Ok(())
+    }
+
+    /// Back to an empty sequence with every cache, state, point, snapshot, picture and the
+    /// last forward's streams zeroed, and the token history too (`Model::scrub`).
+    pub fn scrub(&mut self) -> Result<()> {
+        let mut bufs: Vec<&Buffer> = self.state_parts(self.max_positions, 0).into_iter().map(|p| p.0).collect();
+        for pt in &self.points {
+            bufs.extend(pt.states.iter());
+            bufs.extend([&pt.ple, &pt.r]);
+        }
+        for sn in &self.snaps {
+            bufs.extend([&sn.state, &sn.conv]);
+        }
+        bufs.extend([&self.ple_snap, &self.s.res, &self.s.x, &self.s.blk, &self.s.norm]);
+        bufs.extend(self.carry.iter().flatten());
+        self.gpu.zero(&bufs)?;
+        self.forget_points();
+        for rows in self.images.iter_mut().map(|i| &mut i.3).chain(self.pending_images.iter_mut().map(|e| &mut e.rows)) {
+            rows.iter_mut().for_each(|v| *v = 0.0);
+        }
+        self.images.clear();
+        self.pending_images.clear();
+        self.history.iter_mut().for_each(|t| *t = 0);
+        self.reset()
+    }
+
     fn copy_point(&mut self, k: usize, save: bool) -> Result<()> {
 
         let dm = self.dm;
@@ -3119,6 +3233,15 @@ impl crate::model::Model for Qwen4Exp<'_> {
     }
     fn reset(&mut self) -> Result<()> {
         Qwen4Exp::reset(self)
+    }
+    fn scrub(&mut self) -> Result<()> {
+        Qwen4Exp::scrub(self)
+    }
+    fn export_state(&self) -> Result<crate::model::State> {
+        Qwen4Exp::export_state(self)
+    }
+    fn import_state(&mut self, state: &crate::model::State, history: &[u32]) -> Result<()> {
+        Qwen4Exp::import_state(self, state, history)
     }
     fn forget_points(&mut self) {
         Qwen4Exp::forget_points(self)

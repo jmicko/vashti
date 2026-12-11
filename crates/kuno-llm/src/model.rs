@@ -87,6 +87,11 @@ pub trait Model {
     fn rewind(&mut self, k: usize) -> Result<bool>;
     /// Back to an empty sequence.
     fn reset(&mut self) -> Result<()>;
+    /// Back to an empty sequence with nothing of the chats it ran left in its memory: every
+    /// cache, recurrent state, saved point and token history zeroed. Before the system
+    /// sleeps (device memory is copied to host memory then, and so into any hibernation
+    /// image). Between requests.
+    fn scrub(&mut self) -> Result<()>;
     /// Drops every saved point.
     fn forget_points(&mut self);
 

@@ -2881,6 +2881,26 @@ impl<'g> Glm<'g> {
         Ok(())
     }
 
+    /// Back to an empty sequence with every cache, state, point, snapshot and the last
+    /// forward's streams zeroed, and the token history too (`Model::scrub`).
+    pub fn scrub(&mut self) -> Result<()> {
+        let mut bufs: Vec<&Buffer> = self.state_parts(self.max_positions).into_iter().map(|p| p.0).collect();
+        for pt in &self.points {
+            bufs.extend(pt.states.iter());
+            bufs.push(&pt.last);
+        }
+        bufs.extend(self.snaps.iter().flatten());
+        bufs.extend([&self.hall, &self.s.x, &self.s.normed, &self.s.blk, &self.s.out]);
+        bufs.extend(self.carry.iter().flatten());
+        if let Some(m) = &self.mtp {
+            bufs.extend([&m.res, &m.h, &m.cat, &m.inp, &m.post]);
+        }
+        self.gpu.zero(&bufs)?;
+        self.forget_points();
+        self.history.iter_mut().for_each(|t| *t = 0);
+        self.reset()
+    }
+
     /// Back to an empty sequence: every KDA state and history cleared (the position-indexed
     /// caches are overwritten as positions are run).
     pub fn reset(&mut self) -> Result<()> {
@@ -2954,6 +2974,9 @@ impl crate::model::Model for Glm<'_> {
     }
     fn reset(&mut self) -> Result<()> {
         Glm::reset(self)
+    }
+    fn scrub(&mut self) -> Result<()> {
+        Glm::scrub(self)
     }
     fn forget_points(&mut self) {
         Glm::forget_points(self)

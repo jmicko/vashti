@@ -9,7 +9,11 @@
 //! the system is about to suspend or hibernate (`kuno-sleep.service`, which sleep.target
 //! pulls in, signals the gateway first), the key is dropped (a new one is made only once
 //! the system is back: none is in memory while it sleeps, or in a hibernation image),
-//! the workers drop theirs (SIGUSR2), and the files go. Files name nothing: a random name,
+//! the workers drop theirs (SIGUSR2), and the files go. The workers also clear every chat
+//! they hold in memory (host and device: device memory is copied to host memory before
+//! sleep, and host memory into any hibernation image), and `kuno-sleep.service` holds the
+//! system back until they have (or a few seconds passed: a worker in the middle of a reply
+//! clears after it). Files name nothing: a random name,
 //! then, sealed (XChaCha20-Poly1305), the chat's tokens, and its state in sealed chunks.
 //!
 //! Disk use is bounded per model, and a file is written only when the disk keeps a floor of
@@ -34,6 +38,13 @@ pub const DISK_MAX: u64 = 16 << 30;
 /// Free space a write must leave: this much, and at least this share of the filesystem.
 pub const FREE_MIN: u64 = 10 << 30;
 pub const FREE_SHARE: u64 = 20; // (1/20: 5 %)
+/// A worker's file saying it cleared its chats for sleep (then its process id).
+const CLEARED: &str = ".cleared-";
+/// The gateway's, in the cache's root: every worker cleared (or the wait for them over);
+/// `kuno-sleep.service` waits for it before the system sleeps.
+pub const READY: &str = ".ready-for-sleep";
+/// How long the gateway waits for workers (one in the middle of a reply clears after it).
+const CLEAR_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Random bytes from the kernel.
 pub fn random(out: &mut [u8]) -> Result<(), &'static str> {
@@ -81,10 +92,25 @@ pub fn init(state_dir: &Path) {
                 loop {
                     tokio::select! {
                         Some(()) = sleeping.recv() => {
-                            forget();
-                            eprintln!("kuno: chat cache key dropped and files cleared before sleep");
+                            if let Some(root) = ROOT.get() {
+                                let _ = fs::remove_file(root.join(READY));
+                            }
+                            let workers = forget();
+                            let all = wait_cleared(&workers).await;
+                            trim();
+                            if let Some(root) = ROOT.get() {
+                                let _ = fs::File::create(root.join(READY));
+                            }
+                            if all {
+                                eprintln!("kuno: chats cleared before sleep (key, files, workers' memory)");
+                            } else {
+                                eprintln!("kuno: chats cleared before sleep (key, files; a worker busy with a reply clears after it)");
+                            }
                         }
                         Some(()) = back.recv() => {
+                            if let Some(root) = ROOT.get() {
+                                let _ = fs::remove_file(root.join(READY));
+                            }
                             let fresh = KEY.lock().map(|k| k.is_none()).unwrap_or(false);
                             if fresh && rotate().is_ok() {
                                 eprintln!("kuno: chat cache key made after sleep");
@@ -150,18 +176,12 @@ fn parent_of(pid: u32) -> Option<u32> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Before sleep: the key dropped (and the workers'), every file deleted.
-fn forget() {
+/// Before sleep: the key dropped, every file deleted, and the workers told (they drop
+/// theirs and clear every chat they hold): the workers told.
+fn forget() -> Vec<u32> {
     // (No key until the system is back: one made now would be in a hibernation image.)
     if let Ok(mut held) = KEY.lock() {
         *held = None;
-    }
-    if let Ok(w) = WORKERS.lock() {
-        let me = std::process::id();
-        for &pid in w.iter().filter(|&&p| parent_of(p) == Some(me)) {
-            // SAFETY: a signal to our own child (its handler only stores to atomics).
-            unsafe { libc::kill(pid as i32, libc::SIGUSR2) };
-        }
     }
     if let Some(root) = ROOT.get() {
         // (The directories stay: the workers may write only in theirs as it is.)
@@ -170,6 +190,42 @@ fn forget() {
                 let _ = fs::remove_file(file.path());
             }
         }
+    }
+    let mut told = Vec::new();
+    if let Ok(w) = WORKERS.lock() {
+        let me = std::process::id();
+        for &pid in w.iter().filter(|&&p| parent_of(p) == Some(me)) {
+            // SAFETY: a signal to our own child (its handler only stores to atomics).
+            if unsafe { libc::kill(pid as i32, libc::SIGUSR2) } == 0 {
+                told.push(pid);
+            }
+        }
+    }
+    told
+}
+
+/// Waits (up to `CLEAR_WAIT`) for every worker told to say it cleared its chats: whether all did.
+async fn wait_cleared(workers: &[u32]) -> bool {
+    let Some(root) = ROOT.get() else { return true };
+    let started = std::time::Instant::now();
+    loop {
+        let mut said = Vec::new();
+        for dir in fs::read_dir(root).into_iter().flatten().flatten() {
+            for file in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+                if let Some(pid) = file.file_name().to_str().and_then(|n| n.strip_prefix(CLEARED)).and_then(|p| p.parse::<u32>().ok()) {
+                    said.push(pid);
+                }
+            }
+        }
+        // (A worker that exited meanwhile holds nothing.)
+        let me = std::process::id();
+        if workers.iter().all(|p| said.contains(p) || parent_of(*p) != Some(me)) {
+            return true;
+        }
+        if started.elapsed() >= CLEAR_WAIT {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 
@@ -182,12 +238,51 @@ static HAS_KEY: AtomicBool = AtomicBool::new(false);
 /// Bumped by every key change (and drop): a write begun under an earlier key is deleted.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Bumped by every sleep notice (the worker then clears every chat it holds).
+static SLEEPS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn on_sleep(_: libc::c_int) {
+    on_forget(0);
+    SLEEPS.fetch_add(1, Ordering::SeqCst);
+}
+
 extern "C" fn on_forget(_: libc::c_int) {
     HAS_KEY.store(false, Ordering::SeqCst);
     for w in &WKEY {
         w.store(0, Ordering::SeqCst);
     }
     GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// In a language worker: the sleep notice (SIGUSR2) drops its key at once and counts.
+pub fn watch_sleep() {
+    // SAFETY: the handler only stores to atomics.
+    unsafe {
+        libc::signal(libc::SIGUSR2, on_sleep as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
+}
+
+/// Sleep notices so far (a change: clear every chat held).
+pub fn sleeps() -> u64 {
+    SLEEPS.load(Ordering::SeqCst)
+}
+
+/// A worker's word that it holds no chat any more (a file the gateway waits for before
+/// the system sleeps).
+pub fn cleared() {
+    if let Some(dir) = std::env::var_os(ENV).map(PathBuf::from).filter(|d| d.is_absolute()) {
+        let _ = fs::File::create(dir.join(format!("{CLEARED}{}", std::process::id())));
+    }
+}
+
+/// Unused heap memory given back to the system (freed buffers that held chats are then not
+/// in this process's memory, nor in a hibernation image).
+pub fn trim() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: plain allocator call.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// The worker's key, if it has one.
@@ -258,16 +353,13 @@ struct Sealing {
 
 impl Disk {
     /// The worker's directory (from `ENV`, if the gateway gave one), for the model whose
-    /// files have `fingerprint`. Installs the SIGUSR2 handler.
+    /// files have `fingerprint`. Installs the sleep notice's handler (`watch_sleep`).
     pub fn open(fingerprint: u64) -> Option<Self> {
         let dir = PathBuf::from(std::env::var_os(ENV)?);
         if !dir.is_absolute() || !dir.is_dir() {
             return None;
         }
-        // SAFETY: the handler only stores to an atomic.
-        unsafe {
-            libc::signal(libc::SIGUSR2, on_forget as extern "C" fn(libc::c_int) as libc::sighandler_t);
-        }
+        watch_sleep();
         let shared = Arc::new(Shared { entries: Mutex::new(Vec::new()) });
         let (writer, jobs) = std::sync::mpsc::channel::<Sealing>();
         let (d, sh) = (dir.clone(), shared.clone());
@@ -283,6 +375,19 @@ impl Disk {
             })
             .ok()?;
         Some(Self { dir, fingerprint, known: GENERATION.load(Ordering::SeqCst), shared, writer, thread })
+    }
+
+    /// Before sleep: every chat it knows forgotten, every file here deleted (a write under
+    /// way stops: its key is gone).
+    pub fn forget_all(&mut self) {
+        self.known = GENERATION.load(Ordering::SeqCst);
+        let Ok(mut e) = self.shared.entries.lock() else { return };
+        e.clear();
+        for file in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            if !file.file_name().to_string_lossy().starts_with(CLEARED) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
     }
 
     /// Waits for the writes asked for so far (the worker is exiting).
@@ -465,23 +570,23 @@ fn write(dir: &Path, fingerprint: u64, shared: &Shared, s: Sealing) {
     // (A key changed meanwhile: the file is under the old one.)
     drop(c);
     drop(key);
-    if done.is_err() || GENERATION.load(Ordering::SeqCst) != generation {
+    // (Checked and renamed under the lock `forget_all` takes: a file is either deleted by it
+    // or never named.)
+    let Ok(mut e) = shared.entries.lock() else {
+        let _ = fs::remove_file(&tmp);
+        return;
+    };
+    if done.is_err() || GENERATION.load(Ordering::SeqCst) != generation || fs::rename(&tmp, dir.join(&name)).is_err() {
         let _ = fs::remove_file(&tmp);
         return;
     }
-    if fs::rename(&tmp, dir.join(&name)).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return;
+    // (Those it extends say nothing more.)
+    let gone: Vec<String> = e.iter().filter(|x| x.skip == job.skip && job.keys.starts_with(&x.keys)).map(|x| x.name.clone()).collect();
+    for n in &gone {
+        let _ = fs::remove_file(dir.join(n));
     }
-    if let Ok(mut e) = shared.entries.lock() {
-        // (Those it extends say nothing more.)
-        let gone: Vec<String> = e.iter().filter(|x| x.skip == job.skip && job.keys.starts_with(&x.keys)).map(|x| x.name.clone()).collect();
-        for n in &gone {
-            let _ = fs::remove_file(dir.join(n));
-        }
-        e.retain(|x| !gone.contains(&x.name));
-        e.push(Entry { name, keys: job.keys, tokens: job.tokens, skip: job.skip, len, size, used: now() });
-    }
+    e.retain(|x| !gone.contains(&x.name));
+    e.push(Entry { name, keys: job.keys, tokens: job.tokens, skip: job.skip, len, size, used: now() });
 }
 
 /// Deletes the least recently used chats until `size` more bytes fit under the model's cap

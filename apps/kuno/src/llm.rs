@@ -198,8 +198,9 @@ pub fn run_worker() -> Result<(), &'static str> {
         return Err("unknown_argument");
     }
     kuno_audio::use_physical_cores();
-    let mut input = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
+    // (Unbuffered: the standard streams' buffers would keep the last request's and reply's
+    // bytes in memory after they are served.)
+    let mut output = Frames::default();
     let opened = (|| {
         let (shards, mtp) = sources(&settings_path)?;
         let model = kuno_llm::Gguf::open(&shards).map_err(|_| "native_load_failed")?;
@@ -284,12 +285,42 @@ pub fn run_worker() -> Result<(), &'static str> {
     unsafe {
         libc::signal(libc::SIGUSR1, on_pause as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
+    crate::chat_cache::watch_sleep();
     respond(&mut output, wire::READY, &[])?;
     let mut saved = Saved::default();
     let mut stash = Stash::new(device.clone(), crate::chat_cache::Disk::open(files));
     let mut parked: Option<kuno_llm::model::Parked> = None;
+    // Requests read beside the loop, which meanwhile watches for the system's sleep notice:
+    // then every chat held is cleared at once (between requests; after one under way).
+    let (sender, requests) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("requests".into())
+        .spawn(move || {
+            // SAFETY: standard input, read only here (never through `std::io::stdin`).
+            let mut input = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(0) });
+            loop {
+                let r = wire::read_request(&mut *input);
+                let more = matches!(r, Ok(Some(_)));
+                if sender.send(r).is_err() || !more {
+                    return;
+                }
+            }
+        })
+        .map_err(|_| "native_worker_failed")?;
+    let mut sleeps = crate::chat_cache::sleeps();
     loop {
-        let request = match wire::read_request(&mut input) {
+        let next = loop {
+            if crate::chat_cache::sleeps() != sleeps {
+                sleeps = crate::chat_cache::sleeps();
+                clear_for_sleep(engine.as_mut(), &mut saved, &mut stash)?;
+            }
+            match requests.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(r) => break r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("native_request_invalid"),
+            }
+        };
+        let request = match next {
             // (A pause asked for before this request is not for it.)
             Ok(Some(r)) => {
                 PAUSE.store(false, std::sync::atomic::Ordering::Release);
@@ -409,6 +440,42 @@ pub fn run_worker() -> Result<(), &'static str> {
             return Err(code);
         }
         serve(live, &tokenizer, &stops, context, request, &mut saved, &mut stash, vision.as_ref(), &mut output)?;
+    }
+}
+
+/// Before the system sleeps: every chat the worker holds cleared (stashed states, the
+/// disk's index and files, the live chat's device state and saved points, token histories),
+/// freed memory given back, and the gateway told. A failure ends the worker (its memory
+/// then goes with it).
+fn clear_for_sleep(engine: Option<&mut Engine>, saved: &mut Saved, stash: &mut Stash) -> Result<(), &'static str> {
+    stash.forget_all();
+    saved.live.iter_mut().for_each(|k| *k = 0);
+    *saved = Saved::default();
+    if let Some(e) = engine {
+        e.scrub().map_err(|_| "native_worker_failed")?;
+    }
+    crate::chat_cache::trim();
+    crate::chat_cache::cleared();
+    Ok(())
+}
+
+/// Standard output, unbuffered: each frame gathered (zeroed after) and written whole.
+#[derive(Default)]
+struct Frames {
+    frame: Zeroizing<Vec<u8>>,
+}
+
+impl Write for Frames {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.frame.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        // SAFETY: standard output, written only here (never through `std::io::stdout`).
+        let mut out = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(1) });
+        let r = out.write_all(&self.frame);
+        zeroize::Zeroize::zeroize(&mut *self.frame);
+        r
     }
 }
 
@@ -848,6 +915,15 @@ impl Stash {
         e.used = self.clock;
         engine.import_state(&e.state, &e.tokens)?;
         Ok(e.tokens.len())
+    }
+
+    /// Before sleep: every stashed state dropped (each zeroed as it goes), every chat on
+    /// disk forgotten and deleted.
+    fn forget_all(&mut self) {
+        self.entries.clear();
+        if let Some(d) = self.disk.as_mut() {
+            d.forget_all();
+        }
     }
 
     fn drop_oldest(&mut self) -> u64 {

@@ -552,6 +552,45 @@ impl<'g> Llama<'g> {
         Ok(())
     }
 
+    /// Bytes one position takes in one cache.
+    fn position_bytes(&self) -> u64 {
+        (self.dims.kv() / if self.kv16 { 2 } else { 1 } * 4) as u64
+    }
+
+    /// The caches' first `pos` positions, copied to host memory (with `sequence()`, what
+    /// `import_state` takes back).
+    pub fn export_state(&self) -> Result<crate::model::State> {
+        let n = self.position_bytes() * self.pos as u64;
+        let total = n * 2 * self.blocks.len() as u64;
+        let m = self.gpu.mapped(total.max(4))?;
+        let regions: Vec<[(u64, u64, u64); 1]> = (0..2 * self.blocks.len()).map(|i| [(0, i as u64 * n, n)]).collect();
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = self.blocks.iter().flat_map(|b| [&b.kc, &b.vc]).zip(&regions).filter(|_| n > 0).map(|(c, r)| (c, m.buffer(), r.as_slice())).collect();
+        self.gpu.copy_regions(&copies)?;
+        Ok(crate::model::State::new(m, total))
+    }
+
+    /// Back to the state `export_state` gave for `history` (the tokens it had run).
+    pub fn import_state(&mut self, state: &crate::model::State, history: &[u32]) -> Result<()> {
+        let len = history.len();
+        let n = self.position_bytes() * len as u64;
+        if len == 0 || len > self.max_positions || n * 2 * self.blocks.len() as u64 != state.len() {
+            return Err("native_state_invalid");
+        }
+        self.pos = 0;
+        self.history.clear();
+        let need = len.next_multiple_of(KV_STEP).min(self.max_positions);
+        if need > self.capacity {
+            self.resize(need)?;
+        }
+        let regions: Vec<[(u64, u64, u64); 1]> = (0..2 * self.blocks.len()).map(|i| [(i as u64 * n, 0, n)]).collect();
+        let copies: Vec<(&Buffer, &Buffer, &[(u64, u64, u64)])> = self.blocks.iter().flat_map(|b| [&b.kc, &b.vc]).zip(&regions).map(|(c, r)| (state.buffer(), c, r.as_slice())).collect();
+        self.gpu.copy_regions(&copies)?;
+        self.pos = len;
+        self.history = history.to_vec();
+        self.written[..len].copy_from_slice(history);
+        Ok(())
+    }
+
     /// The positions the caches hold now.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -640,5 +679,20 @@ impl crate::model::Model for Llama<'_> {
     }
     fn forget_points(&mut self) {
         self.points = [None; POINTS];
+    }
+    fn scrub(&mut self) -> Result<()> {
+        let mut bufs: Vec<&Buffer> = self.blocks.iter().flat_map(|b| [&b.kc, &b.vc]).collect();
+        bufs.extend([&self.s.x, &self.s.xn, &self.s.q, &self.s.att]);
+        self.gpu.zero(&bufs)?;
+        self.written.iter_mut().for_each(|w| *w = u32::MAX);
+        self.history.iter_mut().for_each(|t| *t = 0);
+        self.forget_points();
+        crate::model::Model::reset(self)
+    }
+    fn export_state(&self) -> Result<crate::model::State> {
+        Llama::export_state(self)
+    }
+    fn import_state(&mut self, state: &crate::model::State, history: &[u32]) -> Result<()> {
+        Llama::import_state(self, state, history)
     }
 }

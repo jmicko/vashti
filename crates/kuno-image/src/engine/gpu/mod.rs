@@ -1055,6 +1055,15 @@ impl Gpu {
             device.cmd_copy_buffer(commands, from.buffer, to.buffer, &region);
         })
     }
+    /// Every byte of `buffers` set to zero (on the compute queue, waited for).
+    pub fn zero(&self, buffers: &[&Buffer]) -> Result<(), &'static str> {
+        self.run(|device, commands| unsafe {
+            for b in buffers {
+                // SAFETY: the fill covers each whole buffer, which outlives the wait.
+                device.cmd_fill_buffer(commands, b.buffer, 0, vk::WHOLE_SIZE, 0);
+            }
+        })
+    }
     /// `copy_regions_begin`'s copies (from, to, regions of source offset, destination offset,
     /// bytes) on the compute queue, waited for. Data later passes read must come this way:
     /// waiting for a copy-engine copy's fence does not make its writes visible to them
