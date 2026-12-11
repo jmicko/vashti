@@ -152,6 +152,15 @@ pub struct State {
     len: u64,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        // (Released memory is cleared by the kernel before reuse; this clears it now.)
+        let b = self.bytes_mut();
+        b.fill(0);
+        std::hint::black_box(&b);
+    }
+}
+
 impl State {
     pub fn new(mem: kuno_image::engine::gpu::Mapped, len: u64) -> Self {
         Self { mem, len }

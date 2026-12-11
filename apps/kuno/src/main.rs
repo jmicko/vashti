@@ -723,6 +723,8 @@ async fn serve(mut config: Config) -> Result<(), &'static str> {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+    // (Before any worker starts: their cache directories live under it.)
+    kuno::chat_cache::init(&config.state_dir);
     let gateway = Gateway::persistent(config.clone(), &token)?;
     gateway.initialize_workers().await?;
     if let Some(path) = &config.activation_file {

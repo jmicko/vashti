@@ -32,6 +32,7 @@ sha2 = "0.10"
 miniz_oxide = "0.8"
 rayon = "1"
 zeroize = "1.9"
+chacha20poly1305 = "0.10"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 minijinja = { version = "2", features = ["preserve_order", "builtins"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }

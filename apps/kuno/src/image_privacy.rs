@@ -76,7 +76,9 @@ pub fn restrict_filesystem() -> Result<(), &'static str> {
 
 /// As `restrict_filesystem`, but additionally permits writes beneath exactly one
 /// existing directory. Only fixed-public cache writers may pass a directory
-/// (for example a compiled shader cache); serving workers must pass `None`.
+/// (for example a compiled shader cache), and the language worker its chat cache's
+/// (files sealed under a key that never reaches the disk: `chat_cache`); other serving
+/// workers must pass `None`.
 pub fn restrict_filesystem_with_writable(
     writable: Option<&std::path::Path>,
 ) -> Result<(), &'static str> {

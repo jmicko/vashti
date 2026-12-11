@@ -23,6 +23,10 @@ pub const FLAG_FREE_RAM: u32 = 8;
 /// expert weight below which an expert its CPU would compute is left out (GLM; a model
 /// without host experts ignores it). A "funky" model name asks for it.
 pub const FLAG_SKIP: u32 = 16;
+/// The chat cache's key: 32 bytes follow (after any FLAG_SKIP value). The worker encrypts
+/// the chats it keeps on disk with it (its files under another key are deleted); a request
+/// without one leaves the disk alone.
+pub const FLAG_CACHE_KEY: u32 = 32;
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const RESPONSE_MAGIC: &[u8; 4] = b"KNR2";
 pub const MAX_PROMPT_BYTES: usize = 1024 * 1024;
@@ -67,6 +71,8 @@ pub struct Generate {
     pub free_ram: Option<u64>,
     /// Light host experts left out (`FLAG_SKIP`; 0 = exact).
     pub skip: f32,
+    /// The chat cache's key (`FLAG_CACHE_KEY`).
+    pub cache_key: Option<Zeroizing<[u8; 32]>>,
 }
 impl Drop for Generate {
     fn drop(&mut self) {
@@ -125,13 +131,14 @@ impl Generate {
     pub fn header(&self) -> io::Result<Zeroizing<Vec<u8>>> {
         let raw = self.controls()?;
         let mut out = Zeroizing::new(Vec::with_capacity(4 + CONTROL_BYTES + 4));
-        if self.continuation || !self.images.is_empty() || self.free.is_some() || self.skip > 0.0 {
+        if self.continuation || !self.images.is_empty() || self.free.is_some() || self.skip > 0.0 || self.cache_key.is_some() {
             let ram = self.free.is_some() && self.free_ram.is_some();
             let flags = if self.continuation { FLAG_CONTINUATION } else { 0 }
                 | if self.images.is_empty() { 0 } else { FLAG_IMAGES }
                 | if self.free.is_some() { FLAG_FREE } else { 0 }
                 | if ram { FLAG_FREE_RAM } else { 0 }
-                | if self.skip > 0.0 { FLAG_SKIP } else { 0 };
+                | if self.skip > 0.0 { FLAG_SKIP } else { 0 }
+                | if self.cache_key.is_some() { FLAG_CACHE_KEY } else { 0 };
             out.extend_from_slice(REQUEST_MAGIC_FLAGS);
             out.extend_from_slice(&*raw);
             out.extend_from_slice(&flags.to_le_bytes());
@@ -143,6 +150,9 @@ impl Generate {
             }
             if self.skip > 0.0 {
                 out.extend_from_slice(&self.skip.to_le_bytes());
+            }
+            if let Some(key) = &self.cache_key {
+                out.extend_from_slice(&key[..]);
             }
             if !self.images.is_empty() {
                 out.extend_from_slice(&(self.images.len() as u32).to_le_bytes());
@@ -205,12 +215,13 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
         free: None,
         free_ram: None,
         skip: 0.0,
+        cache_key: None,
     };
     if flags {
         let mut word = [0u8; 4];
         reader.read_exact(&mut word)?;
         let bits = u32::from_le_bytes(word);
-        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES | FLAG_FREE | FLAG_FREE_RAM | FLAG_SKIP) != 0 || (bits & FLAG_FREE_RAM != 0 && bits & FLAG_FREE == 0) {
+        if bits & !(FLAG_CONTINUATION | FLAG_IMAGES | FLAG_FREE | FLAG_FREE_RAM | FLAG_SKIP | FLAG_CACHE_KEY) != 0 || (bits & FLAG_FREE_RAM != 0 && bits & FLAG_FREE == 0) {
             return Err(bad());
         }
         request.continuation = bits & FLAG_CONTINUATION != 0;
@@ -229,6 +240,11 @@ pub fn read_request(reader: &mut impl Read) -> io::Result<Option<Generate>> {
             if request.skip <= 0.0 {
                 return Err(bad());
             }
+        }
+        if bits & FLAG_CACHE_KEY != 0 {
+            let mut key = Zeroizing::new([0u8; 32]);
+            reader.read_exact(&mut key[..])?;
+            request.cache_key = Some(key);
         }
         if bits & FLAG_IMAGES != 0 {
             reader.read_exact(&mut word)?;
@@ -294,7 +310,20 @@ mod tests {
             free: None,
             free_ram: None,
             skip: 0.0,
+            cache_key: None,
         }
+    }
+    #[test]
+    fn cache_key_round_trips() {
+        let mut r = request();
+        r.skip = 0.15;
+        r.cache_key = Some(Zeroizing::new([7u8; 32]));
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, &r).unwrap();
+        let back = read_request(&mut bytes.as_slice()).unwrap().unwrap();
+        assert_eq!(back.cache_key.as_deref(), Some(&[7u8; 32]));
+        assert_eq!(back.skip, 0.15);
+        assert_eq!(*back.prompt, *r.prompt);
     }
     #[test]
     fn pictures_round_trip_before_the_prompt() {

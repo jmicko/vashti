@@ -43,6 +43,7 @@ pub mod glm;
 pub mod vectorize;
 pub mod svg_import;
 pub mod llm;
+pub mod chat_cache;
 mod native_artifact;
 mod native_chat;
 pub mod native_text;

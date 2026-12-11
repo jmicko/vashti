@@ -369,6 +369,7 @@ async fn generate(worker: &mut Worker, r: &Request) -> Result<Reply, &'static st
         free: None,
         free_ram: None,
         skip: 0.0,
+        cache_key: None,
     };
     let mut frame = Vec::new();
     wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;

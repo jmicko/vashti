@@ -128,6 +128,7 @@ pub(crate) fn preload() -> wire::Generate {
         free: None,
         free_ram: None,
         skip: 0.0,
+        cache_key: None,
     }
 }
 /// The request's pictures in prompt order (each message's `images`, or /api/generate's),
@@ -635,6 +636,7 @@ pub fn prepare_for(
         free: None,
         free_ram: None,
         skip: 0.0,
+        cache_key: None,
     };
     if !request.images.is_empty() && (template.is_some() || value.get("raw").and_then(Value::as_bool) == Some(true)) {
         return Err(if template.is_some() { "native_forward" } else { "native_images_unsupported" });
@@ -855,11 +857,15 @@ impl Runtime {
     pub async fn run_with(
         &self,
         launch: &Launch,
-        request: wire::Generate,
+        mut request: wire::Generate,
         events: mpsc::Sender<Event>,
         cancel: bool,
     ) -> bool {
         let started = Instant::now();
+        // (Kuno's own language worker keeps chats on disk sealed under the cache's key.)
+        if is_llm_worker(launch) {
+            request.cache_key = crate::chat_cache::key();
+        }
         self.uses.fetch_add(1, Ordering::SeqCst);
         let mut state = self.worker.lock().await;
         // (The worker takes back what it gave up, as far as the device has room.)
@@ -980,6 +986,12 @@ pub(crate) async fn start(launch: &Launch, env: &[(&str, String)]) -> Result<Wor
         .stderr(Stdio::null())
         .kill_on_drop(true);
     crate::gpu_driver::apply(&mut command, &launch.executable);
+    // (After env_clear: the cache directory is the one variable it adds.)
+    if is_llm_worker(launch)
+        && let Some(dir) = launch.args.get(1).and_then(|source| crate::chat_cache::dir_for(source))
+    {
+        command.env(crate::chat_cache::ENV, dir);
+    }
     unsafe {
         command.pre_exec(move || {
             // systemd signals the whole cgroup on stop. The worker shuts down
@@ -991,6 +1003,7 @@ pub(crate) async fn start(launch: &Launch, env: &[(&str, String)]) -> Result<Wor
             if libc::signal(libc::SIGTERM, libc::SIG_IGN) == libc::SIG_ERR
                 || libc::signal(libc::SIGINT, libc::SIG_IGN) == libc::SIG_ERR
                 || libc::signal(libc::SIGUSR1, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::signal(libc::SIGUSR2, libc::SIG_IGN) == libc::SIG_ERR
                 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
                 || libc::getppid() as u32 != parent
             {
@@ -1000,6 +1013,9 @@ pub(crate) async fn start(launch: &Launch, env: &[(&str, String)]) -> Result<Wor
         });
     }
     let mut child = command.spawn().map_err(|_| "native_worker_spawn_failed")?;
+    if is_llm_worker(launch) {
+        crate::chat_cache::register(child.id().unwrap_or(0));
+    }
     let input = child.stdin.take();
     let output = child.stdout.take().ok_or("native_worker_pipe_failed")?;
     let mut worker = Worker {
@@ -1019,6 +1035,10 @@ pub(crate) async fn start(launch: &Launch, env: &[(&str, String)]) -> Result<Wor
             Err(code)
         }
     }
+}
+/// Whether the launch is Kuno's own language worker (`kuno llm-worker ...`).
+fn is_llm_worker(launch: &Launch) -> bool {
+    launch.args.first().is_some_and(|a| a == "llm-worker")
 }
 pub(crate) fn worker_error(bytes: &[u8]) -> &'static str {
     match bytes {
@@ -1356,6 +1376,7 @@ pub(crate) async fn free_worker(worker: &mut Worker, bytes: u64, ram: u64) -> Re
         free: Some(bytes),
         free_ram: (ram > 0).then_some(ram),
         skip: 0.0,
+        cache_key: None,
     };
     let mut frame = Vec::new();
     wire::write_request(&mut frame, &request).map_err(|_| "native_request_invalid")?;

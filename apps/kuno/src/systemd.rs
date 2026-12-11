@@ -28,6 +28,10 @@ const RECOVERY_PENDING: &str = "/var/lib/kuno-setup/auto-recovery-pending";
 const RECOVERY_STATE: &str = crate::recovery::STATE_FILE;
 const CONTROL_HEALTH: &str = "/var/lib/kuno-setup/control-health.json";
 const RECOVERY_SERVICE_UNIT: &str = "[Unit]\nDescription=Recover Kuno owned inference services\n[Service]\nType=oneshot\nExecStart=/usr/local/lib/kuno/kuno auto-recover\nTimeoutStartSec=360\nUMask=0077\nLimitCORE=0\n";
+/// Before suspend or hibernation: the gateway drops its chat cache key and files (SIGUSR2 to
+/// its main process only). Pulled in by sleep.target's drop-in (nothing to enable).
+const SLEEP_SERVICE_UNIT: &str = "[Unit]\nDescription=Clear Kuno's chat cache key before sleep\nBefore=sleep.target\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=-/usr/bin/systemctl kill --kill-whom=main --signal=SIGUSR2 kuno.service\n";
+const SLEEP_TARGET_DROP_IN: &str = "[Unit]\nWants=kuno-sleep.service\n";
 const RECOVERY_TIMER_UNIT: &str = "[Unit]\nDescription=Check Kuno inference recovery\n[Timer]\nOnActiveSec=30\nOnUnitInactiveSec=30\nRandomizedDelaySec=5\nAccuracySec=1\n[Install]\nWantedBy=timers.target\n";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +472,16 @@ fn base_artifacts(installation: &Installation, executable: Vec<u8>) -> Result<Ve
         Artifact {
             path: "etc/systemd/system/kuno-recovery.timer".into(),
             bytes: RECOVERY_TIMER_UNIT.as_bytes().to_vec(),
+            mode: 0o644,
+        },
+        Artifact {
+            path: "etc/systemd/system/kuno-sleep.service".into(),
+            bytes: SLEEP_SERVICE_UNIT.as_bytes().to_vec(),
+            mode: 0o644,
+        },
+        Artifact {
+            path: "etc/systemd/system/sleep.target.d/zz-kuno.conf".into(),
+            bytes: SLEEP_TARGET_DROP_IN.as_bytes().to_vec(),
             mode: 0o644,
         },
         Artifact {

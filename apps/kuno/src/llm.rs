@@ -185,7 +185,9 @@ pub fn fill_cache() -> Result<(), &'static str> {
 pub fn run_worker() -> Result<(), &'static str> {
     crate::image_privacy::protect_process()?;
     crate::image_privacy::require_no_swap()?;
-    crate::image_privacy::restrict_filesystem()?;
+    // (Writes only to the chat cache's directory, if the gateway gave one.)
+    let cache_dir = std::env::var_os(crate::chat_cache::ENV).map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir());
+    crate::image_privacy::restrict_filesystem_with_writable(cache_dir.as_deref())?;
     let mut args = std::env::args().skip(2);
     let settings_path = args.next().ok_or("missing_llm_settings")?;
     let pci = args.next().ok_or("missing_llm_device")?;
@@ -209,9 +211,9 @@ pub fn run_worker() -> Result<(), &'static str> {
         let limits = kuno_text::TokenizerLimits { max_special_tokens: 8192, ..Default::default() };
         let tokenizer = kuno_text::Qwen35Tokenizer::from_gguf(&model.file, limits)
             .map_err(|_| "native_load_failed")?;
-        Ok::<_, &'static str>((model, mtp, tokenizer))
+        Ok::<_, &'static str>((model, mtp, tokenizer, fingerprint(&shards)))
     })();
-    let (model, mtp, tokenizer) = match opened {
+    let (model, mtp, tokenizer, files) = match opened {
         Ok(v) => v,
         Err(code) => {
             respond(&mut output, wire::ERROR, code.as_bytes())?;
@@ -284,7 +286,7 @@ pub fn run_worker() -> Result<(), &'static str> {
     }
     respond(&mut output, wire::READY, &[])?;
     let mut saved = Saved::default();
-    let mut stash = Stash::new();
+    let mut stash = Stash::new(device.clone(), crate::chat_cache::Disk::open(files));
     let mut parked: Option<kuno_llm::model::Parked> = None;
     loop {
         let request = match wire::read_request(&mut input) {
@@ -293,7 +295,14 @@ pub fn run_worker() -> Result<(), &'static str> {
                 PAUSE.store(false, std::sync::atomic::Ordering::Release);
                 r
             }
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                // (Unloaded: the chat it is in kept on disk too, before it exits.)
+                if let Some(e) = engine.as_ref() {
+                    stash.keep(e, &saved.live, saved.skip);
+                }
+                stash.finish();
+                return Ok(());
+            }
             Err(_) => return Err("native_request_invalid"),
         };
         // Memory asked back for another model (the gateway's scheduler): the least used
@@ -373,6 +382,9 @@ pub fn run_worker() -> Result<(), &'static str> {
             }
             respond(&mut output, kind, &reply)?;
             continue;
+        }
+        if let Some(key) = &request.cache_key {
+            stash.set_key(key);
         }
         // A parked model's engine again (this request holds the GPU).
         if engine.is_none() {
@@ -543,14 +555,14 @@ fn serve(
     let mut used = None;
     let point = if continues { None } else { saved.best(engine, &keys, &tokens) };
     let point_len = point.and_then(|k| saved.slots[k].as_ref().map(|p| p.len())).unwrap_or(0);
-    let stashed = if continues { None } else { stash.best(&keys, skip).filter(|&i| stash.len_of(i) >= point_len + STASH_GAIN) };
+    let stashed = if continues { None } else { stash.best(&keys, skip).filter(|h| h.len() >= point_len + STASH_GAIN) };
     let from = if continues {
         live.len()
     } else if let Some(i) = stashed {
         // (Saved points are not kept by a state put back.)
         saved.clear();
         engine.forget_points();
-        stash.restore(engine, i).unwrap_or(0)
+        stash.restore(engine, i, skip).unwrap_or(0)
     } else if let Some(slot) = point {
         match engine.rewind(slot) {
             Ok(true) => {
@@ -708,39 +720,60 @@ const STASH_PER_GIB: u64 = 32 << 20;
 /// parking for another model): a request extending one starts from it instead of reading it
 /// again. Content: in this process's memory only (never swapped: the worker runs without),
 /// the least recently used dropped past the cap, every one given up when memory is asked back.
+/// Each is also written to the chat cache on disk, sealed (`chat_cache`), when the gateway
+/// gave one: chats kept past the cap, and past the worker.
 struct Stash {
     entries: Vec<Stashed>,
     clock: u64,
     cap: u64,
+    device: Option<kuno_image::engine::gpu::Gpu>,
+    disk: Option<crate::chat_cache::Disk>,
 }
 
 struct Stashed {
     keys: Zeroizing<Vec<u64>>,
     tokens: Zeroizing<Vec<u32>>,
     skip: u32,
-    state: kuno_llm::model::State,
+    state: std::sync::Arc<kuno_llm::model::State>,
     used: u64,
 }
 
-impl Drop for Stashed {
-    fn drop(&mut self) {
-        // (Released memory is cleared by the kernel before reuse; this clears it now.)
-        zeroize::Zeroize::zeroize(self.state.bytes_mut());
+/// Where a stashed state is: in host memory (entry), or on disk (file name); its length.
+enum Hit {
+    Ram(usize, usize),
+    Disk(String, usize),
+}
+
+impl Hit {
+    fn len(&self) -> usize {
+        match self {
+            Hit::Ram(_, n) | Hit::Disk(_, n) => *n,
+        }
     }
 }
 
 impl Stash {
-    fn new() -> Self {
+    fn new(device: Option<kuno_image::engine::gpu::Gpu>, disk: Option<crate::chat_cache::Disk>) -> Self {
         let capacity = kuno_image::host_memory::capacity().unwrap_or(0);
-        Self { entries: Vec::new(), clock: 0, cap: (capacity >> 30).saturating_mul(STASH_PER_GIB).min(STASH_MAX) }
+        Self { entries: Vec::new(), clock: 0, cap: (capacity >> 30).saturating_mul(STASH_PER_GIB).min(STASH_MAX), device, disk }
     }
 
     fn bytes(&self) -> u64 {
         self.entries.iter().map(|e| e.state.len()).sum()
     }
 
-    fn len_of(&self, i: usize) -> usize {
-        self.entries[i].keys.len()
+    /// Waits for the disk writes asked for so far.
+    fn finish(&mut self) {
+        if let Some(d) = self.disk.take() {
+            d.finish();
+        }
+    }
+
+    /// The chat cache's key, from a request.
+    fn set_key(&mut self, key: &[u8; 32]) {
+        if let Some(d) = self.disk.as_mut() {
+            d.set_key(key);
+        }
     }
 
     /// Stashes the engine's state, whose positions' keys are `keys` (computed with `skip`),
@@ -762,28 +795,55 @@ impl Stash {
         if state.len() > self.cap {
             return;
         }
+        let state = std::sync::Arc::new(state);
+        let keys = Zeroizing::new(keys.to_vec());
+        let tokens = Zeroizing::new(engine.sequence().to_vec());
+        if let Some(d) = self.disk.as_mut() {
+            d.keep(crate::chat_cache::Job { keys: keys.clone(), tokens: tokens.clone(), skip, state: state.clone() });
+        }
+        self.insert(Stashed { keys, tokens, skip, state, used: self.clock });
+    }
+
+    fn insert(&mut self, e: Stashed) {
         // Those it extends say nothing more.
-        self.entries.retain(|e| !(e.skip == skip && keys.starts_with(&e.keys)));
-        self.entries.push(Stashed { keys: Zeroizing::new(keys.to_vec()), tokens: Zeroizing::new(engine.sequence().to_vec()), skip, state, used: self.clock });
+        self.entries.retain(|x| !(x.skip == e.skip && e.keys.starts_with(&x.keys)));
+        self.entries.push(e);
         while self.bytes() > self.cap {
             self.drop_oldest();
         }
     }
 
-    /// The longest stashed state the request's `keys` extend (computed with `skip`).
-    fn best(&self, keys: &[u64], skip: u32) -> Option<usize> {
-        (0..self.entries.len())
+    /// The longest stashed state the request's `keys` extend (computed with `skip`): host
+    /// memory's, or the disk's if longer.
+    fn best(&mut self, keys: &[u64], skip: u32) -> Option<Hit> {
+        let ram = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
                 e.skip == skip && e.keys.len() < keys.len() && keys.starts_with(&e.keys)
             })
             .max_by_key(|&i| self.entries[i].keys.len())
+            .map(|i| Hit::Ram(i, self.entries[i].keys.len()));
+        let disk = self.disk.as_mut().and_then(|d| d.best(keys, skip)).map(|(name, n)| Hit::Disk(name, n));
+        match (ram, disk) {
+            (Some(r), Some(d)) => Some(if d.len() > r.len() { d } else { r }),
+            (r, d) => r.or(d),
+        }
     }
 
-    /// Puts entry `i` back in the engine: the position it resumes from (an error: the engine
-    /// is reset by the caller and reads from the start).
-    fn restore(&mut self, engine: &mut Engine, i: usize) -> Result<usize, &'static str> {
+    /// Puts a stashed state back in the engine: the position it resumes from (an error: the
+    /// engine is reset by the caller and reads from the start).
+    fn restore(&mut self, engine: &mut Engine, hit: Hit, skip: u32) -> Result<usize, &'static str> {
         self.clock += 1;
+        let i = match hit {
+            Hit::Ram(i, _) => i,
+            Hit::Disk(name, _) => {
+                let (Some(disk), Some(gpu)) = (self.disk.as_mut(), self.device.as_ref()) else { return Err("native_state_invalid") };
+                let (keys, tokens, state) = disk.read(&name, gpu).ok_or("native_state_invalid")?;
+                // (In host memory too, for the next time: on disk already.)
+                self.insert(Stashed { keys, tokens, skip, state: std::sync::Arc::new(state), used: self.clock });
+                self.entries.iter().position(|e| e.used == self.clock).ok_or("native_state_invalid")?
+            }
+        };
         let e = &mut self.entries[i];
         e.used = self.clock;
         engine.import_state(&e.state, &e.tokens)?;
@@ -796,7 +856,7 @@ impl Stash {
     }
 
     /// Gives up at least `bytes` of host memory if it holds that much (least recently used
-    /// first): the bytes given.
+    /// first): the bytes given. (Those on disk stay there.)
     fn give(&mut self, bytes: u64) -> u64 {
         let mut given = 0;
         while given < bytes && !self.entries.is_empty() {
@@ -804,6 +864,23 @@ impl Stash {
         }
         given
     }
+}
+
+/// What identifies the model's files (paths, sizes, modification times) and the state's
+/// layout: chats on disk from other files are not used.
+fn fingerprint(shards: &[PathBuf]) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"kuno-llm state 1");
+    for p in shards {
+        h.update(p.as_os_str().as_encoded_bytes());
+        if let Ok(m) = std::fs::metadata(p) {
+            h.update(m.len().to_le_bytes());
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            h.update(t.to_le_bytes());
+        }
+    }
+    u64::from_le_bytes(h.finalize()[..8].try_into().unwrap_or([0; 8]))
 }
 
 /// How many leading keys `a` and `b` share.

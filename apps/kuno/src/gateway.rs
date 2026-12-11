@@ -424,6 +424,7 @@ async fn run_resumable(
             free: None,
             free_ram: None,
             skip,
+            cache_key: None,
         });
     }
 }
@@ -2924,6 +2925,7 @@ async fn vectorize_image(State(gateway): State<Arc<Gateway>>, request: Request) 
         free: None,
         free_ram: None,
         skip: 0.0,
+        cache_key: None,
     };
     let priority = match crate::admission::Priority::parse(body.priority.as_ref().map(|p| serde_json::Value::String(p.clone())).as_ref()) {
         Ok(p) => p,
