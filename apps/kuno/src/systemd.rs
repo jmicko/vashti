@@ -28,10 +28,13 @@ const RECOVERY_PENDING: &str = "/var/lib/kuno-setup/auto-recovery-pending";
 const RECOVERY_STATE: &str = crate::recovery::STATE_FILE;
 const CONTROL_HEALTH: &str = "/var/lib/kuno-setup/control-health.json";
 const RECOVERY_SERVICE_UNIT: &str = "[Unit]\nDescription=Recover Kuno owned inference services\n[Service]\nType=oneshot\nExecStart=/usr/local/lib/kuno/kuno auto-recover\nTimeoutStartSec=360\nUMask=0077\nLimitCORE=0\n";
-/// Before suspend or hibernation: the gateway drops its chat cache key and files (SIGUSR2 to
-/// its main process only); once the system is back (sleep.target stops, and this with it),
-/// it makes a new key (SIGUSR1). Pulled in by sleep.target's drop-in (nothing to enable).
-const SLEEP_SERVICE_UNIT: &str = "[Unit]\nDescription=Kuno's chats: cleared (and the cache key dropped) before sleep, a key made after\nBefore=sleep.target\nDefaultDependencies=no\nStopWhenUnneeded=yes\n[Service]\nType=oneshot\nRemainAfterExit=yes\nTimeoutStartSec=30\nExecStart=-/bin/sh -c '/usr/bin/systemctl kill --kill-whom=main --signal=SIGUSR2 kuno.service || exit 0; for i in $$(seq 100); do [ -e /var/lib/kuno/chat-cache/.ready-for-sleep ] && exit 0; sleep 0.1; done'\nExecStop=-/usr/bin/systemctl kill --kill-whom=main --signal=SIGUSR1 kuno.service\n";
+/// Before the system writes its memory to disk (hibernation, hybrid sleep, suspend then
+/// hibernate: its later hibernation gives no notice of its own): the gateway drops its chat
+/// cache key and files and its workers clear every chat they hold (SIGUSR2 to its main
+/// process only); once the system is back (the target stops, and this with it), it makes a
+/// new key (SIGUSR1). Plain suspend keeps memory powered and writes nothing: it does not
+/// run. Pulled in by those targets' drop-ins (nothing to enable).
+const SLEEP_SERVICE_UNIT: &str = "[Unit]\nDescription=Kuno's chats: cleared (and the cache key dropped) before hibernation, a key made after\nBefore=sleep.target\nDefaultDependencies=no\nStopWhenUnneeded=yes\n[Service]\nType=oneshot\nRemainAfterExit=yes\nTimeoutStartSec=30\nExecStart=-/bin/sh -c '/usr/bin/systemctl kill --kill-whom=main --signal=SIGUSR2 kuno.service || exit 0; for i in $$(seq 100); do [ -e /var/lib/kuno/chat-cache/.ready-for-sleep ] && exit 0; sleep 0.1; done'\nExecStop=-/usr/bin/systemctl kill --kill-whom=main --signal=SIGUSR1 kuno.service\n";
 const SLEEP_TARGET_DROP_IN: &str = "[Unit]\nWants=kuno-sleep.service\n";
 const RECOVERY_TIMER_UNIT: &str = "[Unit]\nDescription=Check Kuno inference recovery\n[Timer]\nOnActiveSec=30\nOnUnitInactiveSec=30\nRandomizedDelaySec=5\nAccuracySec=1\n[Install]\nWantedBy=timers.target\n";
 
@@ -481,7 +484,17 @@ fn base_artifacts(installation: &Installation, executable: Vec<u8>) -> Result<Ve
             mode: 0o644,
         },
         Artifact {
-            path: "etc/systemd/system/sleep.target.d/zz-kuno.conf".into(),
+            path: "etc/systemd/system/hibernate.target.d/zz-kuno.conf".into(),
+            bytes: SLEEP_TARGET_DROP_IN.as_bytes().to_vec(),
+            mode: 0o644,
+        },
+        Artifact {
+            path: "etc/systemd/system/hybrid-sleep.target.d/zz-kuno.conf".into(),
+            bytes: SLEEP_TARGET_DROP_IN.as_bytes().to_vec(),
+            mode: 0o644,
+        },
+        Artifact {
+            path: "etc/systemd/system/suspend-then-hibernate.target.d/zz-kuno.conf".into(),
             bytes: SLEEP_TARGET_DROP_IN.as_bytes().to_vec(),
             mode: 0o644,
         },

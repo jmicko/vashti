@@ -129,7 +129,11 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
     }
     // (A model that sizes its expert cache from the room it finds loads in less.)
     let flex = want.vram.saturating_sub(want.min_vram);
-    if vram_short <= flex && ram_short == 0 {
+    // (Loaded in less GPU memory, a model that keeps its other experts in host memory keeps
+    // those the GPU has no room for there too: that much more RAM.)
+    let spills = want.ram > 0;
+    let with_spill = |vram_short: u64| want.ram + if spills { vram_short } else { 0 };
+    if vram_short <= flex && ram_short == 0 && (want.ram == 0 || with_spill(vram_short) + RAM_MARGIN <= free.ram) {
         return Plan::Load;
     }
     // Residents that can give up memory and stay loaded do, when that covers the shortfall:
@@ -169,8 +173,37 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
             }
         }
     }
+    let mut spill_short = 0;
     if ram_left == 0 && vram_left <= flex {
-        return if asks.is_empty() { Plan::Load } else { Plan::Shrink(asks) };
+        let asked: u64 = asks.iter().map(|a| a.ram).sum();
+        let extra = (with_spill(vram_left) + RAM_MARGIN).saturating_sub(free.ram + asked);
+        if extra == 0 {
+            return if asks.is_empty() { Plan::Load } else { Plan::Shrink(asks) };
+        }
+        // The spilled experts' RAM from those that can give it (beyond what they were asked).
+        let had = |asks: &[Ask], r: &Resident| asks.iter().find(|a| a.unit == r.unit).map_or(0, |a| a.ram);
+        let mut give: Vec<&Resident> = residents.iter().filter(|r| !r.busy && r.ram_shrinkable > had(&asks, r)).collect();
+        // (Short of it, but others give memory already: what they can, then fresh numbers.)
+        if give.iter().map(|r| r.ram_shrinkable - had(&asks, r)).sum::<u64>() >= extra || !asks.is_empty() {
+            give.sort_by(|a, b| value(a).total_cmp(&value(b)));
+            let mut left = extra;
+            for r in give {
+                if left == 0 {
+                    break;
+                }
+                let n = (r.ram_shrinkable - had(&asks, r)).min(left);
+                left -= n;
+                match asks.iter_mut().find(|a| a.unit == r.unit) {
+                    Some(a) => a.ram += n,
+                    None => asks.push(Ask { unit: r.unit.clone(), vram: if same_device(r) && !r.parked { r.shrinkable } else { 0 }, ram: n }),
+                }
+            }
+            return Plan::Shrink(asks);
+        }
+        // Else residents go: what is still short on the GPU, and the RAM its spill needs.
+        vram_short = vram_left;
+        ram_short = extra;
+        spill_short = if spills { vram_left } else { 0 };
     }
     // The cheapest to lose first: long idle and quick to load again.
     let mut candidates: Vec<&Resident> = residents
@@ -193,11 +226,21 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
             busy_in_way = true;
             continue;
         }
+        let mut freed_ram = f.ram;
         if same_device(r) && !r.parked {
             vram_short = vram_short.saturating_sub(f.vram);
+            // (Its GPU memory taken by the new model's experts: less of them spill.)
+            let less = spill_short.min(f.vram);
+            spill_short -= less;
+            freed_ram += less;
         }
-        ram_short = ram_short.saturating_sub(f.ram);
+        ram_short = ram_short.saturating_sub(freed_ram);
         evict.push(r.unit.clone());
+        // (Others could give memory and stay loaded: one at a time, then fresh numbers; with
+        // this one gone, they may give enough.)
+        if residents.iter().any(|o| !o.busy && !evict.contains(&o.unit) && (o.ram_shrinkable > 0 || (o.shrinkable > 0 && same_device(o) && !o.parked))) {
+            return Plan::Evict(evict);
+        }
     }
     if vram_short > 0 || ram_short > 0 {
         // Not enough even then: wait for busy ones, else stop what helps and load anyway.
@@ -242,6 +285,37 @@ mod tests {
     }
     fn free(b70: f64, rtx: f64, ram: f64) -> Free {
         Free { vram: vec![(B70.into(), (b70 * GB as f64) as u64), (RTX.into(), (rtx * GB as f64) as u64)], ram: (ram * GB as f64) as u64 }
+    }
+
+    // GLM loading in less GPU memory beside Llama keeps the experts that don't fit in RAM:
+    // that RAM comes from the parked Qwen4, else Llama goes (2026-12-11: GLM was refused).
+    #[test]
+    fn experts_spilled_to_ram_are_counted() {
+        let glm = need("text:glm", B70, Some(Footprint { vram: 32 * GB, min_vram: 8 * GB, ram: 90 * GB, load_s: 60.0 }));
+        let llama = res("text:llama", B70, fp(8.3, 0.4, 5.0), 60.0);
+        let mut qwen = res("text:qwen4", B70, fp(30.0, 60.0, 60.0), 60.0);
+        qwen.parked = true;
+        qwen.ram_shrinkable = 11 * GB;
+        // 11 GB short on the GPU: 90 + 11 + 2 margin - 95 free = 8 GB more RAM.
+        assert_eq!(plan(&glm, &[qwen.clone(), llama.clone()], &free(22.0, 12.0, 95.0)), Plan::Shrink(vec![Ask { unit: "text:qwen4".into(), vram: 0, ram: 8 * GB }]));
+        // Enough RAM: loads in less GPU memory, as before.
+        assert_eq!(plan(&glm, &[qwen.clone(), llama.clone()], &free(22.0, 12.0, 103.0)), Plan::Load);
+        // Qwen4 cannot give that much: Llama goes (its GPU memory takes the spilled experts).
+    // (And with Qwen4 able to park, only Llama goes, then the plan is made again.)
+        qwen.ram_shrinkable = 4 * GB;
+        assert_eq!(plan(&glm, &[qwen, llama], &free(22.0, 12.0, 95.0)), Plan::Evict(vec!["text:llama".into()]));
+    }
+
+    // Qwen4 gave GPU memory to Llama already: GLM needs more than parking Qwen4 frees.
+    // Llama goes first, alone (Qwen4 may then only park, not unload).
+    #[test]
+    fn evictions_go_one_at_a_time_while_others_can_give() {
+        let glm = need("text:glm", B70, Some(Footprint { vram: 31 * GB, min_vram: 20 * GB, ram: 92 * GB, load_s: 60.0 }));
+        let llama = res("text:llama", B70, fp(8.3, 0.4, 5.0), 60.0);
+        let mut qwen = res("text:qwen4", B70, fp(30.0, 60.0, 60.0), 60.0);
+        qwen.shrinkable = 18 * GB;
+        qwen.ram_shrinkable = 60 * GB;
+        assert_eq!(plan(&glm, &[qwen, llama], &free(1.0, 12.0, 46.0)), Plan::Evict(vec!["text:llama".into()]));
     }
 
     #[test]
@@ -371,11 +445,15 @@ mod tests {
         q.min_vram = 13 * GB;
         let qwen = need("text:qwen4", B70, Some(q));
         let ram_short = q.ram + RAM_MARGIN - 18 * GB;
-        assert_eq!(plan(&qwen, &[glm.clone()], &free(1.0, 12.0, 18.0)), Plan::Shrink(vec![Ask { unit: "text:glm".into(), vram: 28 * GB, ram: ram_short }]));
-        // Then: parked, its RAM given. Qwen4 loads.
+        // (Loaded in 2.4 GB less GPU memory, Qwen4 keeps those experts in RAM: GLM gives
+        // what it can of that too.)
+        assert_eq!(plan(&qwen, &[glm.clone()], &free(1.0, 12.0, 18.0)), Plan::Shrink(vec![Ask { unit: "text:glm".into(), vram: 28 * GB, ram: 45 * GB }]));
+        let _ = ram_short;
+        // Then: parked, its RAM given. Qwen4 loads (60 + 2.4 spilled + 2 margin).
         glm.parked = true;
         glm.shrinkable = 0;
-        assert_eq!(plan(&qwen, &[glm.clone()], &free(29.0, 12.0, 64.0)), Plan::Load);
+        glm.ram_shrinkable = 0;
+        assert_eq!(plan(&qwen, &[glm.clone()], &free(29.0, 12.0, 65.0)), Plan::Load);
         // A model that cannot load in less: GLM unloads instead.
         glm.parked = false;
         glm.shrinkable = 28 * GB;

@@ -6,8 +6,9 @@
 //! never written anywhere: it lives in the gateway's memory (and in the workers' it is sent
 //! to with each request), which never swaps (the service runs without swap). Files under an
 //! earlier key cannot be read and are deleted: every start of the gateway, and every time
-//! the system is about to suspend or hibernate (`kuno-sleep.service`, which sleep.target
-//! pulls in, signals the gateway first), the key is dropped (a new one is made only once
+//! the system is about to write its memory to disk (`kuno-sleep.service`, which the
+//! hibernate, hybrid-sleep and suspend-then-hibernate targets pull in, signals the gateway
+//! first; plain suspend keeps memory powered and writes nothing), the key is dropped (a new one is made only once
 //! the system is back: none is in memory while it sleeps, or in a hibernation image),
 //! the workers drop theirs (SIGUSR2), and the files go. The workers also clear every chat
 //! they hold in memory (host and device: device memory is copied to host memory before
@@ -83,7 +84,7 @@ pub fn init(state_dir: &Path) {
         return;
     }
     let _ = ROOT.set(root);
-    // Before sleep `kuno-sleep.service` (which sleep.target pulls in) sends SIGUSR2; once
+    // Before hibernation `kuno-sleep.service` sends SIGUSR2; once
     // the system is back (it stops) SIGUSR1.
     use tokio::signal::unix::{SignalKind, signal};
     match (signal(SignalKind::user_defined2()), signal(SignalKind::user_defined1())) {
