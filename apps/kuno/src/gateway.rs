@@ -890,7 +890,7 @@ impl Gateway {
                     return Attempt::Wait(lanes);
                 }
             }
-            let ready = !matches!(crate::scheduler::plan(&need, &residents, &self.free_now().await), Plan::Evict(_));
+            let ready = !matches!(crate::scheduler::plan(&need, &residents, &self.free_now().await), Plan::Evict(_) | Plan::Shrink(_));
             return Attempt::Go(lanes.clone(), Placement { lanes, launch, need, ready });
         }
         let free = self.free_now().await;

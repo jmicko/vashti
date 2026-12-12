@@ -263,20 +263,25 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
 }
 
 /// A loaded model whose experts grow into its GPU's free room (it may have loaded beside
-/// another model, or given memory up for one): idle residents there go, so it runs at full
-/// speed rather than beside a model nobody is using (as a load: `plan`); busy or protected
-/// ones stay, and it runs in what it has (never waits for them).
+/// another model, or given memory up for one): idle residents there leave the GPU, so it
+/// runs at full speed rather than beside a model nobody is using (as a load: `plan`). Those
+/// that can park do (their experts kept in host memory: a quicker return); the rest unload.
+/// Busy or protected ones stay, and it runs in what it has (never waits for them).
 fn regrow(me: &Resident, need: &Need, residents: &[Resident]) -> Plan {
     if !me.grows {
         return Plan::Ready;
     }
     let device = me.device.as_deref().unwrap_or(&need.device);
-    let evict: Vec<String> = residents
-        .iter()
-        .filter(|r| r.unit != me.unit && !r.busy && !r.parked && r.device.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(device)))
-        .map(|r| r.unit.clone())
-        .collect();
-    if evict.is_empty() { Plan::Ready } else { Plan::Evict(evict) }
+    let idle = residents.iter().filter(|r| r.unit != me.unit && !r.busy && !r.parked && r.device.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(device)));
+    let (park, evict): (Vec<&Resident>, Vec<&Resident>) = idle.partition(|r| r.shrinkable > 0);
+    if !evict.is_empty() {
+        return Plan::Evict(evict.into_iter().map(|r| r.unit.clone()).collect());
+    }
+    if park.is_empty() {
+        return Plan::Ready;
+    }
+    // (Asked for more than its experts hold, a model parks.)
+    Plan::Shrink(park.into_iter().map(|r| Ask { unit: r.unit.clone(), vram: r.footprint.map_or(0, |f| f.vram).max(r.shrinkable) + 1, ram: 0 }).collect())
 }
 
 fn settle(evict: Vec<String>, busy: bool) -> Plan {
@@ -565,6 +570,10 @@ mod tests {
         assert_eq!(plan(&n, &[q.clone(), llama.clone(), parked.clone(), other.clone()], &f), Plan::Evict(vec!["text:llama".into()]));
         let busy = Resident { busy: true, ..llama.clone() };
         assert_eq!(plan(&n, &[q.clone(), busy, parked, other], &f), Plan::Ready);
+        // An idle expert model there parks instead (after the ones that can only unload).
+        let glm = Resident { shrinkable: 20 * GB, ..res("text:glm", B70, fp(28.0, 60.0, 50.0), 60.0) };
+        assert_eq!(plan(&n, &[q.clone(), llama.clone(), glm.clone()], &f), Plan::Evict(vec!["text:llama".into()]));
+        assert_eq!(plan(&n, &[q.clone(), glm], &f), Plan::Shrink(vec![Ask { unit: "text:glm".into(), vram: 28 * GB + 1, ram: 0 }]));
         q.grows = false;
         assert_eq!(plan(&n, &[q, llama], &f), Plan::Ready);
     }
