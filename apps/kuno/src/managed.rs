@@ -37,6 +37,8 @@ struct Record {
     workload: Workload,
     context: u32,
     last_used: u64,
+    /// Loaded partly (or wholly) in host memory: accepted so (`spill`).
+    spilled: bool,
 }
 struct State {
     worker: Option<Worker>,
@@ -54,6 +56,11 @@ pub struct ManagedWorker {
     pid: AtomicU32,
     // Separate from the job-held state lock so diagnostics stay responsive.
     history: std::sync::Mutex<History>,
+    /// Loads may spill to host memory (the pool's largest GPU: a model too large for it
+    /// runs slower rather than not at all), and whether this worker's Ollama has (holding
+    /// host memory until it stops).
+    spill: std::sync::atomic::AtomicBool,
+    spilled: std::sync::atomic::AtomicBool,
 }
 
 impl ManagedWorker {
@@ -80,7 +87,21 @@ impl ManagedWorker {
             })),
             pid: AtomicU32::new(0),
             history: std::sync::Mutex::new(History::default()),
+            spill: Default::default(),
+            spilled: Default::default(),
         }))
+    }
+
+    /// Whether loads here may spill to host memory (see `spill`).
+    pub fn allow_spill(&self, yes: bool) {
+        self.spill.store(yes, Ordering::Release);
+    }
+    /// Its Ollama holds a model partly in host memory (until it stops).
+    pub fn spilled(&self) -> bool {
+        self.running() && self.spilled.load(Ordering::Acquire)
+    }
+    pub fn pci_address(&self) -> &str {
+        self.config.device.pci_address()
     }
 
     fn device_id(&self) -> String {
@@ -124,6 +145,7 @@ impl ManagedWorker {
                 state.profiles.clear();
             }
             let worker = Worker::spawn(self.config.clone())?;
+            self.spilled.store(false, Ordering::Release);
             self.pid.store(
                 worker.process_id().ok_or("worker_pid_unavailable")?,
                 Ordering::Release,
@@ -448,7 +470,7 @@ impl ManagedWorker {
                 .worker
                 .as_mut()
                 .unwrap()
-                .load_supervised(&request.model, &request.digest, request.context)
+                .load_supervised(&request.model, &request.digest, request.context, self.spill.load(Ordering::Acquire))
                 .await?;
         }
         let running = state.worker.as_mut().unwrap().running().await?;
@@ -460,8 +482,12 @@ impl ManagedWorker {
                     && m.context_length == Some(u64::from(request.context))
             })
             .ok_or("managed_load_identity_mismatch")?;
-        if loaded.residency != crate::resources::ReportedResidency::GpuReported {
+        let spilled = loaded.residency != crate::resources::ReportedResidency::GpuReported;
+        if spilled && !self.spill.load(Ordering::Acquire) {
             return Err("managed_cpu_spill_detected");
+        }
+        if spilled {
+            self.spilled.store(true, Ordering::Release);
         }
         if loaded
             .vram_bytes
@@ -491,6 +517,7 @@ impl ManagedWorker {
                 workload,
                 context: request.context,
                 last_used: sequence,
+                spilled,
             },
         );
         let resident_bytes = loaded.vram_bytes.ok_or("managed_memory_unknown")?;
@@ -551,7 +578,7 @@ impl ManagedWorker {
                 .ok_or("managed_unknown_resident")?;
             if model.digest.as_deref() != Some(&record.workload.model_digest)
                 || model.context_length != Some(u64::from(record.context))
-                || model.residency != crate::resources::ReportedResidency::GpuReported
+                || (model.residency != crate::resources::ReportedResidency::GpuReported && !record.spilled)
             {
                 return Err("managed_residency_changed");
             }

@@ -185,6 +185,19 @@ impl Pool {
             .await?;
         let context = request_context(self.config.workers[0].context_length, path, body, &show)?;
         self.release_catalog_residents().await?;
+        // A model too large for every GPU runs partly in host memory (slower rather than not
+        // at all) on the one with the most memory; the others still refuse a spill, so a
+        // model that fits one wholly is not left spilled on another.
+        let largest = crate::resources::hardware().await.ok().and_then(|gpus| {
+            self.workers
+                .iter()
+                .filter_map(|w| gpus.iter().find(|g| g.pci_address.eq_ignore_ascii_case(w.pci_address())).and_then(|g| g.memory.as_ref()).map(|m| (m.total_bytes, w.pci_address().to_owned())))
+                .max_by_key(|(total, _)| *total)
+                .map(|(_, pci)| pci)
+        });
+        for worker in &self.workers {
+            worker.allow_spill(largest.as_deref().is_some_and(|pci| pci.eq_ignore_ascii_case(worker.pci_address())));
+        }
         let mut candidates = Vec::new();
         for (i, worker) in self.workers.iter().enumerate() {
             let shared = image_pci.is_some_and(|pci| {
@@ -266,6 +279,11 @@ impl Pool {
             }
         }
         Ok(())
+    }
+
+    /// The GPUs (PCI addresses) whose Ollama holds a model partly in host memory.
+    pub fn spilled_devices(&self) -> Vec<String> {
+        self.workers.iter().filter(|w| w.spilled()).map(|w| w.pci_address().to_owned()).collect()
     }
 
     /// The GPUs (PCI addresses) of the workers whose Ollama is running.

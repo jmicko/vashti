@@ -489,7 +489,7 @@ impl Worker {
     /// Caller holds the worker/device reservation. No user content is sent.
     /// Any spill is unloaded before a caller can dispatch useful inference.
     pub async fn load(&mut self, model: &str, digest: &str, context: u32) -> Result<()> {
-        let result = self.load_supervised(model, digest, context).await;
+        let result = self.load_supervised(model, digest, context, false).await;
         if result.is_err() {
             self.stop().await?;
         }
@@ -499,11 +499,14 @@ impl Worker {
     /// The managed supervisor retains ownership and captures memory evidence
     /// BEFORE cleanup. It must stop/reap on error or cancellation, and must not
     /// dispatch user input until this succeeds.
+    /// `spill`: a model partly (or wholly) in host memory is accepted (it runs slower
+    /// rather than not at all); else that is refused.
     pub(crate) async fn load_supervised(
         &mut self,
         model: &str,
         digest: &str,
         context: u32,
+        spill: bool,
     ) -> Result<()> {
         let observed = Span::new(
             Stage::WorkerLoad,
@@ -562,7 +565,7 @@ impl Worker {
                 .iter()
                 .find(|m| m.digest.as_deref() == Some(digest))
                 .ok_or("worker_loaded_identity_mismatch")?;
-            if loaded.residency != crate::resources::ReportedResidency::GpuReported {
+            if !spill && loaded.residency != crate::resources::ReportedResidency::GpuReported {
                 return Err("worker_cpu_spill_detected");
             }
             if loaded.context_length != Some(u64::from(context)) {

@@ -787,9 +787,12 @@ impl Gateway {
             ));
         }
         if let Some(pool) = &self.managed {
+            let spilled = pool.spilled_devices();
             for device in pool.running_devices() {
+                // (One holding a model partly in host memory holds RAM too.)
+                let gpu_only = !spilled.iter().any(|d| d.eq_ignore_ascii_case(&device));
                 out.push((
-                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0, parked: false, ram_shrinkable: 0, grows: false },
+                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only, shrinkable: 0, parked: false, ram_shrinkable: 0, grows: false },
                     Stop::Ollama(device),
                 ));
             }
