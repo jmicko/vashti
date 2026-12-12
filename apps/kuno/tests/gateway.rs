@@ -1034,8 +1034,14 @@ async fn binary_writes_only_content_free_state_and_diagnostics() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 4);
     for file in files {
+        // (The encrypted chat cache's directory: nothing in it for a request forwarded upstream.)
+        if file.file_name() == "chat-cache" {
+            assert!(file.path().is_dir());
+            assert_eq!(std::fs::read_dir(file.path()).unwrap().count(), 0);
+            continue;
+        }
         let persisted = std::fs::read(file.path()).unwrap();
         assert!(!String::from_utf8_lossy(&persisted).contains("DO-NOT-PERSIST"));
         assert!(!String::from_utf8_lossy(&persisted).contains(TOKEN));

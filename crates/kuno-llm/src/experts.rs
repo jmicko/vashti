@@ -228,17 +228,27 @@ impl Bank {
     /// records (models larger than host memory holds twice).
     #[allow(clippy::too_many_arguments)]
     pub fn load_split(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>, host_only: bool) -> Result<Self> {
-        Self::load_full(gpu, g, n, resident, extra, x, host_only, false)
+        Self::load_full(gpu, g, n, resident, extra, x, host_only, false, false)
     }
 
     /// A bank only the host computes from (a draft block's): its records in plain host
     /// memory (not device-visible: the driver caps that).
     pub fn load_host(gpu: &Gpu, g: &Gguf, n: &Names) -> Result<Self> {
-        Self::load_full(gpu, g, n, &[], &[], None, true, true)
+        Self::load_full(gpu, g, n, &[], &[], None, true, true, false)
+    }
+
+    /// A bank loaded parked (a model loaded while its device is busy): every expert in host
+    /// memory but `on_device`, those the device takes when it runs (left in the file till then).
+    pub fn load_parked(gpu: &Gpu, g: &Gguf, n: &Names, on_device: &[usize]) -> Result<Self> {
+        let mut b = Self::load_full(gpu, g, n, on_device, &[], None, true, false, true)?;
+        for &e in on_device {
+            b.disk[e] = true;
+        }
+        Ok(b)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn load_full(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>, host_only: bool, plain: bool) -> Result<Self> {
+    fn load_full(gpu: &Gpu, g: &Gguf, n: &Names, resident: &[usize], extra: &[usize], x: Option<(&std::sync::Arc<Buffer>, usize)>, host_only: bool, plain: bool, parked: bool) -> Result<Self> {
         // Records are read from the file straight into place (no copy of whole tensors).
         let view = |name: &str| g.file.tensor(name).ok_or("model_tensor_missing");
         let (gv, uv, dv) = (view(&n.gate)?, view(&n.up)?, view(&n.down)?);
@@ -250,13 +260,15 @@ impl Bank {
         }
         let (gate_row_bytes, down_row_bytes) = (gi.row_bytes() as usize, di.row_bytes() as usize);
         let (gkind, dkind) = (gi.dtype(), di.dtype());
-        let capacity = resident.len().min(experts);
+        // (`parked`: the device's own are left out of the host and not placed either.)
+        let skipped = resident.len().min(experts);
+        let capacity = if parked { 0 } else { skipped };
         let gate_bytes = ff * gate_row_bytes;
         let down_bytes = d * down_row_bytes;
         // Every expert stays in host memory (the device's are copies: trades then only copy
         // up), or with `host_only` every one not in the device's slots.
         let hosts: Vec<usize> = if host_only {
-            let base: std::collections::HashSet<usize> = resident[..capacity].iter().copied().collect();
+            let base: std::collections::HashSet<usize> = resident[..skipped].iter().copied().collect();
             (0..experts).filter(|e| !base.contains(e)).collect()
         } else {
             (0..experts).collect()

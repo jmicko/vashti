@@ -110,6 +110,10 @@ pub struct Gateway {
     loading: std::sync::Mutex<Vec<(u64, Loading)>>,
     /// Models being reloaded ahead (named in a `keep_loaded`, not loaded).
     reloading: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Preloads started (their ids in `loading`, beside the leases'), and when each model's
+    /// last one failed (not tried again for a while).
+    preloads: std::sync::atomic::AtomicU64,
+    preload_failed: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Each native model's CONTROL literals (scheduler name), read once from its tokenizer.
     guards: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::native_text::Guard>>>,
 }
@@ -628,6 +632,8 @@ impl Gateway {
             protection: Default::default(),
             loading: Default::default(),
             reloading: Default::default(),
+            preloads: Default::default(),
+            preload_failed: Default::default(),
             guards: Default::default(),
         }))
     }
@@ -814,7 +820,7 @@ impl Gateway {
     /// `priority`; else another GPU the benchmark verified it on, fastest first (`avoid`:
     /// GPUs tried last, where a `keep_loaded` model will reload). `preferred_only`: its
     /// configured GPU or nothing (a reload ahead). Never measured there: every GPU.
-    async fn place_native(&self, native: Native, workflow: Option<&str>, priority: crate::admission::Priority, avoid: &[String], view: &crate::admission::View, preferred_only: bool) -> crate::admission::Attempt<Placement> {
+    async fn place_native(self: &Arc<Self>, native: Native, workflow: Option<&str>, priority: crate::admission::Priority, avoid: &[String], view: &crate::admission::View, preferred_only: bool) -> crate::admission::Attempt<Placement> {
         use crate::admission::{Attempt, Lanes};
         use crate::scheduler::Plan;
         let Some((unit, model, preferred, launch)) = self.native_identity(native, workflow) else {
@@ -829,7 +835,7 @@ impl Gateway {
             let (Ok(launch), Some(footprint)) = (crate::benchmark::on_device(&launch, &device), r.footprint) else {
                 return Attempt::Fail("native_text_unavailable");
             };
-            if !view.free(&device) {
+            if !view.free(&device) || self.waiting_out(&residents, &unit, &device, priority) {
                 return Attempt::Wait(lanes);
             }
             // (The host memory it gave up parked that it needs back to run.)
@@ -891,7 +897,7 @@ impl Gateway {
             candidates.sort_by_key(|(d, _)| avoid.iter().any(|a| a.eq_ignore_ascii_case(d)));
         }
         for (device, footprint) in candidates {
-            if !view.free(&device) {
+            if !view.free(&device) || self.waiting_out(&residents, &unit, &device, priority) {
                 continue;
             }
             let need = crate::scheduler::Need { unit: unit.clone(), device: device.clone(), footprint: Some(footprint) };
@@ -920,7 +926,52 @@ impl Gateway {
             let lanes = Lanes::Devices(lanes);
             return Attempt::Go(lanes.clone(), Placement { lanes, launch, need, ready: false });
         }
+        // Its GPU running another model's request: loaded parked meanwhile.
+        if !preferred_only && view.held(&preferred) {
+            self.preload(native, &unit, &preferred, &launch, footprint, &free);
+        }
         Attempt::Wait(Lanes::Devices(vec![preferred]))
+    }
+
+    /// Loads `native` parked on `device` (its experts into host memory; the device's share
+    /// left in the file), while another model's request holds that GPU: once it ends, the
+    /// model only unparks (the device's share read straight there) instead of loading
+    /// whole. Only when the host has room for it as things are (nothing is stopped or asked
+    /// for it), for engines that park, once at a time, and not again soon after a failure.
+    fn preload(self: &Arc<Self>, native: Native, unit: &str, device: &str, launch: &crate::native_text::Launch, footprint: crate::scheduler::Footprint, free: &crate::scheduler::Free) {
+        if native != Native::Glm {
+            return;
+        }
+        let runtime = self.native(native);
+        if runtime.resident() || runtime.busy() {
+            return;
+        }
+        if footprint.ram == 0 || footprint.ram + crate::scheduler::RAM_MARGIN > free.ram {
+            return;
+        }
+        const RETRY: Duration = Duration::from_secs(600);
+        if self.preload_failed.lock().is_ok_and(|f| f.get(unit).is_some_and(|t| t.elapsed() < RETRY)) {
+            return;
+        }
+        let Ok(launch) = crate::benchmark::on_device(launch, device) else { return };
+        let need = crate::scheduler::Need { unit: unit.to_owned(), device: device.to_owned(), footprint: Some(crate::scheduler::Footprint { vram: 0, min_vram: 0, ..footprint }) };
+        let id = (1 << 63) | self.preloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.loading(id, &need, free);
+        let gateway = self.clone();
+        let unit = unit.to_owned();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let result = gateway.native(native).preload(&launch, footprint.ram).await;
+            gateway.loaded(id);
+            if result.is_err()
+                && let Ok(mut f) = gateway.preload_failed.lock()
+            {
+                f.insert(unit.clone(), std::time::Instant::now());
+            }
+            // (Units and sizes only.)
+            eprintln!("kuno: native_preload unit={unit} host_mib={} secs={:.1} result={}", footprint.ram >> 20, started.elapsed().as_secs_f64(), result.err().unwrap_or("ok"));
+            gateway.admission.wake();
+        });
     }
 
     /// Stops what is in the way of `need` within the lanes a request holds (asking again with
@@ -1023,6 +1074,18 @@ impl Gateway {
         let now = std::time::Instant::now();
         p.retain(|_, g| g.active > 0 || g.until.is_some_and(|u| u > now));
         p.get(unit).is_some_and(|g| g.priority >= priority)
+    }
+    /// Whether `unit` is protected against `priority` only by a window about to end (a
+    /// reply's ending grace or tool window; no running request holds it): a load on its GPU
+    /// waits that out rather than planning around it as if it ran.
+    fn briefly_protected(&self, unit: &str, priority: crate::admission::Priority) -> bool {
+        let Ok(p) = self.protection.lock() else { return false };
+        let soon = std::time::Instant::now() + Duration::from_secs(self.config.tool_window_seconds.max(2) + 1);
+        p.get(unit).is_some_and(|g| g.active == 0 && g.priority >= priority && g.until.is_some_and(|u| u <= soon && u > std::time::Instant::now()))
+    }
+    /// Whether another model on `device` is only briefly protected (see `briefly_protected`).
+    fn waiting_out(&self, residents: &[crate::scheduler::Resident], unit: &str, device: &str, priority: crate::admission::Priority) -> bool {
+        residents.iter().any(|r| r.unit != unit && r.device.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(device)) && self.briefly_protected(&r.unit, priority))
     }
     /// `units` protected while a request runs.
     fn hold(&self, units: &[String], priority: crate::admission::Priority) {

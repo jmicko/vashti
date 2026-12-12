@@ -822,6 +822,59 @@ impl Runtime {
             }
         }
     }
+    /// Loads the model parked (its experts in host memory only, `host_bytes` of them at
+    /// most: what a load holds there) while another model's request holds its GPU: that
+    /// request's end then leaves only the unpark. Shown resident and parked meanwhile (a
+    /// request for it plans the room an unpark needs, then waits for this). Nothing when a
+    /// worker runs, or a request holds this one.
+    pub async fn preload(&self, launch: &Launch, host_bytes: u64) -> Result<()> {
+        let Ok(mut state) = self.worker.try_lock() else { return Ok(()) };
+        if state.is_some() {
+            return Ok(());
+        }
+        // (Idle eviction counts from the next request, not one before this.)
+        self.uses.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut d) = self.device.lock() {
+            *d = launch.args.get(2).and_then(|a| a.to_str()).map(str::to_owned);
+        }
+        self.shrunk.store(0, Ordering::Release);
+        self.rigid.store(false, Ordering::Release);
+        self.ram_needed.store(0, Ordering::Release);
+        self.ram_left.store(0, Ordering::Release);
+        self.parked.store(true, Ordering::Release);
+        self.resident.store(true, Ordering::Release);
+        let result = async {
+            let mut worker = start(launch, &[(crate::llm::PRELOAD, host_bytes.to_string())]).await?;
+            self.pid.store(worker.child.id().unwrap_or(0), Ordering::Release);
+            // (Asked for nothing, it tells what it holds parked.)
+            match free_worker(&mut worker, 0, 0).await {
+                Ok(f) if f.parked => {
+                    self.ram_needed.store(f.ram_needed, Ordering::Release);
+                    self.ram_left.store(f.ram_left, Ordering::Release);
+                    Ok(worker)
+                }
+                other => {
+                    worker.input.take();
+                    let _ = worker.child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(30), worker.child.wait()).await;
+                    Err(other.err().unwrap_or("native_worker_protocol_failed"))
+                }
+            }
+        }
+        .await;
+        match result {
+            Ok(worker) => {
+                *state = Some(worker);
+                Ok(())
+            }
+            Err(code) => {
+                self.parked.store(false, Ordering::Release);
+                self.resident.store(false, Ordering::Release);
+                self.pid.store(0, Ordering::Release);
+                Err(code)
+            }
+        }
+    }
     pub async fn evict(&self) -> Result<()> {
         let mut state = self.worker.lock().await;
         if let Some(mut worker) = state.take() {
@@ -1041,6 +1094,13 @@ fn is_llm_worker(launch: &Launch) -> bool {
     launch.args.first().is_some_and(|a| a == "llm-worker")
 }
 pub(crate) fn worker_error(bytes: &[u8]) -> &'static str {
+    // A failed load may name the engine's own code after it (an identifier: logged).
+    if let Some(inner) = bytes.strip_prefix(b"native_load_failed:") {
+        if inner.len() <= 64 && inner.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_') {
+            eprintln!("kuno: native_load_failed engine_code={}", String::from_utf8_lossy(inner));
+        }
+        return "native_load_failed";
+    }
     match bytes {
         b"native_request_invalid" => "native_request_invalid",
         b"native_context_exceeded" => "native_context_exceeded",

@@ -504,9 +504,133 @@ pub struct Glm<'g> {
     pub loaded_bytes: u64,
 }
 
+/// Where a load puts the experts with `budget` device bytes for them: per bank the device's
+/// own slots and (with `prefetch`'s streaming) its extras, the two extras buffers' sizes, the
+/// device bytes all that takes, and the budget used (the most residents that fit: bisection).
+#[allow(clippy::type_complexity)]
+fn placement(ranked: &[(usize, usize)], recs: &[usize], experts: usize, rec: usize, prefetch: bool, budget: usize) -> (Vec<Vec<usize>>, Vec<Vec<usize>>, [usize; 2], usize, usize) {
+    let blocks_moe = recs.len().max(1);
+    let place = |budget: usize| {
+        let mut res: Vec<Vec<usize>> = vec![Vec::new(); blocks_moe];
+        let mut used = 0;
+        let mut n = 0;
+        for &(b, e) in ranked {
+            if used + recs[b] > budget {
+                break;
+            }
+            used += recs[b];
+            res[b].push(e);
+            n += 1;
+        }
+        let mut extra: Vec<Vec<usize>> = vec![Vec::new(); blocks_moe];
+        let mut sizes = [0usize; 2];
+        if prefetch && blocks_moe > 2 {
+            let fewest = res.iter().map(Vec::len).min().unwrap_or(0);
+            let target = (experts - fewest) * rec;
+            let mut keep: Vec<usize> = res.iter().map(Vec::len).collect();
+            let mut par = [0usize; 2];
+            let mut demote = vec![0usize; blocks_moe];
+            for &(b, _) in ranked[..n].iter().rev() {
+                if keep[b] > fewest && par[b % 2] + recs[b] <= target {
+                    keep[b] -= 1;
+                    demote[b] += 1;
+                    par[b % 2] += recs[b];
+                }
+            }
+            for b in 0..blocks_moe {
+                let k = res[b].len() - demote[b];
+                extra[b] = res[b].split_off(k);
+            }
+            sizes = [target.max(par[0]), target.max(par[1])];
+        }
+        let total: usize = res.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum::<usize>() + sizes[0] + sizes[1];
+        (res, extra, sizes, total)
+    };
+    // The most residents whose placement (with its extras buffers) fits: bisection.
+    let (mut lo, mut hi) = (0usize, budget);
+    while hi - lo > rec {
+        let mid = lo + (hi - lo) / 2;
+        if place(mid).3 <= budget { lo = mid } else { hi = mid }
+    }
+    let (base, extra, sizes, total) = place(lo);
+    (base, extra, sizes, total, lo)
+}
+
 impl<'g> Glm<'g> {
     pub fn new(g: &'g Gguf, gpu: Gpu, max_positions: usize) -> Result<Self> {
         Self::build(g, gpu, max_positions, None)
+    }
+
+    /// The model loaded parked (its device busy with another's request): in host memory
+    /// every expert but the most used, which a load would place on the device (left in the
+    /// file: `unpark` reads them straight there), as many as keep the host's share within
+    /// `host_bytes` (what a load holds there: device-visible host memory is capped by the
+    /// driver); nothing on the device. What `park` leaves, so a request then only unparks.
+    pub fn load_parked(g: &'g Gguf, gpu: &Gpu, host_bytes: u64) -> Result<crate::model::Parked> {
+        if g.arch != "glm5-next" {
+            return Err("model_architecture_unsupported");
+        }
+        let dm = Dims::read(g)?;
+        let names: Vec<(usize, Names)> = (dm.dense_lead..dm.layers)
+            .map(|l| (l, Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") }))
+            .collect();
+        let blocks_moe = names.len().max(1);
+        let rec = names.iter().map(|(_, n)| record_bytes(g, n)).max().transpose()?.unwrap_or(1);
+        let recs: Vec<usize> = names.iter().map(|(_, n)| record_bytes(g, n)).collect::<Result<_>>()?;
+        let ranked: Vec<(usize, usize)> = crate::experts::read_profile(PROFILE, blocks_moe, dm.experts)
+            .unwrap_or_else(|_| (0..dm.experts).flat_map(|e| (0..blocks_moe).map(move |b| (b, e))).collect());
+        // (As `build` decides it: the same kernels, the same copy queue.)
+        let o = Ops::new(gpu)?;
+        let prefetch = o.qmec.is_some() && gpu.has_copy_queue() && std::env::var_os("KUNO_LLM_NO_PREFETCH").is_none();
+        drop(o);
+        let spec = std::env::var("KUNO_LLM_SPEC").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1) > 0;
+        let il = dm.layers;
+        let draft_names = (spec && g.has(&format!("blk.{il}.nextn.eh_proj.weight"))).then(|| {
+            let b = |s: &str| format!("blk.{il}.{s}");
+            Names { gate: b("ffn_gate_exps.weight"), up: b("ffn_up_exps.weight"), down: b("ffn_down_exps.weight") }
+        });
+        let draft_bytes = draft_names.as_ref().map(|n| crate::experts::host_bytes(g, n, 0, true)).transpose()?.unwrap_or(0);
+        // (The rest of the worker's host memory: a margin.)
+        let room = host_bytes.saturating_sub(draft_bytes + (2 << 30)) as usize;
+        let all: usize = recs.iter().map(|r| r * dm.experts).sum();
+        let host_of = |base: &[Vec<usize>]| -> usize { all - base.iter().enumerate().map(|(i, b)| b.len() * recs[i]).sum::<usize>() };
+        // The least device budget whose placement leaves the host within its room: bisection.
+        let (mut lo, mut hi) = (0usize, all);
+        while hi - lo > rec {
+            let mid = lo + (hi - lo) / 2;
+            if host_of(&placement(&ranked, &recs, dm.experts, rec, prefetch, mid).0) <= room { hi = mid } else { lo = mid }
+        }
+        let (base, _, _, total, _) = placement(&ranked, &recs, dm.experts, rec, prefetch, hi);
+        if host_of(&base) > room {
+            return Err("host_memory_low");
+        }
+        // The whole model's host memory first (refused before anything loads).
+        let host: u64 = names.iter().enumerate().map(|(i, (_, nm))| crate::experts::host_bytes(g, nm, base[i].len(), true)).sum::<Result<u64>>()?;
+        kuno_image::host_memory::take(host)?;
+        // SAFETY: a model's files are not changed while it is loaded (as `map_file`).
+        unsafe { g.file.enable_mapped_weights() }.map_err(|_| "model_read_failed")?;
+        let banks = {
+            use rayon::prelude::*;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
+            pool.install(|| {
+                names
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, (l, nm))| {
+                        let mut b = Bank::load_parked(gpu, g, nm, &base[i])?;
+                        b.clamp = dm.clamp_expert[*l];
+                        b.used = dm.used;
+                        b.map_file(g, nm)?;
+                        Ok(b)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+        };
+        let draft = draft_names.map(|n| Bank::load_host(gpu, g, &n)).transpose()?;
+        // (The device memory its experts take once there, extras buffers included.)
+        let loaded_bytes = total as u64;
+        let host_bytes = crate::model::Parked::host_held_by(&banks);
+        Ok(crate::model::Parked { arch: "glm5-next".into(), banks, draft, loaded_bytes, host_bytes, computes_from_file: true })
     }
 
     /// The engine again for a model `park`ed on this device: its experts from the banks it
@@ -753,49 +877,7 @@ impl<'g> Glm<'g> {
         // streaming, the least used of them (each block keeping at least the fewest any block
         // has) move to the two extras buffers (banks by parity), which need room for a slot of
         // the most host experts a block has at the largest record size.
-        let place = |budget: usize| {
-            let mut res: Vec<Vec<usize>> = vec![Vec::new(); blocks_moe];
-            let mut used = 0;
-            let mut n = 0;
-            for &(b, e) in &ranked {
-                if used + recs[b] > budget {
-                    break;
-                }
-                used += recs[b];
-                res[b].push(e);
-                n += 1;
-            }
-            let mut extra: Vec<Vec<usize>> = vec![Vec::new(); blocks_moe];
-            let mut sizes = [0usize; 2];
-            if prefetch && blocks_moe > 2 {
-                let fewest = res.iter().map(Vec::len).min().unwrap_or(0);
-                let target = (dm.experts - fewest) * rec;
-                let mut keep: Vec<usize> = res.iter().map(Vec::len).collect();
-                let mut par = [0usize; 2];
-                let mut demote = vec![0usize; blocks_moe];
-                for &(b, _) in ranked[..n].iter().rev() {
-                    if keep[b] > fewest && par[b % 2] + recs[b] <= target {
-                        keep[b] -= 1;
-                        demote[b] += 1;
-                        par[b % 2] += recs[b];
-                    }
-                }
-                for b in 0..blocks_moe {
-                    let k = res[b].len() - demote[b];
-                    extra[b] = res[b].split_off(k);
-                }
-                sizes = [target.max(par[0]), target.max(par[1])];
-            }
-            let total: usize = res.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum::<usize>() + sizes[0] + sizes[1];
-            (res, extra, sizes, total)
-        };
-        // The most residents whose placement (with its extras buffers) fits: bisection.
-        let (mut lo, mut hi) = (0usize, budget);
-        while hi - lo > rec {
-            let mid = lo + (hi - lo) / 2;
-            if place(mid).3 <= budget { lo = mid } else { hi = mid }
-        }
-        let (base, mut extra, sizes, total) = place(lo);
+        let (base, mut extra, sizes, total, lo) = placement(&ranked, &recs, dm.experts, rec, prefetch, budget);
         if std::env::var_os("KUNO_LLM_BUS").is_some() {
             let res: usize = base.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum();
             let ex: usize = extra.iter().enumerate().map(|(b, r)| r.len() * recs[b]).sum();
@@ -831,7 +913,10 @@ impl<'g> Glm<'g> {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
             pool.install(|| {
                 banks.par_iter_mut().zip(extra.par_iter_mut()).enumerate().try_for_each(|(i, (b, extra))| -> Result<()> {
-                    let missing: Vec<usize> = extra.iter().copied().filter(|&e| b.host_at(e).is_none()).collect();
+                    // (Into free host slots only: new host memory now, beside what the device is
+                    // about to take, can fail the unpark; `regrow` reads the rest back later.)
+                    let mut missing: Vec<usize> = extra.iter().copied().filter(|&e| b.host_at(e).is_none()).collect();
+                    missing.truncate(b.free_hslots.len());
                     if !missing.is_empty() {
                         let _ = b.restore(&gpu, &missing);
                     }

@@ -76,6 +76,17 @@ fn unpark_engine<'g>(model: &'g kuno_llm::Gguf, gpu: kuno_image::engine::gpu::Gp
     }
 }
 
+/// The worker's setting to load parked (the host bytes it may hold, as a load holds them).
+pub const PRELOAD: &str = "KUNO_LLM_PRELOAD";
+
+/// A model loaded parked (`PRELOAD`), for engines that park.
+fn load_parked(model: &kuno_llm::Gguf, gpu: &kuno_image::engine::gpu::Gpu, host_bytes: u64) -> Result<kuno_llm::model::Parked, &'static str> {
+    match model.arch.as_str() {
+        "glm5-next" => Glm::load_parked(model, gpu, host_bytes),
+        _ => Err("experts_not_resizable"),
+    }
+}
+
 /// Positions beyond the request's context the engine keeps (a verification's drafts).
 const SLACK: usize = 8;
 /// The context the worker is made for when the launch names none.
@@ -262,9 +273,19 @@ pub fn run_worker() -> Result<(), &'static str> {
     };
     // (A handle kept for unparking: the engine takes its own.)
     let device = gpu.as_ref().ok().cloned();
-    let engine = gpu.and_then(|gpu| open_engine(&model, gpu, context + SLACK, mtp.as_ref()).map_err(|e| engine_error(e, "native_load_failed")));
+    // Loaded parked (the gateway's preload, while another model's request holds the device):
+    // the experts into host memory only; the first request unparks it.
+    let preload = std::env::var(PRELOAD).ok().and_then(|v| v.parse::<u64>().ok());
+    let mut parked: Option<kuno_llm::model::Parked> = None;
+    let engine = match preload {
+        Some(bytes) => gpu.and_then(|gpu| load_parked(&model, &gpu, bytes).map_err(|e| engine_error(e, "native_load_failed"))).map(|p| {
+            parked = Some(p);
+            None
+        }),
+        None => gpu.and_then(|gpu| open_engine(&model, gpu, context + SLACK, mtp.as_ref()).map_err(|e| engine_error(e, "native_load_failed"))).map(Some),
+    };
     let mut engine = match engine {
-        Ok(e) => Some(e),
+        Ok(e) => e,
         Err(code) => {
             respond(&mut output, wire::ERROR, code.as_bytes())?;
             return Err(code);
@@ -289,7 +310,6 @@ pub fn run_worker() -> Result<(), &'static str> {
     respond(&mut output, wire::READY, &[])?;
     let mut saved = Saved::default();
     let mut stash = Stash::new(device.clone(), crate::chat_cache::Disk::open(files));
-    let mut parked: Option<kuno_llm::model::Parked> = None;
     // Requests read beside the loop, which meanwhile watches for the system's sleep notice:
     // then every chat held is cleared at once (between requests; after one under way).
     let (sender, requests) = std::sync::mpsc::sync_channel(0);
@@ -426,9 +446,11 @@ pub fn run_worker() -> Result<(), &'static str> {
             match unpark_engine(&model, gpu, context + SLACK, mtp.as_ref(), p) {
                 Ok(e) => engine = Some(e),
                 Err(code) => {
-                    let code = engine_error(code, "native_load_failed");
-                    let _ = respond(&mut output, wire::ERROR, code.as_bytes());
-                    return Err(code);
+                    let mapped = engine_error(code, "native_load_failed");
+                    // (The engine's own code after it, for the gateway's log: an identifier.)
+                    let reply = if mapped == "native_load_failed" { format!("{mapped}:{code}") } else { mapped.to_owned() };
+                    let _ = respond(&mut output, wire::ERROR, reply.as_bytes());
+                    return Err(mapped);
                 }
             }
         }
