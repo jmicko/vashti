@@ -47,9 +47,9 @@ pub struct Resident {
     /// Host bytes it can give up without unloading (it parks, and its least used experts
     /// are left in the model file); 0: none.
     pub ram_shrinkable: u64,
-    /// Device bytes it gave up for another model (staying loaded), taken back before its
-    /// next request as far as the device has room; 0: none.
-    pub regrow: u64,
+    /// Its experts take whatever room its GPU has free before each request (an expert
+    /// cache, as at a load): other models there that are idle go before its requests.
+    pub grows: bool,
 }
 
 /// Memory a resident is asked to give up, staying loaded.
@@ -99,7 +99,7 @@ pub const RAM_MARGIN: u64 = 2 << 30;
 
 pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
     if let Some(me) = residents.iter().find(|r| r.unit == need.unit && !r.parked) {
-        return regrow(me, need, residents, free);
+        return regrow(me, need, residents);
     }
     // (A parked model's own memory is not in its way: the rest is planned as for a load.)
     let residents: Vec<Resident> = residents.iter().filter(|r| r.unit != need.unit).cloned().collect();
@@ -262,34 +262,20 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
     settle(evict, false)
 }
 
-/// A loaded model that gave memory up for another: idle residents on its GPU go until it has
-/// that room back (it runs at full speed rather than beside a model nobody is using); busy
-/// or protected ones stay, and it runs in what it has (never waits for them).
-fn regrow(me: &Resident, need: &Need, residents: &[Resident], free: &Free) -> Plan {
-    if me.regrow == 0 {
+/// A loaded model whose experts grow into its GPU's free room (it may have loaded beside
+/// another model, or given memory up for one): idle residents there go, so it runs at full
+/// speed rather than beside a model nobody is using (as a load: `plan`); busy or protected
+/// ones stay, and it runs in what it has (never waits for them).
+fn regrow(me: &Resident, need: &Need, residents: &[Resident]) -> Plan {
+    if !me.grows {
         return Plan::Ready;
     }
     let device = me.device.as_deref().unwrap_or(&need.device);
-    let free_vram = free.vram.iter().find(|(d, _)| d.eq_ignore_ascii_case(device)).map_or(0, |(_, f)| *f);
-    let mut short = (me.regrow + VRAM_MARGIN).saturating_sub(free_vram);
-    if short == 0 {
-        return Plan::Ready;
-    }
-    let mut idle: Vec<&Resident> = residents
+    let evict: Vec<String> = residents
         .iter()
         .filter(|r| r.unit != me.unit && !r.busy && !r.parked && r.device.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(device)))
+        .map(|r| r.unit.clone())
         .collect();
-    // (The least worth keeping first.)
-    idle.sort_by(|a, b| value(a).total_cmp(&value(b)));
-    let mut evict = Vec::new();
-    for r in idle {
-        if short == 0 {
-            break;
-        }
-        evict.push(r.unit.clone());
-        // (Unknown: it may hold anything.)
-        short = short.saturating_sub(r.footprint.map_or(u64::MAX, |f| f.vram));
-    }
     if evict.is_empty() { Plan::Ready } else { Plan::Evict(evict) }
 }
 
@@ -320,7 +306,7 @@ mod tests {
         Some(Footprint { vram: (vram_gb * GB as f64) as u64, min_vram: (vram_gb * GB as f64) as u64, ram: (ram_gb * GB as f64) as u64, load_s })
     }
     fn res(unit: &str, device: &str, footprint: Option<Footprint>, idle_s: f64) -> Resident {
-        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0, regrow: 0 }
+        Resident { unit: unit.into(), device: Some(device.into()), footprint, busy: false, idle_s, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0, grows: false }
     }
     fn need(unit: &str, device: &str, footprint: Option<Footprint>) -> Need {
         Need { unit: unit.into(), device: device.into(), footprint }
@@ -563,20 +549,23 @@ mod tests {
         assert_eq!(plan(&hungry, &[glm], &free(30.0, 12.0, 20.0)), Plan::Evict(vec!["text:glm".into()]));
     }
 
-    // GLM gave memory up for Llama; GLM asked again with Llama idle: Llama goes so GLM runs
-    // whole. Busy (or protected) Llama stays and GLM runs in what it has; enough free: Ready.
+    // Qwen4 shrank for Llama (or loaded beside a kept one); Qwen4 asked again with Llama
+    // idle: Llama goes so Qwen4 grows back. Busy (or protected) Llama stays and Qwen4 runs in
+    // what it has; parked residents and other GPUs are not in its way; a model of fixed size
+    // takes nothing back.
     #[test]
-    fn a_shrunk_model_takes_its_room_back_from_idle_ones() {
-        let mut glm = res("text:glm", B70, fp(28.0, 60.0, 50.0), 30.0);
-        glm.regrow = 9 * GB;
+    fn a_growing_model_takes_its_gpu_back_from_idle_ones() {
+        let mut q = res("text:qwen4", B70, fp(31.0, 61.0, 50.0), 30.0);
+        q.grows = true;
         let llama = res("text:llama", B70, fp(8.3, 0.4, 13.0), 5.0);
-        let qwen = res("text:qwen", RTX, fp(10.0, 1.0, 20.0), 1.0);
-        let n = need("text:glm", B70, None);
-        assert_eq!(plan(&n, &[glm.clone(), llama.clone(), qwen.clone()], &free(2.0, 2.0, 50.0)), Plan::Evict(vec!["text:llama".into()]));
+        let parked = Resident { parked: true, ..res("text:glm", B70, fp(28.0, 60.0, 50.0), 60.0) };
+        let other = res("text:svg", RTX, fp(2.0, 1.0, 5.0), 1.0);
+        let n = need("text:qwen4", B70, None);
+        let f = free(2.0, 2.0, 50.0);
+        assert_eq!(plan(&n, &[q.clone(), llama.clone(), parked.clone(), other.clone()], &f), Plan::Evict(vec!["text:llama".into()]));
         let busy = Resident { busy: true, ..llama.clone() };
-        assert_eq!(plan(&n, &[glm.clone(), busy, qwen.clone()], &free(2.0, 2.0, 50.0)), Plan::Ready);
-        assert_eq!(plan(&n, &[glm.clone(), llama.clone()], &free(12.0, 2.0, 50.0)), Plan::Ready);
-        glm.regrow = 0;
-        assert_eq!(plan(&n, &[glm, llama], &free(2.0, 2.0, 50.0)), Plan::Ready);
+        assert_eq!(plan(&n, &[q.clone(), busy, parked, other], &f), Plan::Ready);
+        q.grows = false;
+        assert_eq!(plan(&n, &[q, llama], &f), Plan::Ready);
     }
 }

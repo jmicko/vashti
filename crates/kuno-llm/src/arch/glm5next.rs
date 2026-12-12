@@ -500,8 +500,6 @@ pub struct Glm<'g> {
     /// Per bank each expert's place in the expert profile (0: the most used), the order
     /// resizes keep among experts equally used lately.
     rank: Vec<Vec<u32>>,
-    /// The device memory the experts took as loaded (`regrow` takes it back).
-    pub loaded_bytes: u64,
 }
 
 /// Where a load puts the experts with `budget` device bytes for them: per bank the device's
@@ -600,7 +598,7 @@ impl<'g> Glm<'g> {
             let mid = lo + (hi - lo) / 2;
             if host_of(&placement(&ranked, &recs, dm.experts, rec, prefetch, mid).0) <= room { hi = mid } else { lo = mid }
         }
-        let (base, _, _, total, _) = placement(&ranked, &recs, dm.experts, rec, prefetch, hi);
+        let (base, _, _, _, _) = placement(&ranked, &recs, dm.experts, rec, prefetch, hi);
         if host_of(&base) > room {
             return Err("host_memory_low");
         }
@@ -627,10 +625,8 @@ impl<'g> Glm<'g> {
             })?
         };
         let draft = draft_names.map(|n| Bank::load_host(gpu, g, &n)).transpose()?;
-        // (The device memory its experts take once there, extras buffers included.)
-        let loaded_bytes = total as u64;
         let host_bytes = crate::model::Parked::host_held_by(&banks);
-        Ok(crate::model::Parked { arch: "glm5-next".into(), banks, draft, loaded_bytes, host_bytes, computes_from_file: true })
+        Ok(crate::model::Parked { arch: "glm5-next".into(), banks, draft, host_bytes, computes_from_file: true })
     }
 
     /// The engine again for a model `park`ed on this device: its experts from the banks it
@@ -902,7 +898,6 @@ impl<'g> Glm<'g> {
             xoffs[b] = at[b % 2] / 4;
             at[b % 2] += extra[b].len() * recs[b];
         }
-        let loaded = parked.as_ref().map(|p| p.loaded_bytes);
         let banks = if let Some(p) = parked.take() {
             // Extras need host records (hybrid batches copy them back from there): those only
             // in the file are read back first; one the host has no room for is left out
@@ -1008,7 +1003,7 @@ impl<'g> Glm<'g> {
             Some(kuno_text::MetadataValue::Array(a)) => a.iter().position(|v| matches!(v, kuno_text::MetadataValue::String(t) if t == "<|image|>")).map(|i| i as u32),
             _ => None,
         };
-        let mut glm = Self {
+        let glm = Self {
             restore: None,
             asy: std::sync::Mutex::new(asy),
             trade_stage,
@@ -1053,9 +1048,7 @@ impl<'g> Glm<'g> {
             spec_stats: [0; 3],
             counts,
             rank,
-            loaded_bytes: 0,
         };
-        glm.loaded_bytes = loaded.unwrap_or_else(|| glm.expert_bytes());
         Ok(glm)
     }
 
@@ -1183,27 +1176,25 @@ impl<'g> Glm<'g> {
             arch: "glm5-next".into(),
             banks: std::mem::take(&mut self.banks),
             draft: self.mtp.take().map(|m| m.bank),
-            loaded_bytes: self.loaded_bytes,
             host_bytes,
             computes_from_file: true,
         })
     }
 
-    /// After `shrink_experts`: the most used host experts back on the device as far as its
-    /// free memory allows (up to the size as loaded), then the experts dropped to the file
-    /// read back into the host slots that leaves free (and new ones for the rest, if host
-    /// memory allows), on a thread of their own (meanwhile the host computes them from the
+    /// After `shrink_experts`, or a load beside another model: the most used host experts
+    /// onto the device as far as its free memory allows (as a load places them), then the
+    /// experts dropped to the file read back into the host slots that leaves free (and new
+    /// ones for the rest, if host memory allows), on a thread of their own (meanwhile the host computes them from the
     /// file). Before a request.
     pub fn regrow(&mut self) -> Result<bool> {
         self.poll_restore(false);
-        let now = self.expert_bytes();
         let mut grew = false;
-        if now < self.loaded_bytes {
+        {
             // (A bank's slots are copied into a larger buffer while the old one lives.)
             let largest = self.banks.iter().map(|b| b.device_bytes()).max().unwrap_or(0);
             let free = crate::experts::device_free(&self.gpu).saturating_sub(RESERVE + largest);
-            let budget = free.min(self.loaded_bytes - now);
-            if budget >= (1u64 << 30).min(self.loaded_bytes - now) {
+            let budget = free;
+            if budget >= 1u64 << 30 {
                 self.settle()?;
                 let nb = self.banks.len();
                 let mut on_host: Vec<(usize, usize)> = (0..nb)

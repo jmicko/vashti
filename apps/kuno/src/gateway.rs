@@ -110,10 +110,11 @@ pub struct Gateway {
     loading: std::sync::Mutex<Vec<(u64, Loading)>>,
     /// Models being reloaded ahead (named in a `keep_loaded`, not loaded).
     reloading: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Preloads started (their ids in `loading`, beside the leases'), and when each model's
-    /// last one failed (not tried again for a while).
+    /// Preloads started (their ids in `loading`, beside the leases'), and each model's last
+    /// failed one: the host's free memory then (tried again once more is free), or `None`:
+    /// its engine cannot load parked (not tried again).
     preloads: std::sync::atomic::AtomicU64,
-    preload_failed: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    preload_failed: std::sync::Mutex<std::collections::HashMap<String, Option<u64>>>,
     /// Each native model's CONTROL literals (scheduler name), read once from its tokenizer.
     guards: std::sync::Mutex<std::collections::HashMap<String, Arc<crate::native_text::Guard>>>,
 }
@@ -675,6 +676,10 @@ impl Gateway {
             Native::Vectorize => &self.vectorize_runtime,
         }
     }
+    /// The language model a scheduler name is (`text:<model>`), if any.
+    fn native_unit(&self, unit: &str) -> Option<Native> {
+        [Native::Glm].into_iter().chain((0..self.native_runtimes.len()).map(Native::Text)).chain((0..self.takeover.len()).map(Native::Ollama)).find(|&n| self.native_identity(n, None).is_some_and(|(u, ..)| u == unit))
+    }
     /// The native model a request names, if any.
     fn native_named(&self, name: &str) -> Option<Native> {
         if let Some(i) = self.config.native_text.iter().position(|c| c.model == name) {
@@ -756,6 +761,8 @@ impl Gateway {
             // Host memory it can give up while parked (experts left in the file, read back before
             // it runs): another model shares the host with it instead of unloading it. Measured
             // 2026-12-08 against unloading on a GLM/Qwen4 mix: 19% less time, no errors.
+            // (An expert cache: its benchmark saw it give memory up.)
+            let grows = !runtime.parked() && shrink(store, &model, &device, Some(&launch)).is_some();
             let ram_shrinkable = ram_shrink(store, &model, &device, Some(&launch)).map_or(0, |b| runtime.ram_shrinkable(b));
             out.push((
                 crate::scheduler::Resident {
@@ -768,21 +775,21 @@ impl Gateway {
                     shrinkable,
                     parked: runtime.parked(),
                     ram_shrinkable,
-                    regrow: runtime.shrunk(),
+                    grows,
                 },
                 Stop::Native(n),
             ));
         }
         if let Some(device) = self.image_runtime.resident_device().await {
             out.push((
-                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0, regrow: 0 },
+                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0, grows: false },
                 Stop::Image,
             ));
         }
         if let Some(pool) = &self.managed {
             for device in pool.running_devices() {
                 out.push((
-                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0, parked: false, ram_shrinkable: 0, regrow: 0 },
+                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0, parked: false, ram_shrinkable: 0, grows: false },
                     Stop::Ollama(device),
                 ));
             }
@@ -875,8 +882,15 @@ impl Gateway {
             if !view.free(&device) {
                 return Attempt::Wait(lanes);
             }
-            // (It gave memory up for another model: idle ones there go first, so it runs whole.)
-            let ready = r.regrow == 0 || !matches!(crate::scheduler::plan(&need, &residents, &self.free_now().await), Plan::Evict(_));
+            // (Its experts grow into the GPU's free room: idle models there go first, so it
+            // runs whole; one only briefly protected is waited out, as for a load.)
+            if r.grows {
+                let others: Vec<_> = residents.iter().filter(|o| !o.parked).cloned().collect();
+                if self.waiting_out(&others, &need.unit, &device, priority) {
+                    return Attempt::Wait(lanes);
+                }
+            }
+            let ready = !matches!(crate::scheduler::plan(&need, &residents, &self.free_now().await), Plan::Evict(_));
             return Attempt::Go(lanes.clone(), Placement { lanes, launch, need, ready });
         }
         let free = self.free_now().await;
@@ -943,9 +957,10 @@ impl Gateway {
     /// left in the file), while another model's request holds that GPU: once it ends, the
     /// model only unparks (the device's share read straight there) instead of loading
     /// whole. Only when the host has room for it as things are (nothing is stopped or asked
-    /// for it), for engines that park, once at a time, and not again soon after a failure.
+    /// for it), for engines that park, once at a time, and after a failure only once the
+    /// host has more memory free than then.
     fn preload(self: &Arc<Self>, native: Native, unit: &str, device: &str, launch: &crate::native_text::Launch, footprint: crate::scheduler::Footprint, free: &crate::scheduler::Free) {
-        // (Language models only: a worker that cannot load parked says so, not tried again soon.)
+        // (Language models only: a worker that cannot load parked says so, not tried again.)
         if native == Native::Vectorize {
             return;
         }
@@ -956,10 +971,11 @@ impl Gateway {
         if footprint.ram == 0 || footprint.ram + crate::scheduler::RAM_MARGIN > free.ram {
             return;
         }
-        const RETRY: Duration = Duration::from_secs(600);
-        if self.preload_failed.lock().is_ok_and(|f| f.get(unit).is_some_and(|t| t.elapsed() < RETRY)) {
+        // (Failed before: not until the host has more memory free than then.)
+        if self.preload_failed.lock().is_ok_and(|f| f.get(unit).is_some_and(|then| then.is_none_or(|ram| free.ram < ram + crate::scheduler::RAM_MARGIN))) {
             return;
         }
+        let ram_then = free.ram;
         let Ok(launch) = crate::benchmark::on_device(launch, device) else { return };
         let need = crate::scheduler::Need { unit: unit.to_owned(), device: device.to_owned(), footprint: Some(crate::scheduler::Footprint { vram: 0, min_vram: 0, ..footprint }) };
         let id = (1 << 63) | self.preloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -970,10 +986,12 @@ impl Gateway {
             let started = std::time::Instant::now();
             let result = gateway.native(native).preload(&launch, footprint.ram).await;
             gateway.loaded(id);
-            if result.is_err()
-                && let Ok(mut f) = gateway.preload_failed.lock()
-            {
-                f.insert(unit.clone(), std::time::Instant::now());
+            if let Ok(mut f) = gateway.preload_failed.lock() {
+                match result {
+                    Ok(()) => f.remove(&unit),
+                    Err("native_preload_unsupported") => f.insert(unit.clone(), None),
+                    Err(_) => f.insert(unit.clone(), Some(ram_then)),
+                };
             }
             // (Units and sizes only.)
             eprintln!("kuno: native_preload unit={unit} host_mib={} secs={:.1} result={}", footprint.ram >> 20, started.elapsed().as_secs_f64(), result.err().unwrap_or("ok"));
@@ -1040,6 +1058,19 @@ impl Gateway {
                         }
                     }
                     continue;
+                }
+                crate::scheduler::Plan::Load => {
+                    // Loading in less device memory than measured (beside another model): its
+                    // host memory kept to what it holds loaded alone (device-visible host
+                    // memory is capped by the driver).
+                    let free_vram = free.vram.iter().find(|(d, _)| d.eq_ignore_ascii_case(&need.device)).map_or(0, |(_, f)| *f);
+                    if let (Some(f), Some(n)) = (need.footprint, self.native_unit(&need.unit))
+                        && f.ram > 0
+                        && f.vram + crate::scheduler::VRAM_MARGIN > free_vram
+                    {
+                        self.native(n).load_within(f.ram);
+                    }
+                    return Ok(());
                 }
                 _ => return Ok(()),
             };

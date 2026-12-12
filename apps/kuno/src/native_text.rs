@@ -702,8 +702,17 @@ pub struct Runtime {
     /// give up.
     ram_needed: AtomicU64,
     ram_left: AtomicU64,
+    /// Host bytes its next load may hold (it loads beside another model, in less device
+    /// memory than measured: more of its experts would go to host memory than a load puts
+    /// there); 0: as the engine decides.
+    host_budget: AtomicU64,
 }
 impl Runtime {
+    /// Its next load (if it loads) beside another model: `host_bytes` of host memory at most,
+    /// what it holds there loaded alone.
+    pub fn load_within(&self, host_bytes: u64) {
+        self.host_budget.store(host_bytes, Ordering::Release);
+    }
     /// The GPU its worker runs on (when it has one).
     pub fn device(&self) -> Option<String> {
         self.device.lock().ok()?.clone()
@@ -779,10 +788,6 @@ impl Runtime {
         } else {
             measured
         }
-    }
-    /// Device bytes its worker gave up since its last request (staying on the device).
-    pub fn shrunk(&self) -> u64 {
-        if self.parked() || !self.resident() { 0 } else { self.shrunk.load(Ordering::Acquire) }
     }
     /// Parked: the host memory its next request needs back (the experts it gave up, read
     /// back before it runs).
@@ -940,12 +945,14 @@ impl Runtime {
             }
         }
         let _ended = Ended(&self.last);
+        let host_budget = self.host_budget.swap(0, Ordering::AcqRel);
         let result = async {
             if state.is_none() {
                 if let Ok(mut d) = self.device.lock() {
                     *d = launch.args.get(2).and_then(|a| a.to_str()).map(str::to_owned);
                 }
-                let worker = start(launch, &[]).await?;
+                let env: Vec<(&str, String)> = if host_budget > 0 { vec![(crate::llm::HOST_BUDGET, host_budget.to_string())] } else { Vec::new() };
+                let worker = start(launch, &env).await?;
                 self.pid.store(worker.child.id().unwrap_or(0), Ordering::Release);
                 *state = Some(worker);
             }
@@ -1110,6 +1117,7 @@ pub(crate) fn worker_error(bytes: &[u8]) -> &'static str {
         b"native_context_exceeded" => "native_context_exceeded",
         b"native_images_invalid" => "native_images_invalid",
         b"native_load_failed" => "native_load_failed",
+        b"native_preload_unsupported" => "native_preload_unsupported",
         b"native_gpu_memory_busy" => "native_gpu_memory_busy",
         b"native_memory_busy" => "native_memory_busy",
         b"native_model_too_large_for_host" => "native_model_too_large_for_host",

@@ -79,12 +79,16 @@ fn unpark_engine<'g>(model: &'g kuno_llm::Gguf, gpu: kuno_image::engine::gpu::Gp
 /// The worker's setting to load parked (the host bytes it may hold, as a load holds them).
 pub const PRELOAD: &str = "KUNO_LLM_PRELOAD";
 
+/// The worker's setting to load in at most this many host bytes (the gateway's, as a load
+/// alone holds them, when it loads beside another model in less device memory).
+pub const HOST_BUDGET: &str = "KUNO_LLM_HOST_BUDGET";
+
 /// A model loaded parked (`PRELOAD`), for engines that park.
 fn load_parked(model: &kuno_llm::Gguf, gpu: &kuno_image::engine::gpu::Gpu, host_bytes: u64) -> Result<kuno_llm::model::Parked, &'static str> {
     match model.arch.as_str() {
         "glm5-next" => Glm::load_parked(model, gpu, host_bytes),
         "qwen4exp" => Qwen4Exp::load_parked(model, gpu),
-        _ => Err("experts_not_resizable"),
+        _ => Err("native_preload_unsupported"),
     }
 }
 
@@ -112,6 +116,17 @@ fn engine_error(code: &'static str, otherwise: &'static str) -> &'static str {
         "host_memory_too_small" => "native_model_too_large_for_host",
         _ => otherwise,
     }
+}
+
+/// A failed load's code, and the reply telling it: a generic failure has the engine's own
+/// code after it, for the gateway's log (an identifier).
+fn load_failed(code: &'static str) -> (&'static str, String) {
+    if code == "native_preload_unsupported" {
+        return (code, code.to_owned());
+    }
+    let mapped = engine_error(code, "native_load_failed");
+    let reply = if mapped == "native_load_failed" && mapped != code { format!("{mapped}:{code}") } else { mapped.to_owned() };
+    (mapped, reply)
 }
 
 /// The settings' model files: shards and the MTP sidecar (paths; their identities were
@@ -279,17 +294,32 @@ pub fn run_worker() -> Result<(), &'static str> {
     let preload = std::env::var(PRELOAD).ok().and_then(|v| v.parse::<u64>().ok());
     let mut parked: Option<kuno_llm::model::Parked> = None;
     let engine = match preload {
-        Some(bytes) => gpu.and_then(|gpu| load_parked(&model, &gpu, bytes).map_err(|e| engine_error(e, "native_load_failed"))).map(|p| {
-            parked = Some(p);
-            None
+        Some(bytes) => gpu.map(|gpu| {
+            load_parked(&model, &gpu, bytes).map(|p| {
+                parked = Some(p);
+                None
+            })
         }),
-        None => gpu.and_then(|gpu| open_engine(&model, gpu, context + SLACK, mtp.as_ref()).map_err(|e| engine_error(e, "native_load_failed"))).map(Some),
+        None => gpu.map(|gpu| {
+            let budget = std::env::var(HOST_BUDGET).ok().and_then(|v| v.parse::<u64>().ok());
+            match (budget, model.arch.as_str()) {
+                // (Within the budget: loaded parked so, then placed as an unpark places it.)
+                (Some(bytes), "glm5-next") => Glm::load_parked(&model, &gpu, bytes).and_then(|p| Glm::unpark(&model, gpu, context + SLACK, p)).map(|e| Some(Box::new(e) as Engine)),
+                _ => open_engine(&model, gpu, context + SLACK, mtp.as_ref()).map(Some),
+            }
+        }),
     };
-    let mut engine = match engine {
+    // (The device's own failure as it is; the engine's mapped.)
+    let failed = match engine {
+        Ok(Ok(e)) => Ok(e),
+        Ok(Err(code)) => Err(load_failed(code)),
+        Err(code) => Err((code, code.to_owned())),
+    };
+    let mut engine = match failed {
         Ok(e) => e,
-        Err(code) => {
-            respond(&mut output, wire::ERROR, code.as_bytes())?;
-            return Err(code);
+        Err((mapped, reply)) => {
+            respond(&mut output, wire::ERROR, reply.as_bytes())?;
+            return Err(mapped);
         }
     };
     // The tokens that end a reply (those the vocabulary has): end of text, the end of a
@@ -447,9 +477,7 @@ pub fn run_worker() -> Result<(), &'static str> {
             match unpark_engine(&model, gpu, context + SLACK, mtp.as_ref(), p) {
                 Ok(e) => engine = Some(e),
                 Err(code) => {
-                    let mapped = engine_error(code, "native_load_failed");
-                    // (The engine's own code after it, for the gateway's log: an identifier.)
-                    let reply = if mapped == "native_load_failed" { format!("{mapped}:{code}") } else { mapped.to_owned() };
+                    let (mapped, reply) = load_failed(code);
                     let _ = respond(&mut output, wire::ERROR, reply.as_bytes());
                     return Err(mapped);
                 }

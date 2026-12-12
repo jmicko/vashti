@@ -352,8 +352,6 @@ pub struct Qwen4Exp<'g> {
     ranked: Vec<(usize, usize)>,
     records: Vec<usize>,
     prefetch: bool,
-    /// The experts' device bytes at load (what `regrow` returns to).
-    loaded_bytes: u64,
 }
 
 struct LayerSnap {
@@ -640,8 +638,7 @@ impl<'g> Qwen4Exp<'g> {
                     .collect::<Result<Vec<_>>>()
             })?
         };
-        // (`loaded_bytes` 0: the unpark takes the device's room, as a load.)
-        Ok(crate::model::Parked { arch: "qwen4exp".into(), banks, draft: None, loaded_bytes: 0, host_bytes: 0, computes_from_file: false })
+        Ok(crate::model::Parked { arch: "qwen4exp".into(), banks, draft: None, host_bytes: 0, computes_from_file: false })
     }
 
     fn build(g: &'g Gguf, gpu: Gpu, max_positions: usize, mtp_file: Option<&Gguf>, draft_vocab: Option<Vec<u32>>, parked: Option<crate::model::Parked>) -> Result<Self> {
@@ -940,8 +937,7 @@ impl<'g> Qwen4Exp<'g> {
             None => None,
         };
         let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
-        let loaded = parked.as_ref().map(|p| p.loaded_bytes).filter(|&b| b > 0);
-        let banks = if let Some(p) = parked {
+                let banks = if let Some(p) = parked {
             let mut banks = p.banks;
             // (Experts it gave up while parked: back from the file first; this engine computes
             // only from host records.)
@@ -1054,11 +1050,6 @@ impl<'g> Qwen4Exp<'g> {
             ranked,
             records,
             prefetch,
-            loaded_bytes: 0,
-        })
-        .map(|mut e: Self| {
-            e.loaded_bytes = loaded.unwrap_or_else(|| e.expert_bytes());
-            e
         })
     }
 
@@ -1139,17 +1130,14 @@ impl<'g> Qwen4Exp<'g> {
         Ok((n, bad))
     }
 
-    /// After a shrink: the experts take back what the device has free (up to their size at
-    /// load), when that is worth a re-placement (1 GiB, or a tenth of that size). Returns
+    /// After a shrink, or a load beside another model: the experts take what the device has
+    /// free (as a load places them), when that is worth a re-placement (1 GiB). Returns
     /// whether they grew.
     pub fn regrow(&mut self) -> Result<bool> {
         let now = self.expert_bytes();
-        if now >= self.loaded_bytes {
-            return Ok(false);
-        }
         let room = now + crate::experts::device_free(&self.gpu).saturating_sub(RESERVE);
-        let target = room.min(self.loaded_bytes);
-        if target < now + (1u64 << 30).min(self.loaded_bytes / 10) {
+        let target = room;
+        if target < now + (1u64 << 30) {
             return Ok(false);
         }
         self.resize_experts(target)?;
@@ -3232,7 +3220,7 @@ impl crate::model::Model for Qwen4Exp<'_> {
                 let _ = b.map_file(m.g, &n);
             }
         }
-        Ok(crate::model::Parked { arch: "qwen4exp".into(), banks: std::mem::take(&mut m.banks), draft: None, loaded_bytes: m.loaded_bytes, host_bytes: 0, computes_from_file: false })
+        Ok(crate::model::Parked { arch: "qwen4exp".into(), banks: std::mem::take(&mut m.banks), draft: None, host_bytes: 0, computes_from_file: false })
     }
     fn candidates(&self) -> Result<Vec<(u32, f32)>> {
         Qwen4Exp::candidates(self)

@@ -195,12 +195,11 @@ impl State {
 }
 
 /// A parked model's host part: its experts' banks (and a draft block's, if any), their recent
-/// use kept, and the device memory its experts took as loaded.
+/// use kept.
 pub struct Parked {
     pub arch: String,
     pub banks: Vec<crate::experts::Bank>,
     pub draft: Option<crate::experts::Bank>,
-    pub loaded_bytes: u64,
     /// Host memory its host_only banks (no host record of the device's own experts) held
     /// as it parked: what they hold again once back (the device's own leave theirs).
     pub host_bytes: u64,
