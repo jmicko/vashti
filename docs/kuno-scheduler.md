@@ -203,7 +203,9 @@ denoising steps (keeping the latents) in a later phase; until then they finish f
 
 Then, in order, the first that works:
 
-1. **Already resident** → run it (grow its elastic memory if the card has room).
+1. **Already resident** → run it. An expert model first takes its card back from idle
+   models there (they park if they can, else unload; one only briefly protected is waited
+   out), then grows its experts into whatever the card has free.
 2. **A placement fits in free memory** → load it there.
 3. **A placement fits after evicting unprotected residents** → evict the least valuable ones
    (least recently used, weighted by reload cost: dropping a 2 s model beats dropping a 50 s
@@ -228,7 +230,11 @@ For direct use (nothing protected), step 3 simply gives the new model the B70.
   model gets the B70; Qwen4 shrinks or is evicted by cost.
 - Voice conversation: speech and transcription on the 3060 while the chat model holds the
   B70; requests in flight on each run at the same time.
-- Two large MoE models: RAM decides; the second evicts the first.
+- Two large MoE models: the first parks (experts kept in RAM, giving RAM to the second as
+  needed); switching back unparks it (GLM ~41 s, Qwen4 ~37 s, against ~60 s cold).
+- Llama writing a long reply when a GLM request arrives: GLM waits (one request per GPU),
+  meanwhile loading its experts into RAM; when Llama's reply ends, Llama unloads and GLM
+  only places its GPU share (answers 11-23 s after Llama ends, against ~55-60 s).
 - A quick tool: GLM answers with five weather lookups; each tool returns in 200 ms and
   GLM's next turn arrives within the window → no swap.
 - Two people (the user's edge case, 2026-12-05): person A's GLM reply ends in a tool call
@@ -465,6 +471,47 @@ names, so Vashti and other clients see the same catalog. The `configure-*` comma
    both without 2.75 (2123 s, 256 s). A GLM computing dropped experts from the file took
    190-250 s on a 2.4k-token prompt (77 s reloaded). Workers keep the ability (FLAG_FREE_RAM)
    and benchmarks still record ram_freeable_bytes, should a pairing make it worth it.
+   *Superseded (2026-12-09):* giving RAM became cheap (whole least-used arena chunks, no
+   copying: 62 GB in under 1 s) and reading it back fast (direct positional reads, all
+   banks in parallel: 63 GB in 32 s), so sharing is the default again: the same 16-request
+   mix took 735 s (4.00 tok/s, longest wait 92 s) against 907 s unloading (3.24, 103 s).
+   GLM's blocks and unpark place in parallel since 2026-12-10 (unpark 26 -> 15.8 s).
+   **Squeeze or unload, and loading while waiting (2026-12-11/12).** The user's policy: a
+   request already running keeps its speed (a newcomer for another model never slows it);
+   an idle model gives way at once (no waiting period); a model requested alone gets the
+   card.
+   - *Idle residents go rather than a model loading in less beside them.* A model that can
+     load in less GPU memory (its expert cache smaller) does so only for what busy or
+     protected residents hold; idle ones that can give memory up do, and the rest unload.
+     Live: GLM asked with Llama idle on the B70 stopped Llama and loaded whole (54 s).
+   - *Loading parked while waiting.* Each GPU runs one request at a time, so a model asked
+     for while its GPU runs another's request waits. Meanwhile, if the host has the RAM a
+     load holds there (nothing is stopped or asked for it), the gateway starts its worker
+     parked (`KUNO_LLM_PRELOAD`: GLM loads every expert but the GPU's share into host
+     memory, sized so the host part stays within what a load holds, since device-visible
+     host memory is capped by the driver; Qwen4 loads every expert into host memory). When
+     the GPU frees, the request only unparks. Live, with Llama writing a 50 s reply: GLM
+     answered 11-23 s after Llama ended (cold 54-62 s), Qwen4 15.4 s (cold 59.6 s). A failed
+     preload is tried again only once the host has more memory free than when it failed;
+     an engine that cannot load parked answers `native_preload_unsupported` and is not
+     tried again.
+   - *Brief protection waited out.* A model only protected for a few more seconds (the
+     2 s grace after a reply, a tool window) is waited for instead of loading beside it in
+     less memory, then it gives way as an idle one.
+   - *Growing back.* Expert caches take whatever their GPU has free before each request
+     (as a load places them), with no cap at the size they loaded in. A request for one
+     first has idle models on its GPU leave: those that can park park, the rest unload;
+     busy or kept ones stay and it runs in what it has. Live: Llama squeezed Qwen4 by 8 GB;
+     Qwen4's next request stopped the idle Llama and grew. GLM loaded beside a kept Llama
+     decoded 8.6-10.3 tok/s; asked right after a Llama reply, it waited out the grace,
+     stopped Llama and grew: 12.9-13.6 tok/s.
+   - *Squeezed loads fit the host.* A model loading in less GPU memory than measured
+     (beside a `keep_loaded` model) gets the host budget a load alone holds
+     (`KUNO_LLM_HOST_BUDGET`); GLM then loads parked within it and unparks. Before, the
+     extra experts went to device-visible host memory past the driver's cap and the load
+     failed (`gpu_memory`). Live: GLM beside a kept Llama loaded in 64 s.
+   Failed loads and unparks log the engine's own code (`native_load_failed
+   engine_code=...`, an identifier only).
 6. **Images on the 3060:** upload verification in the image engine first, then the
    streamed-weights placement; pausing images and video between steps.
 7. Coordination entry and Vashti integration (Codex), then install.
