@@ -768,20 +768,21 @@ impl Gateway {
                     shrinkable,
                     parked: runtime.parked(),
                     ram_shrinkable,
+                    regrow: runtime.shrunk(),
                 },
                 Stop::Native(n),
             ));
         }
         if let Some(device) = self.image_runtime.resident_device().await {
             out.push((
-                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0 },
+                crate::scheduler::Resident { unit: "image".into(), device: Some(device), footprint: None, busy: false, idle_s: 0.0, gpu_only: false, shrinkable: 0, parked: false, ram_shrinkable: 0, regrow: 0 },
                 Stop::Image,
             ));
         }
         if let Some(pool) = &self.managed {
             for device in pool.running_devices() {
                 out.push((
-                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0, parked: false, ram_shrinkable: 0 },
+                    crate::scheduler::Resident { unit: format!("ollama:{device}"), device: Some(device.clone()), footprint: None, busy: false, idle_s: 0.0, gpu_only: true, shrinkable: 0, parked: false, ram_shrinkable: 0, regrow: 0 },
                     Stop::Ollama(device),
                 ));
             }
@@ -871,7 +872,12 @@ impl Gateway {
                 return Attempt::Fail("native_text_unavailable");
             };
             let need = crate::scheduler::Need { unit, device: device.clone(), footprint: None };
-            return if view.free(&device) { Attempt::Go(lanes, Placement { lanes: Lanes::Devices(vec![device]), launch, need, ready: true }) } else { Attempt::Wait(lanes) };
+            if !view.free(&device) {
+                return Attempt::Wait(lanes);
+            }
+            // (It gave memory up for another model: idle ones there go first, so it runs whole.)
+            let ready = r.regrow == 0 || !matches!(crate::scheduler::plan(&need, &residents, &self.free_now().await), Plan::Evict(_));
+            return Attempt::Go(lanes.clone(), Placement { lanes, launch, need, ready });
         }
         let free = self.free_now().await;
         let Some(footprint) = measured(&store, &model, &preferred, Some(&launch)) else {
@@ -939,7 +945,8 @@ impl Gateway {
     /// whole. Only when the host has room for it as things are (nothing is stopped or asked
     /// for it), for engines that park, once at a time, and not again soon after a failure.
     fn preload(self: &Arc<Self>, native: Native, unit: &str, device: &str, launch: &crate::native_text::Launch, footprint: crate::scheduler::Footprint, free: &crate::scheduler::Free) {
-        if native != Native::Glm {
+        // (Language models only: a worker that cannot load parked says so, not tried again soon.)
+        if native == Native::Vectorize {
             return;
         }
         let runtime = self.native(native);

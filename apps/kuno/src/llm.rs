@@ -83,6 +83,7 @@ pub const PRELOAD: &str = "KUNO_LLM_PRELOAD";
 fn load_parked(model: &kuno_llm::Gguf, gpu: &kuno_image::engine::gpu::Gpu, host_bytes: u64) -> Result<kuno_llm::model::Parked, &'static str> {
     match model.arch.as_str() {
         "glm5-next" => Glm::load_parked(model, gpu, host_bytes),
+        "qwen4exp" => Qwen4Exp::load_parked(model, gpu),
         _ => Err("experts_not_resizable"),
     }
 }

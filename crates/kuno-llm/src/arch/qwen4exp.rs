@@ -605,6 +605,45 @@ impl<'g> Qwen4Exp<'g> {
         Self::build(g, gpu, max_positions, mtp_file, None, Some(parked))
     }
 
+    /// The model loaded parked (its device busy with another's request): every expert in
+    /// host memory, as a load keeps them (the device's are copies), nothing on the device.
+    /// What `park` leaves, so a request then only unparks (places the device's share).
+    pub fn load_parked(g: &'g Gguf, gpu: &Gpu) -> Result<crate::model::Parked> {
+        if g.arch != "qwen4exp" {
+            return Err("model_architecture_unsupported");
+        }
+        let top_k = Dims::read(g)?.top_k;
+        let blocks = g.uint(".block_count")?;
+        let names: Vec<Names> = (0..blocks)
+            .map(|l| Names { gate: format!("blk.{l}.ffn_gate_exps.weight"), up: format!("blk.{l}.ffn_up_exps.weight"), down: format!("blk.{l}.ffn_down_exps.weight") })
+            .collect();
+        // The whole model's host memory first (refused before anything loads).
+        let host: u64 = names.iter().map(|n| crate::experts::host_bytes(g, n, 0, false)).sum::<Result<u64>>()?;
+        kuno_image::host_memory::take(host)?;
+        // (Pointed at the file too, as `park` leaves them: they can give host memory up.)
+        // SAFETY: a model's files are not changed while it is loaded (as `park`).
+        let mapped = unsafe { g.file.enable_mapped_weights() }.is_ok();
+        let banks = {
+            use rayon::prelude::*;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().map_err(|_| "native_load_failed")?;
+            pool.install(|| {
+                names
+                    .par_iter()
+                    .map(|n| {
+                        let mut b = Bank::load_split(gpu, g, n, &[], &[], None, false)?;
+                        b.used = top_k;
+                        if mapped {
+                            let _ = b.map_file(g, n);
+                        }
+                        Ok(b)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+        };
+        // (`loaded_bytes` 0: the unpark takes the device's room, as a load.)
+        Ok(crate::model::Parked { arch: "qwen4exp".into(), banks, draft: None, loaded_bytes: 0, host_bytes: 0, computes_from_file: false })
+    }
+
     fn build(g: &'g Gguf, gpu: Gpu, max_positions: usize, mtp_file: Option<&Gguf>, draft_vocab: Option<Vec<u32>>, parked: Option<crate::model::Parked>) -> Result<Self> {
         if g.arch != "qwen4exp" {
             return Err("model_architecture_unsupported");
@@ -901,7 +940,7 @@ impl<'g> Qwen4Exp<'g> {
             None => None,
         };
         let capacity = resident.iter().map(Vec::len).sum::<usize>() / blocks;
-        let loaded = parked.as_ref().map(|p| p.loaded_bytes);
+        let loaded = parked.as_ref().map(|p| p.loaded_bytes).filter(|&b| b > 0);
         let banks = if let Some(p) = parked {
             let mut banks = p.banks;
             // (Experts it gave up while parked: back from the file first; this engine computes

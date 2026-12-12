@@ -780,6 +780,10 @@ impl Runtime {
             measured
         }
     }
+    /// Device bytes its worker gave up since its last request (staying on the device).
+    pub fn shrunk(&self) -> u64 {
+        if self.parked() || !self.resident() { 0 } else { self.shrunk.load(Ordering::Acquire) }
+    }
     /// Parked: the host memory its next request needs back (the experts it gave up, read
     /// back before it runs).
     pub fn ram_needed(&self) -> u64 {
