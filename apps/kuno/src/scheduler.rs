@@ -128,7 +128,15 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
         return settle(evict, busy_in_way);
     }
     // (A model that sizes its expert cache from the room it finds loads in less.)
-    let flex = want.vram.saturating_sub(want.min_vram);
+    // (Only for what busy residents hold, or what nothing loaded can give: an idle one
+    // that can only unload goes rather than the new model running slower beside it, and
+    // one that can give memory up and stay loaded gives what it can first.)
+    let idle_frees: u64 = residents
+        .iter()
+        .filter(|r| same_device(r) && !r.busy && !r.parked)
+        .map(|r| if r.shrinkable > 0 { r.shrinkable } else { r.footprint.map_or(0, |f| f.vram) })
+        .sum();
+    let flex = want.vram.saturating_sub(want.min_vram).min(vram_short.saturating_sub(idle_frees));
     // (Loaded in less GPU memory, a model that keeps its other experts in host memory keeps
     // those the GPU has no room for there too: that much more RAM.)
     let spills = want.ram > 0;
@@ -242,7 +250,7 @@ pub fn plan(need: &Need, residents: &[Resident], free: &Free) -> Plan {
             return Plan::Evict(evict);
         }
     }
-    if vram_short > 0 || ram_short > 0 {
+    if vram_short > flex || ram_short > 0 {
         // Not enough even then: wait for busy ones, else stop what helps and load anyway.
         if busy_in_way {
             return Plan::Wait;
@@ -287,23 +295,45 @@ mod tests {
         Free { vram: vec![(B70.into(), (b70 * GB as f64) as u64), (RTX.into(), (rtx * GB as f64) as u64)], ram: (ram * GB as f64) as u64 }
     }
 
-    // GLM loading in less GPU memory beside Llama keeps the experts that don't fit in RAM:
-    // that RAM comes from the parked Qwen4, else Llama goes (2026-12-11: GLM was refused).
+    // GLM loading in less GPU memory beside a busy Llama keeps the experts that don't fit
+    // in RAM: that RAM comes from the parked Qwen4, else Qwen4 goes (2026-12-11: GLM was
+    // refused).
     #[test]
     fn experts_spilled_to_ram_are_counted() {
         let glm = need("text:glm", B70, Some(Footprint { vram: 32 * GB, min_vram: 8 * GB, ram: 90 * GB, load_s: 60.0 }));
-        let llama = res("text:llama", B70, fp(8.3, 0.4, 5.0), 60.0);
+        let mut llama = res("text:llama", B70, fp(8.3, 0.4, 5.0), 0.0);
+        llama.busy = true;
         let mut qwen = res("text:qwen4", B70, fp(30.0, 60.0, 60.0), 60.0);
         qwen.parked = true;
         qwen.ram_shrinkable = 11 * GB;
         // 11 GB short on the GPU: 90 + 11 + 2 margin - 95 free = 8 GB more RAM.
         assert_eq!(plan(&glm, &[qwen.clone(), llama.clone()], &free(22.0, 12.0, 95.0)), Plan::Shrink(vec![Ask { unit: "text:qwen4".into(), vram: 0, ram: 8 * GB }]));
-        // Enough RAM: loads in less GPU memory, as before.
+        // Enough RAM: loads in less GPU memory.
         assert_eq!(plan(&glm, &[qwen.clone(), llama.clone()], &free(22.0, 12.0, 103.0)), Plan::Load);
-        // Qwen4 cannot give that much: Llama goes (its GPU memory takes the spilled experts).
-    // (And with Qwen4 able to park, only Llama goes, then the plan is made again.)
+        // Qwen4 cannot give that much: it unloads.
         qwen.ram_shrinkable = 4 * GB;
+        assert_eq!(plan(&glm, &[qwen.clone(), llama.clone()], &free(22.0, 12.0, 95.0)), Plan::Evict(vec!["text:qwen4".into()]));
+        // Llama idle: it goes (alone; Qwen4 may then give enough), GLM loads whole.
+        llama.busy = false;
         assert_eq!(plan(&glm, &[qwen, llama], &free(22.0, 12.0, 95.0)), Plan::Evict(vec!["text:llama".into()]));
+    }
+
+    // A model that can load in less GPU memory does so only beside busy residents: an idle
+    // one that can only unload goes (it was loaded but not in use), then the model loads
+    // whole (2026-12-11).
+    #[test]
+    fn idle_residents_go_rather_than_a_model_loading_in_less() {
+        let glm = need("text:glm", B70, Some(Footprint { vram: 31 * GB, min_vram: 8 * GB, ram: 90 * GB, load_s: 60.0 }));
+        let mut llama = res("text:llama", B70, fp(8.3, 0.4, 5.0), 1.0);
+        assert_eq!(plan(&glm, &[llama.clone()], &free(23.0, 12.0, 110.0)), Plan::Evict(vec!["text:llama".into()]));
+        // Busy: GLM loads in what is free beside it.
+        llama.busy = true;
+        assert_eq!(plan(&glm, &[llama.clone()], &free(23.0, 12.0, 110.0)), Plan::Load);
+        // Busy beside an idle one: the idle one goes, then GLM loads beside the busy one.
+        let svg = res("text:svg", B70, fp(5.0, 2.0, 10.0), 1.0);
+        assert_eq!(plan(&glm, &[llama.clone(), svg], &free(18.0, 12.0, 110.0)), Plan::Evict(vec!["text:svg".into()]));
+        // Too little beside the busy one even so: it waits.
+        assert_eq!(plan(&glm, &[llama], &free(5.0, 12.0, 110.0)), Plan::Wait);
     }
 
     // Qwen4 gave GPU memory to Llama already: GLM needs more than parking Qwen4 frees.
